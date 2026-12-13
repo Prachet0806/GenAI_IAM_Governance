@@ -4,5 +4,6 @@ export function defaultWorkspacePath(roles: string[]): string {
   if (roles.includes("remediation_approver")) return "/remediation";
   if (roles.includes("auditor")) return "/audit";
   if (roles.includes("remediation_operator")) return "/operations";
+  if (roles.includes("blueprint_author") || roles.includes("blueprint_approver")) return "/blueprints";
   return "/access-denied";
 }

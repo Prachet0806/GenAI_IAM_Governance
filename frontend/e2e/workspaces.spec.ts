@@ -10,7 +10,17 @@ const roleGroups: Record<string, string[]> = {
   remediation_approver: ["remediation_approver"],
   auditor: ["auditor"],
   remediation_operator: ["remediation_operator"],
+  blueprint_author: ["blueprint_author"],
+  blueprint_approver: ["blueprint_approver"],
 };
+const hash = (c: string) => c.repeat(64);
+const bpAssets = [
+  { asset_id: hash("a"), kind: "AGENT", external_id: "ops-agent", content_sha256: hash("1"), attributes: {}, source_name: "platform" },
+  { asset_id: hash("b"), kind: "MCP_SERVER", external_id: "files-mcp", content_sha256: hash("2"), attributes: {}, source_name: "files-mcp" },
+  { asset_id: hash("c"), kind: "TOOL", external_id: "files-mcp/read_file", content_sha256: hash("3"), attributes: { risk: "LOW" }, source_name: "files-mcp" },
+  { asset_id: hash("d"), kind: "TOOL", external_id: "files-mcp/delete_record", content_sha256: hash("4"), attributes: { risk: "CRITICAL" }, source_name: "files-mcp" },
+];
+const bpContent = { agent: { asset_id: hash("a"), content_sha256: hash("1") }, models: [], mcp_servers: [{ asset_id: hash("b"), content_sha256: hash("2") }], resources: [], tools: [{ asset_id: hash("c"), content_sha256: hash("3"), mode: "ALLOW", resources: [], parameters: { path: { pattern: "/srv/.*" } } }] };
 
 async function expectAccessible(page: Page) {
   const audit = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
@@ -38,7 +48,13 @@ async function authenticate(page: Page, role: keyof typeof roleGroups) {
     const method = request.method();
     const json = (data: unknown, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) });
 
-    if (path === "me") return json({ subject: `e2e|${role}`, display_name: `Test ${role}`, email: `${role}@example.test`, roles: roleGroups[role], permissions: [], account_scopes: ["123456789012"], scope_mode: "claim", reviewer_assignment_available: true });
+    if (path === "me") return json({ subject: `e2e|${role}`, display_name: `Test ${role}`, email: `${role}@example.test`, roles: roleGroups[role], permissions: role === "blueprint_author" ? ["ai_assets:read", "blueprints:read", "blueprints:write"] : role === "blueprint_approver" ? ["ai_assets:read", "blueprints:approve", "blueprints:read"] : [], account_scopes: ["123456789012"], scope_mode: "claim", reviewer_assignment_available: true });
+    if (path === "ai-assets") return json({ account_id: "123456789012", assets: bpAssets });
+    if (path === "blueprints" && method === "GET") return json({ blueprints: [{ blueprint_id: "BP-1", account_id: "123456789012", name: "ops", owner_sub: "alice", latest_version: 1, published_version: null }] });
+    if (path === "blueprints" && method === "POST") { const body = request.postDataJSON(); return body.content.tools.length === 1 && body.content.tools[0].mode === "ALLOW" ? json({ blueprint_id: "BP-1", version: 1 }, 201) : json({ error: { message: "unexpected content" } }, 422); }
+    if (path === "blueprints/BP-1") return json({ blueprint_id: "BP-1", account_id: "123456789012", name: "ops", owner_sub: "alice", latest_version: 1, published_version: null, versions: [{ version: 1, status: "SUBMITTED", author_sub: "e2e|blueprint_author", content_sha256: hash("e") }], history: [{ version: 1, event: "SUBMITTED", actor_sub: "e2e|blueprint_author", reason: null, recorded_at: "2026-12-01T00:00:00Z" }], effective: { version: null, effective: false, problems: ["No published version"] } });
+    if (path === "blueprints/BP-1/versions/1") return json({ blueprint_id: "BP-1", version: 1, status: "SUBMITTED", content: bpContent, content_sha256: hash("e"), author_sub: "e2e|blueprint_author", problems: [] });
+    if (path === "blueprints/BP-1/versions/1/approve" && method === "POST") return json({ blueprint_id: "BP-1", version: 1, status: "PUBLISHED" });
     if (path.startsWith("reviews/queue")) return json({ reviews: [{ review_id: "REV-1", status: "PENDING", name: "Quarterly certification", account_id: "123456789012", principal: "Jordan Lee", grant_name: "BillingReadOnly", risk_level: "HIGH", due_at: null }], limit: 25, offset: 0, total: 1, has_more: false });
     if (path === "reviews/summary") return json({ assigned: 1, pending: 1, approved: 0, revoked: 0, high_risk: 1, overdue: 0 });
     if (path === "reviews/REV-1") return json({ review_id: "REV-1", status: "PENDING", user: "Jordan Lee", entitlement: "BillingReadOnly", risk_level: "HIGH", policy_document: { Version: "2012-10-17", Statement: [{ Sid: "BillingRead", Effect: "Allow", Action: ["billing:GetInvoice"], Resource: "*" }] }, risk_reason: "Billing data access", risk_evidence: { actions: ["billing:GetInvoice"] }, assessment: { risk_severity: "UNKNOWN", assessment_status: "PARTIAL", assessment_confidence: "INSUFFICIENT", reason_codes: ["UNKNOWN_ACTION"], manual_review_required: true, evidence_completeness: { source_coverage: "COMPLETE", document_coverage: "COMPLETE", unassessed_surfaces: [] }, statement_refs: [{ statement_index: 0, sid: "BillingRead", reason_codes: ["UNKNOWN_ACTION"], matched_actions: ["billing:GetInvoice"], policy_sha256: "aabbccdd", attachment_id: "billing-policy", policy_version: "v1" }] }, observed_path: { principal_id: "U-1", principal_name: "Jordan Lee", principal_arn: "arn:aws:iam::123456789012:user/jordan", grant_type: "GROUP_MANAGED", source_id: "G-1", source_name: "FinanceReviewers", attachment_id: "billing-policy", policy_id: "billing-policy", policy_name: "BillingReadOnly", policy_version: "v1", policy_sha256: "aabbccdd", observed_at: "2026-11-01T00:00:00Z", collected_at: "2026-11-01T00:10:00Z", observation_id: "OBS-1" }, risk_rule_version: "rules-v1", snapshot_id: "SNAP-1", grant_id: "GRANT-1", observation_id: "OBS-1", risk_assessment_id: "RISK-1", grant_type: "GROUP_MANAGED", grant_source: "FinanceReviewers", policy_version: "v1", policy_sha256: "aabbccdd", evidence_state: "SNAPSHOT_PINNED", policy_evidence_status: "COMPLETE", missing_policy_reason: null, source_coverage: { complete: true }, source_account_id: "123456789012", source_scope: "IAM_USER_POLICY", snapshot_published_at: "2026-11-01T00:15:00Z", snapshot_current_eligible: true, review_scope: "GRANT_PATH", principal_access_status: "not_evaluated", ai_explanation: { status: "not_available" }, assigned_reviewer_sub: `e2e|${role}`, can_decide: true, can_decide_reason: null, due_at: null, exception_state: "NONE", campaign_state: "OPEN" });
@@ -158,4 +174,31 @@ test("operator requests a safe exact path reconciliation", async ({ page }) => {
   await expect(page.getByRole("dialog")).toContainText("does not perform a destructive action");
   await page.getByRole("button", { name: "Request recheck" }).click();
   await expect(page.getByRole("status")).toContainText("RECHECK-1");
+});
+
+
+test("blueprint author drafts from inventory and approver publishes", async ({ page }) => {
+  await authenticate(page, "blueprint_author");
+  await page.goto("/blueprints");
+  await expect(page.getByRole("heading", { name: "AI Blueprints" })).toBeVisible();
+  await expectAccessible(page);
+  await page.getByLabel("Blueprint name").fill("ops");
+  await page.getByLabel("Owner subject").fill("alice");
+  await page.getByLabel("Agent").selectOption({ label: "ops-agent" });
+  await page.getByRole("checkbox", { name: "Include files-mcp", exact: true }).check();
+  await page.getByRole("checkbox", { name: "Include files-mcp/read_file" }).check();
+  await page.getByLabel("Mode for files-mcp/read_file").selectOption("ALLOW");
+  await expect(page.getByLabel("Mode for files-mcp/delete_record").locator("option[value=ALLOW]")).toHaveCount(0);
+  await page.getByRole("button", { name: "Create draft" }).click();
+  await expect(page).toHaveURL(/blueprints\/BP-1/);
+
+  await authenticate(page, "blueprint_approver");
+  await page.goto("/blueprints/BP-1");
+  await expect(page.getByText("files-mcp/read_file")).toBeVisible();
+  await expect(page.getByText('{"path":{"pattern":"/srv/.*"}}')).toBeVisible();
+  await expectAccessible(page);
+  await page.getByRole("button", { name: "Approve and publish" }).click();
+  await expect(page.getByRole("dialog")).toContainText("deprecates the previous published version");
+  await page.getByRole("dialog").getByRole("button", { name: "Approve and publish" }).click();
+  await expect(page.getByRole("status")).toContainText("Approve and publish recorded");
 });

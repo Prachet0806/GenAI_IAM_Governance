@@ -315,3 +315,145 @@ export function OperationsWorkspace() {
     {confirmOpen && <ConfirmDialog title="Request a grant-path recheck?" summary={<><p>This asks the worker to inspect the existing evidence binding. It does not perform a destructive action.</p><dl className="evidence-list compact-evidence">{field("Review", reviewId.trim(), true)}{field("Reason", reason.trim())}</dl></>} confirmLabel="Request recheck" onCancel={() => setConfirmOpen(false)} onConfirm={() => void requestRecheck()}/>}
   </>;
 }
+
+type Pin = { asset_id: string; content_sha256: string; mode?: string; resources?: string[]; parameters?: Record<string, unknown> };
+type BlueprintContent = { agent: Pin; models: Pin[]; mcp_servers: Pin[]; tools: Pin[]; resources: Pin[] };
+const BLUEPRINT_SECTIONS = ["agent", "models", "mcp_servers", "tools", "resources"] as const;
+const pinOf = (asset: Row): Pin => ({ asset_id: String(asset.asset_id), content_sha256: String(asset.content_sha256) });
+const assetRisk = (asset: Row) => String((asset.attributes as Row | undefined)?.risk ?? "UNCLASSIFIED");
+
+function useBlueprintPermissions() {
+  const me = useData<Row>("me", "me");
+  const permissions = (me.data?.permissions as string[] | undefined) ?? [];
+  return { me, canWrite: permissions.includes("blueprints:write"), canApprove: permissions.includes("blueprints:approve") };
+}
+
+function BlueprintBuilder({ assets, onChange }: { assets: Row[]; onChange: (content: BlueprintContent) => void }) {
+  const byKind = (kind: string) => assets.filter((asset) => asset.kind === kind);
+  const [agent, setAgent] = useState("");
+  const [picked, setPicked] = useState<Record<string, boolean>>({});
+  const [modes, setModes] = useState<Record<string, string>>({});
+  const build = (nextAgent: string, nextPicked: Record<string, boolean>, nextModes: Record<string, string>) => {
+    const chosen = (kind: string) => byKind(kind).filter((asset) => nextPicked[String(asset.asset_id)]);
+    const agentAsset = assets.find((asset) => asset.asset_id === nextAgent);
+    if (!agentAsset) return;
+    const resources = chosen("RESOURCE").map(pinOf);
+    onChange({
+      agent: pinOf(agentAsset), models: chosen("MODEL").map(pinOf), mcp_servers: chosen("MCP_SERVER").map(pinOf), resources,
+      tools: chosen("TOOL").map((asset) => ({ ...pinOf(asset), mode: nextModes[String(asset.asset_id)] ?? "REQUIRE_APPROVAL", resources: resources.map((r) => r.asset_id), parameters: {} })),
+    });
+  };
+  const toggle = (id: string, value: boolean) => { const next = { ...picked, [id]: value }; setPicked(next); build(agent, next, modes); };
+  const setMode = (id: string, value: string) => { const next = { ...modes, [id]: value }; setModes(next); build(agent, picked, next); };
+  const section = (kind: string, label: string) => <fieldset className="field form-space" key={kind}><legend>{label}</legend>{byKind(kind).length === 0 ? <span className="secondary">None in the current inventory</span> : byKind(kind).map((asset) => {
+    const id = String(asset.asset_id);
+    const risk = assetRisk(asset);
+    const allowable = risk === "LOW" || risk === "MEDIUM";
+    return <div key={`${id}-${text(asset.source_name)}`} className="secondary"><label><input type="checkbox" checked={Boolean(picked[id])} onChange={(e) => toggle(id, e.target.checked)} aria-label={`Include ${text(asset.external_id)}`}/> {text(asset.external_id)}</label>{kind === "TOOL" && <> <StatusBadge value={risk}/> <select className="select" aria-label={`Mode for ${text(asset.external_id)}`} value={modes[id] ?? "REQUIRE_APPROVAL"} disabled={!picked[id]} onChange={(e) => setMode(id, e.target.value)}><option value="REQUIRE_APPROVAL">Require approval per call</option>{allowable && <option value="ALLOW">Allow</option>}</select></>}</div>;
+  })}</fieldset>;
+  return <div>
+    <div className="field form-space"><label htmlFor="bp-agent">Agent</label><select className="select" id="bp-agent" value={agent} onChange={(e) => { setAgent(e.target.value); build(e.target.value, picked, modes); }}><option value="">Choose an agent</option>{byKind("AGENT").map((asset) => <option key={text(asset.asset_id)} value={text(asset.asset_id)}>{text(asset.external_id)}</option>)}</select></div>
+    {section("MODEL", "Approved models")}{section("MCP_SERVER", "Approved MCP servers")}{section("TOOL", "Approved tools")}{section("RESOURCE", "Resource boundary")}
+    <p className="secondary">Only low or medium risk tools can be allowed without per-call approval. Add per-parameter rules in the JSON below, for example {"{\"path\": {\"pattern\": \"/srv/share/.*\"}}"}.</p>
+  </div>;
+}
+
+export function BlueprintWorkspace({ blueprintId }: { blueprintId?: string }) {
+  const router = useRouter();
+  const qc = useQueryClient();
+  const { me, canWrite, canApprove } = useBlueprintPermissions();
+  const scopes = (me.data?.account_scopes as string[] | undefined) ?? [];
+  const [accountId, setAccountId] = useState("");
+  const account = accountId || (scopes[0] !== "*" ? scopes[0] ?? "" : "");
+  const [name, setName] = useState("");
+  const [owner, setOwner] = useState("");
+  const [contentText, setContentText] = useState("");
+  const [message, setMessage] = useState("");
+  const [selected, setSelected] = useState<number | null>(null);
+  const [reason, setReason] = useState("");
+  const [pending, setPending] = useState<string | null>(null);
+  const [compareFrom, setCompareFrom] = useState("");
+  const [compareTo, setCompareTo] = useState("");
+  const list = useData<Row>("blueprints", "blueprints", !blueprintId);
+  const detail = useData<Row>("blueprint", `blueprints/${encodeURIComponent(blueprintId ?? "")}`, Boolean(blueprintId));
+  const detailAccount = String(detail.data?.account_id ?? "");
+  const inventoryAccount = blueprintId ? detailAccount : account;
+  const inventory = useData<Row>("ai-assets", `ai-assets?account_id=${inventoryAccount}`, /^\d{12}$/.test(inventoryAccount));
+  const assets = (inventory.data?.assets as Row[] | undefined) ?? [];
+  const assetName = (id: unknown) => text(assets.find((asset) => asset.asset_id === id)?.external_id ?? id);
+  const versions = (detail.data?.versions as Row[] | undefined) ?? [];
+  const versionNumber = selected ?? Number(detail.data?.latest_version ?? 0);
+  const version = useData<Row>("blueprint-version", `blueprints/${encodeURIComponent(blueprintId ?? "")}/versions/${versionNumber}`, Boolean(blueprintId) && versionNumber > 0);
+  const comparison = useData<Row>("blueprint-compare", `blueprints/${encodeURIComponent(blueprintId ?? "")}/compare/${compareFrom}/${compareTo}`, Boolean(blueprintId && compareFrom && compareTo && compareFrom !== compareTo));
+  const parsed = () => { try { return JSON.parse(contentText) as unknown; } catch { throw new Error("Blueprint content is not valid JSON."); } };
+  const run = async (fn: () => Promise<unknown>, done: string) => {
+    try { await fn(); setMessage(done); setPending(null); setReason(""); await qc.invalidateQueries(); }
+    catch (error) { setPending(null); setMessage(error instanceof Error ? error.message : "The request failed."); }
+  };
+
+  if (!blueprintId) {
+    const rows = (list.data?.blueprints as Row[] | undefined) ?? [];
+    const create = () => run(async () => {
+      const result = await apiFetch<Row>("blueprints", { method: "POST", body: JSON.stringify({ account_id: account, name: name.trim(), owner_sub: owner.trim(), content: parsed() }) });
+      router.push(`/blueprints/${encodeURIComponent(String(result.blueprint_id))}`);
+    }, "Draft Blueprint created.");
+    return <>
+      <Heading eyebrow="AI design governance" heading="AI Blueprints" subtitle="Approved agent configurations pinned to the exact models, MCP servers, tools and resources in the current inventory."/>
+      <ErrorBox error={list.error}/>{message && <div className="notice" role="status">{message}</div>}
+      <section className="panel"><SectionTitle title="Blueprints" detail="A published version is only effective while every pin still matches the inventory" count={rows.length}/>
+        {list.isLoading ? <div className="loading" role="status">Loading Blueprints…</div> : rows.length === 0 ? <EmptyState title="No Blueprints in your scope"/> : <div className="table-wrap" tabIndex={0} role="region" aria-label="Blueprints table"><table><thead><tr><th>Blueprint</th><th>Account</th><th>Owner</th><th>Latest version</th><th>Published version</th><th></th></tr></thead><tbody>{rows.map((row) => <tr key={text(row.blueprint_id)}><td className="principal">{text(row.name)}</td><td>{text(row.account_id)}</td><td>{text(row.owner_sub)}</td><td>{text(row.latest_version)}</td><td>{row.published_version ? text(row.published_version) : <StatusBadge value="NONE"/>}</td><td><Link className="row-link" href={`/blueprints/${encodeURIComponent(String(row.blueprint_id))}`}>Open Blueprint</Link></td></tr>)}</tbody></table></div>}
+      </section>
+      {canWrite && <section className="panel"><SectionTitle title="New Blueprint" detail="Pick assets from the current inventory; the draft pins their exact content hashes"/><div className="panel-body">
+        <div className="filters"><div className="field"><label htmlFor="bp-account">AWS account</label><input id="bp-account" className="input" value={account} maxLength={12} onChange={(e) => setAccountId(e.target.value)}/></div><div className="field"><label htmlFor="bp-name">Blueprint name</label><input id="bp-name" className="input" value={name} maxLength={160} onChange={(e) => setName(e.target.value)}/></div><div className="field"><label htmlFor="bp-owner">Owner subject</label><input id="bp-owner" className="input" value={owner} maxLength={256} onChange={(e) => setOwner(e.target.value)}/></div></div>
+        <ErrorBox error={inventory.error}/>
+        {inventory.data && <BlueprintBuilder assets={assets} onChange={(content) => setContentText(JSON.stringify(content, null, 2))}/>}
+        <div className="field form-space"><label htmlFor="bp-content">Blueprint content (JSON)</label><textarea id="bp-content" className="textarea mono" rows={14} value={contentText} onChange={(e) => setContentText(e.target.value)}/></div>
+        <button className="button primary form-space" disabled={!/^\d{12}$/.test(account) || name.trim().length < 3 || !owner.trim() || !contentText.trim()} onClick={() => void create()}>Create draft</button>
+      </div></section>}
+    </>;
+  }
+
+  const status = String(version.data?.status ?? "");
+  const content = version.data?.content as BlueprintContent | undefined;
+  const problems = (version.data?.problems as string[] | undefined) ?? [];
+  const effective = detail.data?.effective as Row | undefined;
+  const history = ((detail.data?.history as Row[] | undefined) ?? []).map((event) => ({ event_id: `${text(event.version)}-${text(event.event)}-${text(event.recorded_at)}`, event_type: `Version ${text(event.version)}: ${text(event.event)}`, created_at: event.recorded_at, actor_sub: event.actor_sub, comment: event.reason }));
+  const base = `blueprints/${encodeURIComponent(blueprintId)}/versions`;
+  const actions: { action: string; label: string; allowed: boolean; needsReason: boolean; danger?: boolean }[] = [
+    { action: "submit", label: "Submit for approval", allowed: canWrite && status === "DRAFT", needsReason: false },
+    { action: "approve", label: "Approve and publish", allowed: canApprove && status === "SUBMITTED", needsReason: false },
+    { action: "reject", label: "Reject", allowed: canApprove && status === "SUBMITTED", needsReason: true, danger: true },
+    { action: "deprecate", label: "Deprecate", allowed: canApprove && status === "PUBLISHED", needsReason: true },
+    { action: "revoke", label: "Revoke", allowed: canApprove && (status === "PUBLISHED" || status === "DEPRECATED"), needsReason: true, danger: true },
+  ];
+  const current = actions.find((item) => item.action === pending);
+  const pinRows = content ? BLUEPRINT_SECTIONS.flatMap((section) => (section === "agent" ? [content.agent] : content[section]).map((pin) => ({ section, pin }))) : [];
+  const diff = comparison.data as Record<string, Record<string, unknown[]>> | undefined;
+  return <>
+    <div className="breadcrumb-link"><Link className="row-link" href="/blueprints">← AI Blueprints</Link></div>
+    <Heading eyebrow="AI Blueprint" heading={text(detail.data?.name ?? blueprintId)} subtitle={`${text(detail.data?.account_id)} · Owner ${text(detail.data?.owner_sub)}`}/>
+    <ErrorBox error={detail.error ?? version.error}/>{message && <div className="notice" role="status">{message}</div>}
+    <section className="cards"><MetricCard label="Published version" value={text(effective?.version ?? "None")} note="Only one version is published at a time"/><MetricCard label="Effective now" value={<StatusBadge value={effective?.effective ? "APPROVED" : "BLOCKED"}/>} note="Every pin must match the current inventory"/><MetricCard label="Latest version" value={text(detail.data?.latest_version)} note={`${versions.length} versions recorded`}/></section>
+    {effective && !effective.effective && <div className="notice warning"><strong>The published configuration is not usable as approved.</strong><ul>{((effective.problems as string[] | undefined) ?? []).map((problem) => <li key={problem}>{problem}</li>)}</ul></div>}
+    <div className="detail-grid"><div className="stack">
+      <section className="panel"><SectionTitle title="Versions"/><div className="table-wrap" tabIndex={0} role="region" aria-label="Blueprint versions table"><table><thead><tr><th>Version</th><th>Status</th><th>Author</th><th>Content SHA-256</th><th></th></tr></thead><tbody>{versions.map((row) => <tr key={text(row.version)}><td>{text(row.version)}</td><td><StatusBadge value={row.status}/></td><td>{text(row.author_sub)}</td><td className="mono hash-cell">{text(row.content_sha256)}</td><td><button className="button" onClick={() => setSelected(Number(row.version))}>View version {text(row.version)}</button></td></tr>)}</tbody></table></div></section>
+      <section className="panel"><SectionTitle title={`Version ${versionNumber} pins`} detail="Each entry is bound to an exact inventory content hash"/>
+        {problems.length > 0 && <div className="notice warning"><strong>Does not match the current inventory</strong><ul>{problems.map((problem) => <li key={problem}>{problem}</li>)}</ul></div>}
+        <div className="table-wrap" tabIndex={0} role="region" aria-label="Version pins table"><table><thead><tr><th>Section</th><th>Asset</th><th>Mode</th><th>Parameter rules</th><th>Pinned SHA-256</th></tr></thead><tbody>{pinRows.map(({ section, pin }) => <tr key={`${section}-${pin.asset_id}`}><td>{pretty(section)}</td><td>{assetName(pin.asset_id)}</td><td>{pin.mode ? <StatusBadge value={pin.mode}/> : "—"}</td><td className="mono">{pin.parameters && Object.keys(pin.parameters).length ? JSON.stringify(pin.parameters) : "—"}</td><td className="mono hash-cell">{pin.content_sha256}</td></tr>)}</tbody></table></div>
+      </section>
+      <section className="panel"><SectionTitle title="Compare versions"/><div className="panel-body"><div className="filters"><div className="field"><label htmlFor="bp-from">From version</label><select className="select" id="bp-from" value={compareFrom} onChange={(e) => setCompareFrom(e.target.value)}><option value="">Choose</option>{versions.map((row) => <option key={text(row.version)} value={text(row.version)}>{text(row.version)}</option>)}</select></div><div className="field"><label htmlFor="bp-to">To version</label><select className="select" id="bp-to" value={compareTo} onChange={(e) => setCompareTo(e.target.value)}><option value="">Choose</option>{versions.map((row) => <option key={text(row.version)} value={text(row.version)}>{text(row.version)}</option>)}</select></div></div>
+        {diff && <ul>{BLUEPRINT_SECTIONS.map((section) => <li key={section}>{pretty(section)}: {diff[section].added.length} added, {diff[section].removed.length} removed, {diff[section].changed.length} changed{[...diff[section].added, ...diff[section].removed].length > 0 && <span className="secondary"> ({[...diff[section].added.map((pin) => `+${assetName((pin as Pin).asset_id)}`), ...diff[section].removed.map((pin) => `−${assetName((pin as Pin).asset_id)}`)].join(", ")})</span>}</li>)}</ul>}</div></section>
+      <section className="panel"><SectionTitle title="History" detail="Append-only lifecycle events"/><div className="panel-body"><Timeline rows={history} empty="No events recorded."/></div></section>
+    </div><section className="panel"><SectionTitle title={`Act on version ${versionNumber}`} detail="Anyone who wrote or submitted a version cannot approve it"/><div className="panel-body">
+      <div className="field form-space"><label htmlFor="bp-reason">Reason <span className="optional">Required to reject, deprecate or revoke</span></label><textarea id="bp-reason" className="textarea" maxLength={4000} value={reason} onChange={(e) => setReason(e.target.value)}/></div>
+      {actions.filter((item) => item.allowed).map((item) => <button key={item.action} className={`button ${item.danger ? "danger" : "primary"} full-width form-space`} disabled={item.needsReason && !reason.trim()} onClick={() => setPending(item.action)}>{item.label}</button>)}
+      {actions.every((item) => !item.allowed) && <p className="secondary">No lifecycle action is available to your role for a {pretty(status).toLowerCase()} version.</p>}
+      {canWrite && <><div className="field form-space"><label htmlFor="bp-edit">{status === "DRAFT" ? "Edit draft content (JSON)" : "Content for a new draft version (JSON)"}</label><textarea id="bp-edit" className="textarea mono" rows={12} value={contentText} placeholder={content ? JSON.stringify(content, null, 2) : ""} onChange={(e) => setContentText(e.target.value)}/></div>
+        <button className="button form-space" onClick={() => setContentText(JSON.stringify(content, null, 2))} disabled={!content}>Copy this version&apos;s content</button>{" "}
+        {status === "DRAFT"
+          ? <button className="button primary form-space" disabled={!contentText.trim()} onClick={() => void run(() => apiFetch(`${base}/${versionNumber}/content`, { method: "POST", body: JSON.stringify({ content: parsed() }) }), "Draft saved.")}>Save draft</button>
+          : <button className="button primary form-space" disabled={!contentText.trim()} onClick={() => void run(async () => { const result = await apiFetch<Row>(base, { method: "POST", body: JSON.stringify({ content: parsed() }) }); setSelected(Number(result.version)); }, "New draft version created.")}>Create new draft version</button>}</>}
+    </div></section></div>
+    {current && <ConfirmDialog title={`${current.label}?`} danger={current.danger} summary={<><p>{current.action === "approve" ? "Publishing makes this version the approved configuration and deprecates the previous published version." : current.action === "revoke" ? "A revoked version can never be used again." : "This lifecycle change is recorded with your identity."}</p><dl className="evidence-list compact-evidence">{field("Blueprint", detail.data?.name)}{field("Version", versionNumber)}{field("Reason", reason.trim() || "None")}</dl></>} confirmLabel={current.label} onCancel={() => setPending(null)} onConfirm={() => void run(() => apiFetch(`${base}/${versionNumber}/${current.action}`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), `${current.label} recorded.`)}/>}
+  </>;
+}

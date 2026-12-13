@@ -94,6 +94,26 @@ def record_observation(
     return observation_id
 
 
+# Joins any table with an observation_id to the latest observation of each source.
+CURRENT = """JOIN ai_asset_observations o ON o.observation_id = {t}.observation_id
+    JOIN ai_asset_sources s ON s.source_id = o.source_id AND s.last_observed_at = o.observed_at
+    WHERE o.account_id = ?"""
+
+
+def current_assets(conn, account_id: str) -> list[dict]:
+    """Every asset in the latest observation of each of the account's sources."""
+    cur = conn.cursor()
+    db.execute(cur, f"""SELECT a.asset_id,a.kind,a.external_id,a.name,a.version,a.attributes,
+        a.content_sha256,s.source_type,s.name,o.observed_at FROM ai_assets a {CURRENT.format(t='a')}
+        ORDER BY a.kind,a.external_id,s.name""", (account_id,))
+    keys = ("asset_id", "kind", "external_id", "name", "version", "attributes", "content_sha256",
+            "source_type", "source_name", "observed_at")
+    rows = [dict(zip(keys, row)) for row in cur.fetchall()]
+    for row in rows:
+        row["attributes"] = json.loads(row["attributes"])
+    return rows
+
+
 _HEADER = """SELECT observation_id,source_id,observed_at,recorded_at,
     asset_count,relationship_count,observation_sha256 FROM ai_asset_observations"""
 

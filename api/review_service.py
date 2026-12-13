@@ -24,6 +24,8 @@ from pydantic import BaseModel, Field
 
 from common import ai_artifacts, auth, config, evidence_manifest, repo, snapshot_history, workflow, workspaces
 from common.ai import provider_controls, retrieval, review_qa, telemetry
+from common.ai_assets import registry as ai_inventory
+from common.blueprints import registry as blueprints
 from common.db import db
 
 @asynccontextmanager
@@ -82,6 +84,21 @@ class RemediationApprovalRequest(BaseModel):
 class ExportRequest(BaseModel):
     campaign_id: str | None = Field(default=None, max_length=128)
     account_id: str | None = Field(default=None, min_length=12, max_length=12)
+
+
+class BlueprintCreateRequest(BaseModel):
+    account_id: str = Field(min_length=12, max_length=12, pattern=r"^\d{12}$")
+    name: str = Field(min_length=3, max_length=160)
+    owner_sub: str = Field(min_length=1, max_length=256)
+    content: dict
+
+
+class BlueprintContentRequest(BaseModel):
+    content: dict
+
+
+class BlueprintActionRequest(BaseModel):
+    reason: str = Field(default="", max_length=4000)
 
 
 class EvidenceInvalidationRequest(BaseModel):
@@ -1816,3 +1833,161 @@ def operations_audit(
                  "details_redacted": True} for row in cur.fetchall()]
         return {"events": rows, "limit": limit, "offset": offset,
                 "next_offset": offset + len(rows) if len(rows) == limit else None}
+
+
+# --- AI asset inventory and Blueprints ---
+
+def require_blueprint_reader(claims: dict):
+    if not any(auth.has_group(claims, os.getenv(name, "")) for name in
+               ("BLUEPRINT_AUTHOR_GROUP", "BLUEPRINT_APPROVER_GROUP", "AUDITOR_GROUP")):
+        raise HTTPException(status_code=403, detail="Blueprint author, approver or auditor role required")
+
+
+def require_blueprint_group(claims: dict, env_name: str, label: str):
+    try:
+        auth.require_group(claims, os.getenv(env_name, ""))
+    except auth.AuthorizationError:
+        raise HTTPException(status_code=403, detail=f"{label} group membership required") from None
+
+
+def _blueprint_scope(conn, claims: dict, blueprint_id: str) -> str:
+    account_id = blueprints.blueprint_account(conn, blueprint_id)
+    if account_id is None:
+        raise HTTPException(status_code=404, detail="Blueprint not found")
+    require_account_scope(claims, account_id)
+    return account_id
+
+
+@app.get("/ai-assets")
+def list_ai_assets(
+    account_id: str = Query(min_length=12, max_length=12),
+    claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_reader(claims)
+    require_account_scope(claims, account_id)
+    with db.get_connection() as conn:
+        return {"account_id": account_id, "assets": ai_inventory.current_assets(conn, account_id)}
+
+
+@app.get("/blueprints")
+def list_blueprints(
+    account_id: str | None = Query(default=None, min_length=12, max_length=12),
+    claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_reader(claims)
+    if account_id:
+        require_account_scope(claims, account_id)
+    with db.get_connection() as conn:
+        return {"blueprints": blueprints.list_blueprints(
+            conn, auth.identity_summary(claims)["account_scopes"], account_id=account_id)}
+
+
+@app.post("/blueprints", status_code=201)
+def create_blueprint(request: BlueprintCreateRequest, claims: dict = Depends(current_reviewer)):
+    require_blueprint_group(claims, "BLUEPRINT_AUTHOR_GROUP", "Blueprint author")
+    require_account_scope(claims, request.account_id)
+    with db.get_connection() as conn:
+        try:
+            blueprint_id = blueprints.create_blueprint(
+                conn, request.account_id, _nonblank(request.name, "name"),
+                _nonblank(request.owner_sub, "owner_sub"), claims["sub"], request.content)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return {"blueprint_id": blueprint_id, "version": 1}
+
+
+@app.get("/blueprints/{blueprint_id}")
+def get_blueprint(blueprint_id: str, claims: dict = Depends(current_reviewer)):
+    require_blueprint_reader(claims)
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        summary = next(b for b in blueprints.list_blueprints(conn, None, account_id=account_id)
+                       if b["blueprint_id"] == blueprint_id)
+        return {**summary,
+                "versions": blueprints.list_versions(conn, account_id, blueprint_id),
+                "history": blueprints.history(conn, account_id, blueprint_id),
+                "effective": blueprints.check_effective(conn, account_id, blueprint_id)}
+
+
+@app.get("/blueprints/{blueprint_id}/versions/{version}")
+def get_blueprint_version(blueprint_id: str, version: int, claims: dict = Depends(current_reviewer)):
+    require_blueprint_reader(claims)
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        loaded = blueprints.load_version(conn, account_id, blueprint_id, version)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="Blueprint version not found")
+        loaded["problems"] = blueprints.validate_against_inventory(conn, account_id, loaded["content"])
+        return loaded
+
+
+@app.get("/blueprints/{blueprint_id}/compare/{before}/{after}")
+def compare_blueprint_versions(
+    blueprint_id: str, before: int, after: int, claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_reader(claims)
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        try:
+            return blueprints.compare_versions(conn, account_id, blueprint_id, before, after)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+
+@app.post("/blueprints/{blueprint_id}/versions", status_code=201)
+def create_blueprint_version(
+    blueprint_id: str, request: BlueprintContentRequest, claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_group(claims, "BLUEPRINT_AUTHOR_GROUP", "Blueprint author")
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        try:
+            version = blueprints.create_version(conn, account_id, blueprint_id, claims["sub"], request.content)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"blueprint_id": blueprint_id, "version": version}
+
+
+@app.post("/blueprints/{blueprint_id}/versions/{version}/content")
+def update_blueprint_draft(
+    blueprint_id: str, version: int, request: BlueprintContentRequest,
+    claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_group(claims, "BLUEPRINT_AUTHOR_GROUP", "Blueprint author")
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        try:
+            blueprints.update_draft(conn, account_id, blueprint_id, version, claims["sub"], request.content)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"blueprint_id": blueprint_id, "version": version}
+
+
+@app.post("/blueprints/{blueprint_id}/versions/{version}/{action}")
+def blueprint_action(
+    blueprint_id: str, version: int,
+    action: Literal["submit", "approve", "reject", "deprecate", "revoke"],
+    request: BlueprintActionRequest | None = None,
+    claims: dict = Depends(current_reviewer),
+):
+    if action == "submit":
+        require_blueprint_group(claims, "BLUEPRINT_AUTHOR_GROUP", "Blueprint author")
+    else:
+        require_blueprint_group(claims, "BLUEPRINT_APPROVER_GROUP", "Blueprint approver")
+    reason = (request.reason if request else "").strip()
+    if action in {"reject", "deprecate", "revoke"} and not reason:
+        raise HTTPException(status_code=422, detail="A reason is required")
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        args = (conn, account_id, blueprint_id, version, claims["sub"])
+        try:
+            if action == "submit":
+                blueprints.submit(*args)
+            elif action == "approve":
+                blueprints.approve(*args, reason or None)
+            else:
+                getattr(blueprints, action)(*args, reason)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"blueprint_id": blueprint_id, "version": version,
+                "status": blueprints.load_version(conn, account_id, blueprint_id, version)["status"]}

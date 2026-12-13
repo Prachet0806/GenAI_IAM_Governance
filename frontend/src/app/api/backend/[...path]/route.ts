@@ -21,6 +21,11 @@ function allowed(path: string[], method: string): boolean {
       "operations/integrations",
       "operations/jobs",
       "operations/audit",
+      "ai-assets",
+      "blueprints",
+      /^blueprints\/[^/]+$/,
+      /^blueprints\/[^/]+\/versions\/\d+$/,
+      /^blueprints\/[^/]+\/compare\/\d+\/\d+$/,
       /^reviews\/[^/]+$/,
       /^reviews\/[^/]+\/history$/,
       /^campaigns\/[^/]+$/,
@@ -39,6 +44,7 @@ function allowed(path: string[], method: string): boolean {
       /^snapshots\/[^/]+\/invalidate$/,
       /^approvals\/[^/]+\/decision$/,
       /^exports$/,
+      /^blueprints(\/[^/]+\/versions(\/\d+\/(content|submit|approve|reject|deprecate|revoke))?)?$/,
     ].some((route) => route.test(joined));
   }
   if (method === "DELETE") return /^campaigns\/[^/]+\/reviewers$/.test(joined);

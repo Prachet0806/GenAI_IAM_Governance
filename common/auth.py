@@ -125,6 +125,8 @@ def identity_summary(claims: dict) -> dict:
         "remediation_approver": os.getenv("REMEDIATION_APPROVER_GROUP", ""),
         "remediation_operator": os.getenv("REMEDIATION_OPERATOR_GROUP", ""),
         "auditor": os.getenv("AUDITOR_GROUP", ""),
+        "blueprint_author": os.getenv("BLUEPRINT_AUTHOR_GROUP", ""),
+        "blueprint_approver": os.getenv("BLUEPRINT_APPROVER_GROUP", ""),
     }
     roles = sorted(role for role, group in role_groups.items() if group and group in groups)
     permissions_by_role = {
@@ -132,7 +134,9 @@ def identity_summary(claims: dict) -> dict:
         "campaign_admin": ["campaigns:manage", "source_coverage:read", "ai_jobs:retry"],
         "remediation_approver": ["remediation:approve", "remediation:read"],
         "remediation_operator": ["remediation:reconcile", "remediation:read"],
-        "auditor": ["audit:read", "exports:read"],
+        "auditor": ["audit:read", "exports:read", "blueprints:read", "ai_assets:read"],
+        "blueprint_author": ["blueprints:read", "blueprints:write", "ai_assets:read"],
+        "blueprint_approver": ["blueprints:read", "blueprints:approve", "ai_assets:read"],
     }
     permissions = sorted({
         permission

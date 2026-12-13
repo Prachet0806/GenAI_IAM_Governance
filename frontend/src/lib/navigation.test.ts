@@ -8,6 +8,7 @@ describe("default workspace", () => {
     expect(defaultWorkspacePath(["remediation_approver"])).toBe("/remediation");
     expect(defaultWorkspacePath(["auditor"])).toBe("/audit");
     expect(defaultWorkspacePath(["remediation_operator"])).toBe("/operations");
+    expect(defaultWorkspacePath(["blueprint_approver"])).toBe("/blueprints");
     expect(defaultWorkspacePath([])).toBe("/access-denied");
   });
 });

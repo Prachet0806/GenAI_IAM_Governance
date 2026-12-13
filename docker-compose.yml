@@ -65,6 +65,8 @@ services:
       REMEDIATION_APPROVER_GROUP: ${REMEDIATION_APPROVER_GROUP:-remediation_approver}
       REMEDIATION_OPERATOR_GROUP: ${REMEDIATION_OPERATOR_GROUP:-remediation_operator}
       AUDITOR_GROUP: ${AUDITOR_GROUP:-auditor}
+      BLUEPRINT_AUTHOR_GROUP: ${BLUEPRINT_AUTHOR_GROUP:-blueprint_author}
+      BLUEPRINT_APPROVER_GROUP: ${BLUEPRINT_APPROVER_GROUP:-blueprint_approver}
     volumes:
       - ./reports:/app/reports
     depends_on:

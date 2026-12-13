@@ -46,7 +46,7 @@ GENAI_MODEL = os.getenv("GENAI_MODEL", "gemini-3.8-flash")
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 
 # Schema/versioning
-SCHEMA_VERSION = "2026-12-ai-asset-inventory"
+SCHEMA_VERSION = "2026-12-ai-blueprints"
 
 
 # --- Runtime getters (avoid import-time freezing for Lambda) ---

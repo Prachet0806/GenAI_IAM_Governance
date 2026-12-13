@@ -8,12 +8,14 @@ import { apiFetch } from "@/lib/api/client";
 import type { AppIdentity } from "@/lib/api/types";
 import { defaultWorkspacePath } from "@/lib/navigation";
 
+const blueprintRoles = ["blueprint_author", "blueprint_approver", "auditor"];
 const workspaceNav = [
   { href: "/reviews", label: "My review queue", icon: "▤", roles: ["reviewer"] },
   { href: "/campaigns", label: "Campaigns", icon: "◫", roles: ["campaign_admin"] },
   { href: "/remediation", label: "Remediation approvals", icon: "✓", roles: ["remediation_approver"] },
   { href: "/audit", label: "Audit and exports", icon: "≡", roles: ["auditor", "campaign_admin"] },
   { href: "/operations", label: "Operations", icon: "⌁", roles: ["remediation_operator"] },
+  { href: "/blueprints", label: "AI Blueprints", icon: "◇", roles: blueprintRoles },
 ];
 
 export function WorkspaceShell({ children }: { children: React.ReactNode }) {
@@ -28,7 +30,10 @@ export function WorkspaceShell({ children }: { children: React.ReactNode }) {
       : pathname.startsWith("/audit") ? (roles.includes("auditor") || roles.includes("campaign_admin") ? "auditor" : "campaign_admin")
         : pathname.startsWith("/operations") ? "remediation_operator" : "reviewer";
   const campaignEvidenceRead = pathname.startsWith("/reviews/") && roles.includes("campaign_admin");
-  const authorized = (requiredRole === "auditor" && roles.includes("campaign_admin")) || roles.includes(requiredRole) || campaignEvidenceRead;
+  const blueprintRead = pathname.startsWith("/blueprints") && blueprintRoles.some((role) => roles.includes(role));
+  const authorized = !pathname.startsWith("/blueprints")
+    ? (requiredRole === "auditor" && roles.includes("campaign_admin")) || roles.includes(requiredRole) || campaignEvidenceRead
+    : blueprintRead;
   const name = identity?.display_name || session?.user?.name || session?.user?.email || "Reviewer";
   const initials = name.trim().split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "R";
   return (
@@ -66,5 +71,6 @@ function titleForPath(path: string) {
   if (path.startsWith("/remediation")) return "Remediation approval";
   if (path.startsWith("/audit")) return "Audit and exports";
   if (path.startsWith("/operations")) return "Platform operations";
+  if (path.startsWith("/blueprints")) return "AI Blueprints";
   return "Reviewer";
 }
