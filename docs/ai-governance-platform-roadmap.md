@@ -2,7 +2,7 @@
 
 Separate initiative. [IAM governance roadmap](roadmap.md) keeps Release 1/2 commitments; nothing here changes those gates or authorizes work in them. [AI governance](ai-governance.md) covers how *this application* uses an AI provider. This roadmap covers a different boundary: how an *organization's* agents use identities, models, MCP servers, tools and data.
 
-Status (2026-12-13): proposal only. No code, tables or routes exist for any milestone below.
+Status (2026-12-13): M0 done (`main` merged at `5d14930`, CI green). M1 storage layer implemented locally: `common/ai_assets/`, migration `0016`, `tests/test_ai_assets.py` (passes on SQLite and PostgreSQL 17). No API route, UI or discovery connector yet; M2–M9 not started.
 
 ## Starting point
 
@@ -12,9 +12,7 @@ Non-goals: conversational/model-backed Q&A (the deterministic review Q&A stays a
 
 ## M0 — branch stabilization (P0)
 
-Checked 2026-12-13: `upgrade` is 3 ahead / 1 behind `origin/main`, merge base `9b0adf1`. The main-only commit is the PR #1 merge whose tree equals `9b0adf1`, so syncing is a conflict-free merge. The local worktree also has uncommitted changes across API, AI, lambdas, tests and dependencies on top of `c60d978`; commit or discard them before branching. Migration head is `0015`; the first milestone migration is `0016`.
-
-Exit: `main` merged into `upgrade`, worktree clean, full CI green at that revision, migration head confirmed on SQLite and PostgreSQL.
+Done 2026-12-13: pending work committed (`fa40e45`), PR #1 merge from `main` (tree identical to `9b0adf1`) merged into `upgrade` (`5d14930`), pushed, CI green.
 
 ## Tracks and milestones
 
@@ -52,6 +50,8 @@ Runtime authorization never runs through the `REVIEW_EXPLANATION` job system.
 ## Milestone contracts
 
 **M1 inventory.** Asset kinds: agent, model, MCP server, tool, resource, human owner. Tables: `ai_assets`, `ai_asset_relationships`, `ai_asset_owners`, `ai_asset_observations`, `ai_asset_sources`. Exit: register each kind; every agent has an owner; tool-to-agent relationships; discovery source and observation time recorded; added/removed/modified detected; history preserved; account isolation tested.
+
+M1 as built: a registered source (`MANUAL`, `MCP`, `CONFIG`) reports its **complete** asset set per observation. Asset kinds are `AGENT`, `MODEL`, `MCP_SERVER`, `TOOL`, `RESOURCE`; human owners are `USER`/`TEAM` rows on an asset, and an agent without one is rejected. Relations are typed by endpoint: `USES_MODEL`, `USES_TOOL`, `CONNECTS_TO` (agent →), `PROVIDES_TOOL` (MCP server → tool), `ACCESSES` (tool → resource). `asset_id = stable_id(account, kind, external_id)`, so the same external id in two accounts is two assets; owners are part of `content_sha256`, so an ownership change is a modification. Observations per source must be strictly newer (the source row's `last_observed_at` update orders and serializes them); an identical resend is idempotent, a different report at the same time is refused. Observation rows are immutable on both databases. `diff_observation` compares against the same source's previous observation. Not yet: a merged current view across sources, API/UI, and invalidating approvals (needs M3).
 
 **M2 MCP discovery.** Controlled client connects to a configured server, lists tools, records server/tool identity, canonical input-schema hash, and a deterministic capability class (read, write, external communication, destructive) with risk. Tool names and descriptions are untrusted metadata, never instructions. A schema change creates a new observation and invalidates every approval bound to the old hash.
 
