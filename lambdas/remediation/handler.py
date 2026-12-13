@@ -36,7 +36,7 @@ def _should_detach(
     denylist: set | None = None,
 ):
     """Deny exact names/ARNs or explicit *substring* patterns; allow exact only."""
-    allow = {_norm(a) for a in (allowlist if allowlist is not None else config.get_allowlist())}
+    allow = {_norm(a) for a in (allowlist if allowlist is not None else config.get_allowlist())} - {""}
     deny = {_norm(d) for d in config.MANDATORY_DENYLIST}
     deny.update(_norm(d) for d in (denylist if denylist is not None else config.get_denylist()))
     name, arn = _norm(role_name), _norm(role_arn)
@@ -49,7 +49,7 @@ def _should_detach(
                 return False, f"Denied by denylist pattern ({entry})"
         elif name == entry or arn == entry:
             return False, f"Denied by denylist ({entry})"
-    if allow and not (name in allow or arn in allow):
+    if name not in allow and arn not in allow:
         return False, "Skipped: not in remediation allowlist"
     return True, "Allowed"
 

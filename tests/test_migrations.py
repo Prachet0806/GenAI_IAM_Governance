@@ -1,5 +1,6 @@
 """Migration integrity and database integration checks."""
 
+import json
 import os
 import shutil
 import sqlite3
@@ -189,6 +190,64 @@ def postgres_schema(monkeypatch):
         with admin.cursor() as cur:
             cur.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
         admin.close()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+def test_export_pages_count_only_visible_records(backend, request, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from api import review_service
+    from common import auth
+    from common.db import db
+
+    if backend == "postgres":
+        request.getfixturevalue("postgres_schema")
+        migrate.apply_postgres()
+    else:
+        _set_sqlite(monkeypatch, tmp_path / "exports.db")
+        migrate.apply_sqlite()
+
+    account_a, account_b = "111111111111", "222222222222"
+    monkeypatch.setenv("AUDITOR_GROUP", "auditors")
+    monkeypatch.setenv("OIDC_ACCOUNT_SCOPE_CLAIM", "accounts")
+    monkeypatch.setattr(auth, "verify_access_token", lambda token: {
+        "sub": "auditor", "groups": ["auditors"], "accounts": [token],
+    })
+    records = [
+        ("success", {"account_scopes": [account_a]}),
+        ("success", {"campaign_id": "campaign-a", "account_scopes": [account_b]}),
+        ("success", {"account_scopes": [account_a, account_b]}),
+        ("success", {"account_scopes": ["*"]}),
+        ("success", {"account_scopes": [account_a], "campaign_id": "missing"}),
+        ("error", {"account_scopes": [account_a]}),
+        ("success", {"account_scopes": [int(account_a)]}),
+        ("success", {"account_scopes": None}),
+    ]
+    export_ids = [str(uuid4()) for _ in records]
+    with db.get_connection() as conn:
+        cur = conn.cursor()
+        db.execute(cur, "INSERT INTO campaigns(campaign_id,name,account_id) VALUES (?,?,?)",
+                   ("campaign-a", "Campaign A", account_a))
+        for index, ((status, details), export_id) in enumerate(zip(records, export_ids)):
+            db.execute(cur, """INSERT INTO audit_logs(id,timestamp,level,action,status,details)
+                VALUES (?,'2026-01-01T00:00:00Z','INFO','export_audit',?,?)""",
+                (str(index), status, json.dumps({"export_run_id": export_id, **details})))
+
+    client = TestClient(review_service.app)
+    headers = {"Authorization": f"Bearer {account_a}"}
+    for offset, expected in enumerate(([export_ids[1]], [export_ids[0]], [])):
+        response = client.get(f"/exports?limit=1&offset={offset}", headers=headers)
+        assert response.status_code == 200
+        payload = response.json()
+        assert [item["export_id"] for item in payload["exports"]] == expected
+        assert payload["total"] == 2
+        assert payload["has_more"] is (offset == 0)
+
+    response = client.get("/exports", headers={"Authorization": "Bearer *"})
+    assert response.status_code == 200
+    assert [item["export_id"] for item in response.json()["exports"]] == [
+        export_ids[index] for index in (7, 6, 3, 2, 1, 0)
+    ]
 
 
 def test_postgres_fresh_install_and_concurrent_migration(postgres_schema):

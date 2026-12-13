@@ -325,10 +325,9 @@ def discover_identities(event, context):
         # transaction or the global inventory/remediation mutex.
         for user in _iter_identities():
             try:
-                u_id = user["UserId"]
-                u_name = user["UserName"]
-                u_arn = user["Arn"]
-                created_at = user["CreateDate"].isoformat()
+                if not {"UserId", "UserName", "Arn"} <= user.keys():
+                    raise ValueError("IAM user is missing required identity fields")
+                user["CreateDate"].isoformat()
                 policies = list(user.get("Policies", []))
                 discovered_users.append(user)
                 for policy in policies:

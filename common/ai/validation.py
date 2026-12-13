@@ -16,7 +16,6 @@ CLAIM_TYPES = {
 def expected_claims(bundle: dict) -> dict:
     binding = bundle["binding"]
     assessment = bundle["assessment"]
-    completeness = assessment.get("evidence_completeness") or {}
     reason_codes = assessment.get("reason_codes") or []
     result = {
         "POLICY_ATTACHMENT_OBSERVED": {

@@ -1359,7 +1359,7 @@ def request_remediation_reconciliation(
         review = repo.fetch_review_for_decision(conn, review_id)
         if not review:
             raise HTTPException(status_code=404, detail="Review not found")
-        campaign = require_campaign_scope(conn, claims, review[1])
+        require_campaign_scope(conn, claims, review[1])
         repo.lock_inventory_remediation(conn)
         request_id = repo.request_remediation_reconciliation(
             conn, review_id, claims["sub"], reason,
@@ -1437,14 +1437,14 @@ def _export_record(conn, export_id: str, claims: dict):
     if not re.fullmatch(r"[0-9a-fA-F-]{36}", export_id):
         raise HTTPException(status_code=404, detail="Export not found")
     cur = conn.cursor()
-    db.execute(cur, """SELECT id,timestamp,status,details FROM audit_logs
+    db.execute(cur, """SELECT id,timestamp,status,CAST(details AS TEXT) FROM audit_logs
         WHERE action='export_audit' AND status='success' ORDER BY timestamp DESC""")
     for row in cur.fetchall():
         try:
             details = json.loads(row[3]) if row[3] else {}
         except (TypeError, json.JSONDecodeError):
             continue
-        if details.get("export_run_id") != export_id:
+        if not isinstance(details, dict) or details.get("export_run_id") != export_id:
             continue
         scopes = details.get("account_scopes")
         campaign_id = details.get("campaign_id")
@@ -1506,27 +1506,73 @@ def list_exports(
     offset: int = Query(default=0, ge=0),
     claims: dict = Depends(current_reviewer),
 ):
-    _audit_reader_scope(claims)
+    scopes, _role = _audit_reader_scope(claims)
+    if db._is_sqlite_now():
+        document = "CASE WHEN json_valid(details) THEN details END"
+        valid_run_id = """length(run_id)=36 AND run_id NOT GLOB '*[^0-9a-fA-F-]*'
+                       AND instr(run_id,char(0))=0"""
+        scopes_are_array = "json_type(export_scopes)='array'"
+        scope_elements = "json_each"
+        scope_is_string = "scope.type='text'"
+        scope_value = "scope.value"
+    else:
+        # Some legacy PostgreSQL audit tables retained TEXT after migration.
+        document = """CASE WHEN pg_input_is_valid(details::text, 'jsonb')
+                      THEN details::jsonb END"""
+        valid_run_id = "run_id ~ '^[0-9a-fA-F-]{36}$'"
+        scopes_are_array = "jsonb_typeof(export_scopes)='array'"
+        scope_elements = "jsonb_array_elements"
+        scope_is_string = "jsonb_typeof(scope.value)='string'"
+        scope_value = "(scope.value #>> '{}')"
+
+    values: list = []
+    campaign_scope = workspaces._scope_filter("c.account_id", scopes, values)
+    account_scope = workspaces._scope_filter(scope_value, scopes, values)
+    campaign_visible = "c.campaign_id IS NOT NULL"
+    unbound_visible = "1=1"
+    if campaign_scope:
+        campaign_visible += f" AND {campaign_scope}"
+        # An account-scoped export is visible only if every account is in scope.
+        unbound_visible = f"""{scopes_are_array} AND NOT EXISTS (
+            SELECT 1 FROM {scope_elements}(
+                CASE WHEN {scopes_are_array} THEN export_scopes ELSE '[]' END
+            ) AS scope WHERE NOT COALESCE(({scope_is_string} AND {account_scope}), FALSE)
+        )"""
+
     with db.get_connection() as conn:
         cur = conn.cursor()
-        db.execute(cur, """SELECT id,timestamp,status,details FROM audit_logs
-            WHERE action='export_audit' ORDER BY timestamp DESC,id DESC""")
-        visible = []
-        for row in cur.fetchall():
-            try:
-                details = json.loads(row[3]) if row[3] else {}
-            except (TypeError, json.JSONDecodeError):
+        db.execute(cur, f"""WITH export_logs AS (
+            SELECT id,timestamp,status,{document} AS document
+            FROM audit_logs WHERE action='export_audit' AND status='success'
+        ), export_records AS (
+            SELECT id,timestamp,status,document,document ->> 'export_run_id' AS run_id,
+                NULLIF(document ->> 'campaign_id', '') AS campaign_ref,
+                document -> 'account_scopes' AS export_scopes
+            FROM export_logs
+        ), visible AS (
+            SELECT e.id,e.timestamp,e.status,e.run_id,e.document
+            FROM export_records e LEFT JOIN campaigns c ON c.campaign_id=e.campaign_ref
+            WHERE {valid_run_id} AND (
+                (e.campaign_ref IS NOT NULL AND {campaign_visible})
+                OR (e.campaign_ref IS NULL AND {unbound_visible})
+            )
+        ), page AS (
+            SELECT * FROM visible ORDER BY timestamp DESC,id DESC LIMIT ? OFFSET ?
+        )
+        SELECT totals.total,page.run_id,page.timestamp,page.status,CAST(page.document AS TEXT)
+        FROM (SELECT COUNT(*) AS total FROM visible) AS totals LEFT JOIN page ON TRUE
+        ORDER BY page.timestamp DESC,page.id DESC""",
+            [*values, limit, min(offset, (1 << 63) - 1)])
+        rows = cur.fetchall()
+        total = rows[0][0]
+        exports = []
+        for _, run_id, created_at, status, document_json in rows:
+            if run_id is None:
                 continue
-            run_id = details.get("export_run_id")
-            if not run_id:
-                continue
-            try:
-                record = _export_record(conn, run_id, claims)
-            except HTTPException:
-                continue
-            visible.append({
-                "export_id": run_id, "created_at": record["created_at"],
-                "status": record["status"], "requested_by": details.get("requested_by"),
+            details = json.loads(document_json)
+            exports.append({
+                "export_id": run_id, "created_at": str(created_at),
+                "status": status, "requested_by": details.get("requested_by"),
                 "campaign_id": details.get("campaign_id"),
                 "record_count": details.get("record_count", 0),
                 "csv_sha256": details.get("csv_sha256"),
@@ -1534,9 +1580,8 @@ def list_exports(
                 "evidence_sha256": details.get("evidence_sha256"),
                 "manifest_sha256": details.get("manifest_sha256"),
             })
-        return {"exports": visible[offset:offset + limit], "limit": limit,
-                "offset": offset, "total": len(visible),
-                "has_more": offset + limit < len(visible)}
+        return {"exports": exports, "limit": limit, "offset": offset,
+                "total": total, "has_more": offset + limit < total}
 
 
 @app.post("/exports", status_code=201)

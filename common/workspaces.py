@@ -159,7 +159,6 @@ def snapshot_candidates(conn, scopes: list[str] | None, *, account_id=None, limi
     for row in rows:
         coverage = json.loads(row[5]) if row[5] else {}
         current = row[0] == row[12]
-        latest = row[11] == row[0]
         eligible = repo.eligible_published_snapshot(conn, row[1], row[2])
         items.append({
             "snapshot_id": row[0], "account_id": row[1], "source_scope": row[2],

@@ -53,20 +53,28 @@ def _peak_rss_bytes() -> int | None:
 
 
 def _git(args: list[str]) -> str:
-    result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=False)
-    return result.stdout.strip() if result.returncode == 0 else "unavailable"
+    try:
+        return subprocess.check_output(
+            ["git", *args], cwd=ROOT, stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
 
 
 def _workspace_sha256() -> str:
     digest = hashlib.sha256()
-    diff = subprocess.run(["git", "diff", "HEAD", "--binary"], cwd=ROOT,
-                          capture_output=True, check=True)
-    digest.update(diff.stdout)
-    untracked = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
-        cwd=ROOT, capture_output=True, check=True,
-    )
-    for relative in sorted(path for path in untracked.stdout.split(b"\0") if path):
+    try:
+        diff = subprocess.check_output(
+            ["git", "diff", "HEAD", "--binary"], cwd=ROOT, stderr=subprocess.DEVNULL,
+        )
+        untracked = subprocess.check_output(
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+            cwd=ROOT, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    digest.update(diff)
+    for relative in sorted(path for path in untracked.split(b"\0") if path):
         digest.update(relative)
         digest.update((ROOT / os.fsdecode(relative)).read_bytes())
     return digest.hexdigest()
@@ -220,7 +228,9 @@ def run(manifest: dict, db_url: str, image_digest: str | None = None,
         "schema_version": "floci-benchmark-result-v1", "pass": True,
         "profile": manifest["profile"], "seed": manifest["seed"],
         "account_id": manifest["account_id"], "commit": _git(["rev-parse", "HEAD"]),
-        "working_tree_status_sha256": hashlib.sha256(status.encode()).hexdigest(),
+        "working_tree_status_sha256": (
+            "unknown" if status == "unknown" else hashlib.sha256(status.encode()).hexdigest()
+        ),
         "workspace_sha256": _workspace_sha256(), "manifest_sha256": manifest_digest,
         "working_tree_clean": status == "", "python": platform.python_version(),
         "floci_version": health.get("version"), "db_backend": "sqlite" if config.db_is_sqlite(db_url) else "postgresql",

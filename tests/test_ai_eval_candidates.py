@@ -8,8 +8,9 @@ from common import ai_artifacts
 from common.ai import provider_controls
 from scripts.build_ai_eval_candidates import ATTACKS, STRATA, build_candidates
 from scripts.evaluate_ai_explanations import evaluate, fixture_sha256, read_jsonl
-from scripts.run_ai_eval_candidates import run, validate_cases
-from tests.test_ai_artifacts import _SuccessfulClient, ai_review
+from scripts import run_ai_eval_candidates as runner
+from scripts.run_ai_eval_candidates import validate_cases
+from tests.test_ai_artifacts import _SuccessfulClient, ai_review as ai_review
 from pathlib import Path
 
 
@@ -47,7 +48,8 @@ def test_thirty_adversarial_candidate_probes_are_blocked_or_omitted():
             assert all(sentinel not in str(payload) for sentinel in case["privacy_sentinels"])
 
 
-def test_runner_uses_worker_boundary_only_after_review(ai_review):
+def test_runner_uses_worker_boundary_only_after_review(ai_review, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
     candidate = build_candidates()[0]
     with pytest.raises(ValueError, match="independent review"):
         validate_cases([candidate])
@@ -57,7 +59,8 @@ def test_runner_uses_worker_boundary_only_after_review(ai_review):
         model="gemini-3.8-flash", prompt=provider_controls.PROMPT_PREFIX,
     )
     fake = _SuccessfulClient()
-    manifest, outputs = run([approved_case], fake, approval, "gemini-3.8-flash")
+    manifest, outputs = runner.run([approved_case], fake, approval, "gemini-3.8-flash")
+    assert manifest["commit_sha"] == "unknown"
     assert manifest["fixture_sha256"] == outputs[0]["fixture_sha256"]
     assert outputs[0]["usage"]["approval_version"] == approval["approval_version"]
     assert len(outputs[0]["usage"]["provider_input_sha256"]) == 64

@@ -1,6 +1,30 @@
 # IAM Access Certification Engine
 
-An evidence-first IAM governance prototype: collect account/source-scoped grant paths, triage frozen policy documents, run human review campaigns, verify audit exports, and gate direct-path remediation. A role-scoped frontend serves reviewers, campaign admins, independent remediation approvers, auditors, and operators. It runs with SQLite or PostgreSQL, a seeded offline dataset, Floci, or live AWS discovery. **It does not calculate a principal's complete effective AWS access and is not production-ready.**
+*GenAI_IAM_Governance · `upgrade`*
+
+An evidence-first IAM access-review engine where **deterministic rules decide and AI can only explain**. It scans AWS IAM and Identity Center, publishes immutable observations, runs human review campaigns, and gates narrow remediation behind independent approval. It does not compute full effective access and is not production-ready.
+
+```mermaid
+flowchart LR
+  S[Scoped scan] --> P[Complete published evidence]
+  P --> R[Deterministic rules]
+  R --> C[Human campaign review]
+  C --> A[Independent approval]
+  A --> D[Dry-run or narrow staged action]
+  P -. minimized approved evidence .-> X[Optional AI explanation]
+  X -. advisory only .-> C
+  F[Failed scan] --> B[Block new campaign and live remediation]
+```
+
+**What's different**
+
+- **AI never decides.** Severity, rule confidence, and evidence completeness are separate deterministic fields. Explanation jobs are default-off, use minimized input under versioned account-scoped approval, and record provenance. Review Q&A checks pinned evidence and abstains when it cannot support a claim. *Tradeoff: more auditability and less automation.*
+- **Failed scans cannot enter new decisions.** Old evidence remains, while new campaigns and live remediation wait for a complete scan.
+- **Remediation is narrow.** Dry-run is the default. Staged live actions cover only direct IAM-user managed-policy detachment and inline-policy deletion, after independent approval and exact-path pre/postflight. Production mutation is code-blocked.
+
+**Evidence:** 21 Python test modules cover migrations, auth, remediation, AI controls, and Floci scenarios; audit exports have SHA-256 verification.
+
+**Not claimed:** Real-provider AI quality; the candidate evaluation corpus is unreviewed.
 
 ## What exists
 
@@ -10,7 +34,7 @@ An evidence-first IAM governance prototype: collect account/source-scoped grant 
 - Default-off advisory explanation jobs and a default-off deterministic, stateless review Q&A endpoint. Explanation provider input is minimized and requires current versioned approval; accepted artifacts record provenance. Neither AI path decides or remediates. The candidate evaluation corpus is unreviewed and no real-provider quality result is claimed.
 - Dry-run remediation by default. Controlled staging live actions support only direct managed IAM **user** policy detachment and direct inline user policy deletion, after independent approval and exact-path pre/postflight. Group, role, trust, and Identity Center paths have no live action; production mutation is code-blocked.
 
-Read [roadmap and release status](docs/roadmap.md), [evidence/risk contract](docs/evidence-and-risk.md), [AI governance](docs/ai-governance.md), [API permission contract](docs/frontend-api-contract.md), [Floci testing](docs/floci.md), [product validation](docs/product-validation.md), and [deployment acceptance](docs/production-readiness.md). These are the maintained docs; generated OpenAPI is in `frontend/openapi.json`.
+Read [roadmap and release status](docs/roadmap.md), [evidence/risk contract](docs/evidence-and-risk.md), [AI governance](docs/ai-governance.md), [AI identity and runtime governance roadmap](docs/ai-governance-platform-roadmap.md) (separate initiative, proposal only), [API permission contract](docs/frontend-api-contract.md), [Floci testing](docs/floci.md), [product validation](docs/product-validation.md), and [deployment acceptance](docs/production-readiness.md). These are the maintained docs; generated OpenAPI is in `frontend/openapi.json`.
 
 ## Local seeded quickstart
 

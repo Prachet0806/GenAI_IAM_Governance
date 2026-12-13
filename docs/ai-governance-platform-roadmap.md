@@ -1,0 +1,84 @@
+# AI identity and runtime governance roadmap
+
+Separate initiative. [IAM governance roadmap](roadmap.md) keeps Release 1/2 commitments; nothing here changes those gates or authorizes work in them. [AI governance](ai-governance.md) covers how *this application* uses an AI provider. This roadmap covers a different boundary: how an *organization's* agents use identities, models, MCP servers, tools and data.
+
+Status (2026-12-13): proposal only. No code, tables or routes exist for any milestone below.
+
+## Starting point
+
+Reuse, do not rebuild: canonical hashing (`common/evidence.py`), immutable collection receipts, source-scoped publication and invalidation (`common/evidence_manifest.py`, `common/snapshot_history.py`, migrations `0012`–`0014`), account authorization (`common/auth.py`), additive provenance pattern (`0015`), and Floci fault/benchmark tooling. What is missing is AI-asset and runtime-action evidence with its own contract.
+
+Non-goals: conversational/model-backed Q&A (the deterministic review Q&A stays as is), LLM-generated authorization decisions, a secrets-management platform, and splitting the existing repository into new top-level packages.
+
+## M0 — branch stabilization (P0)
+
+Checked 2026-12-13: `upgrade` is 3 ahead / 1 behind `origin/main`, merge base `9b0adf1`. The main-only commit is the PR #1 merge whose tree equals `9b0adf1`, so syncing is a conflict-free merge. The local worktree also has uncommitted changes across API, AI, lambdas, tests and dependencies on top of `c60d978`; commit or discard them before branching. Migration head is `0015`; the first milestone migration is `0016`.
+
+Exit: `main` merged into `upgrade`, worktree clean, full CI green at that revision, migration head confirmed on SQLite and PostgreSQL.
+
+## Tracks and milestones
+
+Track A (existing IAM release gates in `roadmap.md`) continues independently. Tracks B and C are this initiative.
+
+| Milestone | Track | Scope | Priority |
+| --- | --- | --- | --- |
+| M1 | B | AI asset inventory and relationships | P0 |
+| M2 | B | MCP discovery and tool classification | P0 |
+| M3 | B | AI Blueprint registry and approval | P0 |
+| M4 | B | Agent identity and ownership | P1 |
+| M5 | B | Delegation and scoped credentials | P1 |
+| M6 | C | Runtime PDP and MCP gateway (PEP) | P1 |
+| M7 | C | Action telemetry and audit | P1 |
+| M8 | C | Drift detection | P2 |
+| M9 | C | AI usage/cost attribution | P3 |
+
+The initiative is not meaningful until M1, M3 and M6 are done: asset inventory, versioned Blueprints, and runtime tool authorization with demonstrated enforcement.
+
+## Module boundaries
+
+| Module | Responsibility |
+| --- | --- |
+| `common/evidence.py` | Shared canonicalization; unchanged contract |
+| `common/evidence_manifest.py`, `common/repo.py`, `common/workspaces.py` | Existing IAM only; no AI-asset persistence added here |
+| `common/ai/` | Existing advisory AI; shares no authority or jobs with runtime enforcement |
+| `common/ai_assets/` | Inventory, discovery, relationships, asset risk; own repository module |
+| `common/blueprints/` | Design-governance objects and approval |
+| `common/agent_identity/` | Agent principals, ownership, delegation, scoped credentials |
+| `common/policy_engine/` | Deterministic PDP |
+| `common/runtime/` | Gateway integration, execution telemetry, drift |
+
+Runtime authorization never runs through the `REVIEW_EXPLANATION` job system.
+
+## Milestone contracts
+
+**M1 inventory.** Asset kinds: agent, model, MCP server, tool, resource, human owner. Tables: `ai_assets`, `ai_asset_relationships`, `ai_asset_owners`, `ai_asset_observations`, `ai_asset_sources`. Exit: register each kind; every agent has an owner; tool-to-agent relationships; discovery source and observation time recorded; added/removed/modified detected; history preserved; account isolation tested.
+
+**M2 MCP discovery.** Controlled client connects to a configured server, lists tools, records server/tool identity, canonical input-schema hash, and a deterministic capability class (read, write, external communication, destructive) with risk. Tool names and descriptions are untrusted metadata, never instructions. A schema change creates a new observation and invalidates every approval bound to the old hash.
+
+**M3 Blueprints.** A Blueprint binds owner, agent, approved models, MCP servers, tools (by exact asset version and schema hash, not name), resource boundaries, permission rules, restrictions, approval, and content hash. Lifecycle: draft → validate → submit → approve/reject → publish immutable version → compare → deprecate → revoke.
+
+**M4–M5 identity and delegation.** Chain: authenticated human → agent owner → agent principal → delegation grant → approved tool permissions. An agent never inherits its owner's full access. Unique principal IDs, delegation policies, short-lived scoped tokens from a dedicated signing key, expiry, revocation, delegation audit events, cross-agent isolation.
+
+**M6 enforcement.** Gateway (PEP) intercepts tool calls; PDP decides `ALLOW`, `DENY` or `REQUIRE_APPROVAL` from agent identity, owner, delegation, Blueprint version, MCP server, tool, schema hash, parameters, resource scope and execution context. A decision is bound to one execution request and cannot be replayed. Human approval is bound to the exact action and parameters; any parameter change invalidates it. The gateway must be the only network path to protected servers: tests prove direct access is blocked, not only that the gateway denies.
+
+**M7–M9 telemetry, drift, cost.** Tables: `agent_executions`, `agent_tool_invocations`, `agent_policy_decisions`, `agent_execution_events`, `agent_drift_findings`. Record agent, owner, execution and parent execution IDs, Blueprint version, tool and schema version, decision, outcome, time and evidence hash. Drift findings: unapproved tool, model substitution, unexpected MCP server, changed schema, expired delegation, policy violation, repeated denials. Runtime events have their own schema and lifecycle; audit reconstruction may inform but not share it.
+
+## Test environment and release gate
+
+Synthetic MCP fixture: one agent, two MCP servers, five tools, two owners, three Blueprint versions, plus deliberate unauthorized calls. Run under Floci fault tooling.
+
+| Scenario | Expected |
+| --- | --- |
+| Approved agent, approved tool | Allow |
+| Unregistered tool | Deny |
+| Tool schema changed | Require reapproval |
+| Expired delegation | Deny |
+| Another agent's credential | Deny |
+| Revoked Blueprint | Deny |
+| Parameters differ from approved action | Re-evaluate; deny if not covered |
+| Gateway unavailable | Fail closed |
+| Duplicate invocation | Rejected as replay |
+| Audit persistence fails | No recorded successful authorization |
+| Direct call to protected MCP server | Unreachable |
+
+Also: property-based tests for PDP evaluation; concurrency tests for credential revocation and Blueprint changes racing in-flight calls. The change discipline at the end of [roadmap.md](roadmap.md) (immutable migrations, SQLite/PostgreSQL parity, route/BFF/OpenAPI checks, separate local/CI/staging evidence at one revision) applies unchanged.

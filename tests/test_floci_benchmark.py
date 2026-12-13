@@ -5,6 +5,7 @@ import pytest
 
 from benchmarks.floci_fixture import make_manifest
 from benchmarks.report import summarize
+from benchmarks import run_floci_benchmark
 from benchmarks.run_floci_benchmark import _fresh_db
 from benchmarks.risk_sql_profile import _normalized, _p95, profile_risk_stage
 from common.db import db
@@ -49,6 +50,13 @@ def test_existing_sqlite_database_is_not_reused(tmp_path):
     path.write_bytes(b"existing")
     with pytest.raises(RuntimeError, match="already exists"):
         _fresh_db(f"sqlite:///{path}")
+
+
+def test_benchmark_provenance_is_unknown_outside_git(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_floci_benchmark, "ROOT", tmp_path)
+    assert run_floci_benchmark._git(["rev-parse", "HEAD"]) == "unknown"
+    assert run_floci_benchmark._git(["status", "--porcelain"]) == "unknown"
+    assert run_floci_benchmark._workspace_sha256() == "unknown"
 
 
 def test_risk_sql_profiler_counts_client_calls_without_changing_results(tmp_path, monkeypatch):

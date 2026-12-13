@@ -9,7 +9,7 @@ from common.ai.validation import validate_claim
 from common import auth, repo, workflow
 from tests.test_evidence_workflow import ACCOUNT_A
 from common.db import db
-from tests.test_ai_artifacts import ai_review, _auth_post
+from tests.test_ai_artifacts import _auth_post, ai_review as ai_review
 
 
 @pytest.fixture(autouse=True)

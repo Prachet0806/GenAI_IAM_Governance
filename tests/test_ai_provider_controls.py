@@ -12,7 +12,7 @@ from common.ai import provider_controls
 from common.db import db
 from api.review_service import operations_integrations
 from lambdas.ai_explanation import handler as ai_worker
-from tests.test_ai_artifacts import _SuccessfulClient, _auth_post, ai_review
+from tests.test_ai_artifacts import _SuccessfulClient, _auth_post, ai_review as ai_review
 from tests.test_evidence_workflow import ACCOUNT_A
 
 

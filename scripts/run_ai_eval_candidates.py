@@ -38,7 +38,12 @@ def validate_cases(cases: list[dict]) -> None:
 
 def run(cases: list[dict], client, approval: dict, model: str) -> tuple[dict, list[dict]]:
     digest = fixture_sha256(cases)
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        commit = "unknown"
     manifest = {
         "commit_sha": commit, "worker": "lambdas.ai_explanation.handler",
         "model": model, "region": provider_controls.REGION,
