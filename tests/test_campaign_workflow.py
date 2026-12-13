@@ -364,3 +364,11 @@ def test_operations_audit_applies_operator_account_scope(tmp_path, monkeypatch):
     response = _request(client, "GET", "/operations/audit", "operator")
     assert response.status_code == 200
     assert [event["event_id"] for event in response.json()["events"]] == ["AUDIT-C1"]
+
+
+def test_empty_export_is_a_conflict_not_an_outage(tmp_path, monkeypatch):
+    client, _ = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(repo, "fetch_reviews_for_export", lambda *args, **kwargs: [])
+    monkeypatch.chdir(tmp_path)
+    response = _request(client, "POST", "/exports", "admin", {})
+    assert response.status_code == 409, response.text

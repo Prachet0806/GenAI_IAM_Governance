@@ -13,11 +13,19 @@ export class ApiError extends Error {
   }
 }
 
+// Parallel queries share one session read, so a near-expiry token is refreshed
+// once; identity providers may revoke a session when a refresh token is reused.
+let sessionRequest: ReturnType<typeof getSession> | null = null;
+function sharedSession() {
+  sessionRequest ??= getSession().finally(() => { sessionRequest = null; });
+  return sessionRequest;
+}
+
 export async function apiFetch<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
-  const session = await getSession();
+  const session = await sharedSession();
   if (!session || session.error) {
     throw new ApiError("Your organization session has expired. Sign in again.", 401, "AUTHENTICATION_REQUIRED");
   }

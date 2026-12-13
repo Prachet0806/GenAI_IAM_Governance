@@ -29,10 +29,16 @@ _SENSITIVE = re.compile(
     r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
     re.I,
 )
+# A UUID's last group can be 12 digits and look like an account ID.
+_QUOTED_UUID = re.compile(r'"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"')
 
 
 class ApprovalRejected(ValueError):
     """The configured approval or final payload cannot authorize a submission."""
+
+
+def _has_sensitive(payload: dict) -> bool:
+    return bool(_SENSITIVE.search(_QUOTED_UUID.sub('""', evidence.canonical_json(payload))))
 
 
 def prompt_sha256(prompt: str) -> str:
@@ -77,7 +83,7 @@ def provider_payload(context: dict) -> dict:
         "reason_codes": codes,
         "effective_access_evaluated": False,
     }
-    if _SENSITIVE.search(evidence.canonical_json(payload)):
+    if _has_sensitive(payload):
         raise ApprovalRejected("Final provider payload contains a prohibited identifier")
     return payload
 
@@ -142,6 +148,6 @@ def current_approval(
             "effective_access_evaluated",
         } or payload.get("effective_access_evaluated") is not False:
             raise ApprovalRejected("Final provider payload schema mismatch")
-        if _SENSITIVE.search(evidence.canonical_json(payload)):
+        if _has_sensitive(payload):
             raise ApprovalRejected("Final provider payload contains a prohibited identifier")
     return value

@@ -33,4 +33,12 @@ describe("apiFetch error responses", () => {
     });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it("shares one session read across parallel requests", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 200 }));
+    await Promise.all([apiFetch("campaigns"), apiFetch("snapshots"), apiFetch("me")]);
+    expect(getSession).toHaveBeenCalledTimes(1);
+    await apiFetch("me");
+    expect(getSession).toHaveBeenCalledTimes(2);
+  });
 });

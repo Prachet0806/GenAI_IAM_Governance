@@ -1454,8 +1454,12 @@ def _export_record(conn, export_id: str, claims: dict):
     if not re.fullmatch(r"[0-9a-fA-F-]{36}", export_id):
         raise HTTPException(status_code=404, detail="Export not found")
     cur = conn.cursor()
+    # Narrow in SQL (export_id is hex/dash only, so no LIKE wildcards); the exact
+    # match on the parsed export_run_id below still decides.
     db.execute(cur, """SELECT id,timestamp,status,CAST(details AS TEXT) FROM audit_logs
-        WHERE action='export_audit' AND status='success' ORDER BY timestamp DESC""")
+        WHERE action='export_audit' AND status='success'
+          AND CAST(details AS TEXT) LIKE ? ORDER BY timestamp DESC""",
+        (f"%{export_id}%",))
     for row in cur.fetchall():
         try:
             details = json.loads(row[3]) if row[3] else {}
@@ -1622,6 +1626,8 @@ def request_audit_export(request: ExportRequest, claims: dict = Depends(current_
         )
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from None
+    except LookupError:
+        raise HTTPException(status_code=409, detail="There are no access review records to export") from None
     except Exception:
         raise HTTPException(status_code=503, detail="The audit export could not be generated") from None
     return {"export_id": result["export_run_id"], "status": "complete",

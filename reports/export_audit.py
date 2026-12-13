@@ -59,6 +59,8 @@ def export_audit_report(*, campaign_id: str | None = None,
             annotations = {}
             source_manifests = {}
             review_manifests = {}
+            eligibility = {}
+            invalidations = {}
             for row in rows:
                 if row[15] and row[15] not in source_manifests:
                     source_manifests[row[15]] = evidence_manifest.source_manifest(
@@ -69,24 +71,24 @@ def export_audit_report(*, campaign_id: str | None = None,
                 )
                 if pinned:
                     review_manifests[row[0]] = pinned
+                if row[15] and row[15] not in invalidations:
+                    invalidations[row[15]] = repo.list_evidence_invalidations(conn, row[15])
                 assessment = repo.review_assessment_payload(conn, row[0])
                 eligible = None
                 if pinned:
                     body = pinned["manifest"]
-                    current = repo.eligible_published_snapshot(
-                        conn, body["account_id"], body["source_scope"],
-                    )
-                    eligible = bool(current and current["snapshot_id"] == body["snapshot_id"])
+                    key = (body["account_id"], body["source_scope"], body["snapshot_id"])
+                    if key not in eligibility:
+                        current = repo.eligible_published_snapshot(conn, *key[:2])
+                        eligibility[key] = bool(current and current["snapshot_id"] == key[2])
+                    eligible = eligibility[key]
                 annotations[row[0]] = {
                     "assessment": assessment,
                     "source_manifest_sha256": (
                         pinned["manifest"]["source_manifest_sha256"] if pinned else None
                     ),
                     "review_manifest_sha256": pinned["sha256"] if pinned else None,
-                    "evidence_invalidations": (
-                        repo.list_evidence_invalidations(conn, row[15])
-                        if row[15] else []
-                    ),
+                    "evidence_invalidations": invalidations.get(row[15], []),
                     "current_snapshot_eligible_at_export": eligible,
                     "eligibility_checked_at": ts.isoformat() if pinned else None,
                 }
@@ -95,7 +97,7 @@ def export_audit_report(*, campaign_id: str | None = None,
             raise ValueError(f"Export exceeds the {max_rows} record limit")
 
         if not rows:
-            raise RuntimeError(
+            raise LookupError(
                 "No access review records to export (blocking empty artifact)."
             )
 

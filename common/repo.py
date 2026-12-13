@@ -1803,8 +1803,39 @@ def fetch_reviews_for_export(conn, *, campaign_id: str | None = None,
         """,
         values,
     )
+    raw_rows = cur.fetchall()
+    # Load per-review event tables once, not once per exported review.
+    decisions_by_review: dict = {}
+    workflow_by_campaign: dict = {}
+    review_ids = [raw[0] for raw in raw_rows]
+    campaign_ids = sorted({raw[1] for raw in raw_rows if raw[1] is not None})
+    if review_ids:
+        db.execute(
+            cur,
+            """SELECT review_id,event_id,decision,reviewer_sub,reviewer_comment,
+                      decided_at,ai_artifact_id,snapshot_id,grant_id,
+                      observation_id,risk_assessment_id,decision_origin
+               FROM review_decision_events WHERE review_id IN ("""
+            + ",".join("?" for _ in review_ids) + ") ORDER BY decided_at,event_id",
+            review_ids,
+        )
+        for review_id, *event in cur.fetchall():
+            decisions_by_review.setdefault(review_id, []).append(event)
+    if campaign_ids:
+        db.execute(
+            cur,
+            """SELECT campaign_id,review_id,event_id,event_type,actor_sub,created_at,
+                      previous_value,new_value,details
+               FROM review_workflow_events WHERE campaign_id IN ("""
+            + ",".join("?" for _ in campaign_ids) + ") ORDER BY created_at,event_id",
+            campaign_ids,
+        )
+        for campaign, *event in cur.fetchall():
+            workflow_by_campaign.setdefault(campaign, []).append(event)
+    no_remediation = {"approval_events": [], "action_events": [],
+                      "reconciliation_events": []}
     results = []
-    for raw in cur.fetchall():
+    for raw in raw_rows:
         row = list(raw)
         ai = ai_artifacts.projection(conn, row[0])
         row[7] = ai.get("summary")
@@ -1812,16 +1843,6 @@ def fetch_reviews_for_export(conn, *, campaign_id: str | None = None,
         row[12] = ai.get("model")
         row[13] = ai.get("prompt_version")
         row[14] = ai.get("generated_at")
-        event_cur = conn.cursor()
-        db.execute(
-            event_cur,
-            """SELECT event_id,decision,reviewer_sub,reviewer_comment,
-                      decided_at,ai_artifact_id,snapshot_id,grant_id,
-                      observation_id,risk_assessment_id,decision_origin
-               FROM review_decision_events WHERE review_id=?
-               ORDER BY decided_at,event_id""",
-            (row[0],),
-        )
         decision_events = [
             {"event_id": event_id, "decision": decision,
              "reviewer_sub": reviewer_sub, "reviewer_comment": comment,
@@ -1833,26 +1854,20 @@ def fetch_reviews_for_export(conn, *, campaign_id: str | None = None,
             for event_id, decision, reviewer_sub, comment, decided_at,
                 artifact_id, snapshot_id, grant_id, observation_id,
                 assessment_id, origin
-            in event_cur.fetchall()
+            in decisions_by_review.get(row[0], [])
         ]
-        db.execute(
-            event_cur,
-            """SELECT event_id,event_type,actor_sub,created_at,
-                      previous_value,new_value,details
-               FROM review_workflow_events WHERE campaign_id=?
-                 AND (review_id IS NULL OR review_id=?)
-               ORDER BY created_at,event_id""",
-            (row[1], row[0]),
-        )
         workflow_events = [
             {"event_id": event_id, "event_type": kind,
              "actor_sub": actor, "created_at": str(created_at),
              "previous_value": previous, "new_value": new,
              "details": json.loads(details)}
-            for event_id, kind, actor, created_at, previous, new, details
-            in event_cur.fetchall()
+            for event_review, event_id, kind, actor, created_at, previous, new, details
+            in workflow_by_campaign.get(row[1], [])
+            if event_review is None or event_review == row[0]
         ]
-        remediation = remediation_history(conn, row[0])
+        # Approvals, declines and actions all require a REVOKED decision.
+        remediation = (remediation_history(conn, row[0]) if row[5] == "REVOKED"
+                       else no_remediation)
         row.extend((
             ai.get("authority"), ai.get("artifact_id"), ai.get("output_sha256"),
             json.dumps(ai.get("citations"), sort_keys=True),

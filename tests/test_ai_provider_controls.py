@@ -130,3 +130,17 @@ def test_open_circuit_publishes_fallback_without_call(ai_review, monkeypatch):
     assert fake.prompts == []
     with db.get_connection() as conn:
         assert conn.execute("SELECT last_error_code FROM ai_jobs").fetchone()[0] == "circuit_open"
+
+
+def test_uuid_ending_in_twelve_digits_is_not_an_account_id(ai_review):
+    review_id, _, _ = ai_review
+    with db.get_connection() as conn:
+        context = ai_artifacts.build_context(conn, review_id, pseudonym_key="test-only-pseudonym-secret")
+    ids = context["allowed_evidence_ids"]
+    context["snapshot_id"] = "3f2a9c1e-0b7d-4e5a-9c3d-123456789012"
+    context["allowed_evidence_ids"] = [context["snapshot_id"], *ids[1:]]
+    assert provider_controls.provider_payload(context)["snapshot_id"] == context["snapshot_id"]
+    context["snapshot_id"] = "123456789012"
+    context["allowed_evidence_ids"] = [context["snapshot_id"], *ids[1:]]
+    with pytest.raises(provider_controls.ApprovalRejected):
+        provider_controls.provider_payload(context)

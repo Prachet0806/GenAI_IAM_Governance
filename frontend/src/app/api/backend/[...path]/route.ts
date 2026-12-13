@@ -97,7 +97,8 @@ async function proxy(request: NextRequest, context: RouteContext) {
       body: request.method === "GET" ? undefined : await request.arrayBuffer(),
       cache: "no-store",
       redirect: "manual",
-      signal: AbortSignal.timeout(15_000),
+      // Export generation writes and hashes every artifact before responding.
+      signal: AbortSignal.timeout(request.method === "POST" && path.join("/") === "exports" ? 120_000 : 15_000),
     });
     const responseHeaders = new Headers({
       "cache-control": "no-store",
