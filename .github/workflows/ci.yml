@@ -77,7 +77,7 @@ jobs:
         run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
 
       - name: Run Postgres migration and concurrency checks
-        run: python -m pytest -q tests/test_migrations.py tests/test_ai_assets.py tests/test_mcp_discovery.py tests/test_blueprints.py tests/test_agent_identity.py
+        run: python -m pytest -q tests/test_migrations.py tests/test_ai_assets.py tests/test_mcp_discovery.py tests/test_blueprints.py tests/test_agent_identity.py tests/test_agent_runtime.py
 
   floci-integration:
     runs-on: ubuntu-latest

@@ -536,6 +536,69 @@ export function AgentWorkspace({ principalId }: { principalId?: string }) {
       </>}
       {!canAccept && !(canManage && status !== "DECOMMISSIONED") && <p className="secondary">No action is available to you for this agent.</p>}
     </div></section></div>
+    {detail.data && <AgentRuntime principalId={principalId} isOwner={Boolean(subject) && detail.data.owner_sub === subject} canManage={canManage}/>}
     {current && <ConfirmDialog title={`${current.label}?`} danger={current.danger} summary={<><p>{current.action === "decommission" ? "A decommissioned principal can never be used again; registering the agent later creates a new principal." : "This change is recorded with your identity."}</p><dl className="evidence-list compact-evidence">{field("Principal", principalId)}{field("Reason", reason.trim())}</dl></>} confirmLabel={current.label} onCancel={() => setPending(null)} onConfirm={() => void run(() => apiFetch(`${base}/${current.action}`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), `${current.label} recorded.`)}/>}
+  </>;
+}
+
+const isoInDays = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
+
+function AgentRuntime({ principalId, isOwner, canManage }: { principalId: string; isOwner: boolean; canManage: boolean }) {
+  const qc = useQueryClient();
+  const base = `agents/${encodeURIComponent(principalId)}`;
+  const delegationsData = useData<Row>("agent-delegations", `${base}/delegations`);
+  const offered = useData<Row>("agent-delegable", `${base}/delegable`, isOwner);
+  const approvalsData = useData<Row>("agent-approvals", `${base}/approvals`);
+  const activityData = useData<Row>("agent-activity", `${base}/activity?limit=100`);
+  const [blueprintId, setBlueprintId] = useState("");
+  const [tools, setTools] = useState<string[]>([]);
+  const [days, setDays] = useState("7");
+  const [reason, setReason] = useState("");
+  const [token, setToken] = useState<Row | null>(null);
+  const [message, setMessage] = useState("");
+  const run = async (fn: () => Promise<unknown>, done: string) => {
+    try { await fn(); setMessage(done); setReason(""); await qc.invalidateQueries(); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "The request failed."); }
+  };
+  const blueprintsOffered = (offered.data?.blueprints as Row[] | undefined) ?? [];
+  const chosen = blueprintsOffered.find((item) => item.blueprint_id === blueprintId);
+  const delegations = (delegationsData.data?.delegations as Row[] | undefined) ?? [];
+  const approvals = (approvalsData.data?.approvals as Row[] | undefined) ?? [];
+  const activity = (activityData.data?.activity as Row[] | undefined) ?? [];
+  const pendingApprovals = approvals.filter((item) => item.status === "PENDING");
+  const grant = () => run(() => apiFetch(`${base}/delegations`, { method: "POST", body: JSON.stringify({ blueprint_id: blueprintId, tools, expires_at: isoInDays(Number(days)), reason: reason.trim() }) }), "Delegation granted.");
+  const issue = (delegationId: unknown) => run(async () => setToken(await apiFetch<Row>(`${base}/delegations/${encodeURIComponent(String(delegationId))}/credentials`, { method: "POST", body: JSON.stringify({ ttl_seconds: 900 }) })), "Credential issued. Copy it now; it is not shown again.");
+
+  return <>
+    {message && <div className="notice" role="status">{message}</div>}
+    {token && <section className="panel"><SectionTitle title="New agent credential" detail={`Expires ${displayDate(token.expires_at)}. Give it to the agent runtime; it is shown only once.`}/><div className="panel-body"><label htmlFor="agent-token">Credential</label><textarea id="agent-token" className="textarea mono" readOnly value={text(token.token)}/><button className="button form-space" onClick={() => setToken(null)}>Hide credential</button></div></section>}
+    <section className="panel"><SectionTitle title="Delegations" detail="Tools of one published Blueprint the owner lets this agent use, until expiry" count={delegations.length}/><div className="panel-body">
+      <ErrorBox error={delegationsData.error}/>
+      {delegations.length === 0 ? <EmptyState title="No delegations"/> : <div className="table-wrap" tabIndex={0} role="region" aria-label="Delegations table"><table><thead><tr><th>Blueprint</th><th>Version</th><th>Tools</th><th>Expires</th><th>State</th><th>Credentials</th><th></th></tr></thead><tbody>{delegations.map((row) => {
+        const active = row.state === "ACTIVE";
+        const live = ((row.credentials as Row[] | undefined) ?? []).filter((c) => !c.revoked_at && new Date(String(c.expires_at)) > new Date());
+        return <tr key={text(row.delegation_id)}><td className="mono">{text(row.blueprint_id)}</td><td>{text(row.blueprint_version)}</td><td>{((row.tools as string[] | undefined) ?? []).length}</td><td>{displayDate(row.expires_at)}</td><td><StatusBadge value={row.state}/></td><td>{live.length} live{live.map((c) => (isOwner || canManage) && <button key={text(c.jti)} className="button form-space" onClick={() => void run(() => apiFetch(`${base}/credentials/${encodeURIComponent(String(c.jti))}/revoke`, { method: "POST" }), "Credential revoked.")}>Revoke credential {text(c.jti).slice(0, 8)}</button>)}</td>
+          <td>{active && isOwner && <button className="button primary" onClick={() => void issue(row.delegation_id)}>Issue credential</button>}{active && (isOwner || canManage) && <button className="button danger form-space" disabled={!reason.trim()} onClick={() => void run(() => apiFetch(`${base}/delegations/${encodeURIComponent(String(row.delegation_id))}/revoke`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), "Delegation revoked.")}>Revoke delegation</button>}</td></tr>;
+      })}</tbody></table></div>}
+      {(isOwner || canManage) && <div className="field form-space"><label htmlFor="runtime-reason">Reason <span className="optional">Needed to revoke or deny</span></label><textarea id="runtime-reason" className="textarea" maxLength={4000} value={reason} onChange={(e) => setReason(e.target.value)}/></div>}
+      {isOwner && <><h3>Delegate tools</h3>
+        <ErrorBox error={offered.error}/>
+        {blueprintsOffered.length === 0 ? <p className="secondary">No effective published Blueprint covers this agent.</p> : <>
+          <div className="filters"><div className="field"><label htmlFor="delegate-blueprint">Blueprint</label><select id="delegate-blueprint" className="select" value={blueprintId} onChange={(e) => { setBlueprintId(e.target.value); setTools([]); }}><option value="">Choose a Blueprint</option>{blueprintsOffered.map((item) => <option key={text(item.blueprint_id)} value={text(item.blueprint_id)}>{`${text(item.name)} v${text(item.version)}`}</option>)}</select></div>
+            <div className="field"><label htmlFor="delegate-days">Expires in (days, max 30)</label><input id="delegate-days" className="input" type="number" min={1} max={30} value={days} onChange={(e) => setDays(e.target.value)}/></div></div>
+          {chosen && <fieldset className="form-space"><legend>Tools</legend>{((chosen.tools as Row[] | undefined) ?? []).map((tool) => <label key={text(tool.asset_id)} className="check"><input type="checkbox" checked={tools.includes(String(tool.asset_id))} onChange={(e) => setTools(e.target.checked ? [...tools, String(tool.asset_id)] : tools.filter((id) => id !== tool.asset_id))}/> {text(tool.name)} {tool.mode === "REQUIRE_APPROVAL" ? "(each call needs your approval)" : ""}</label>)}</fieldset>}
+          <button className="button primary form-space" disabled={!chosen || tools.length === 0 || !(Number(days) >= 1 && Number(days) <= 30)} onClick={() => void grant()}>Grant delegation</button></>}
+      </>}
+    </div></section>
+    <section className="panel"><SectionTitle title="Approvals" detail="Calls to approval-required tools wait for the owner; an approval covers one exact call. An agent may have 20 waiting." count={pendingApprovals.length}/><div className="panel-body">
+      <ErrorBox error={approvalsData.error}/>
+      {approvals.length === 0 ? <EmptyState title="No approval requests"/> : <ul className="stack">{approvals.map((item) => <li key={text(item.approval_id)} className="evidence-item"><div><StatusBadge value={item.status}/> <strong>{text(item.tool_name)}</strong> requested {displayDate(item.requested_at)}</div><pre className="policy">{JSON.stringify(item.arguments, null, 2)}</pre>
+        {item.status === "PENDING" && isOwner && <div className="form-space"><button className="button primary" onClick={() => void run(() => apiFetch(`${base}/approvals/${encodeURIComponent(String(item.approval_id))}/approve`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), "Call approved; the agent may make it once.")}>Approve this call</button> <button className="button danger" disabled={!reason.trim()} onClick={() => void run(() => apiFetch(`${base}/approvals/${encodeURIComponent(String(item.approval_id))}/deny`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), "Call denied.")}>Deny this call</button></div>}
+        {item.decided_by ? <div className="timeline-meta">{`Decided by ${text(item.decided_by)}${item.decision_reason ? `: ${text(item.decision_reason)}` : ""}`}</div> : null}</li>)}</ul>}
+    </div></section>
+    <section className="panel"><SectionTitle title="Activity" detail="Every gateway decision, stored before anything was forwarded, with the call's outcome" count={activity.length}/><div className="panel-body">
+      <ErrorBox error={activityData.error}/>
+      {activity.length === 0 ? <EmptyState title="No tool calls yet"/> : <div className="table-wrap" tabIndex={0} role="region" aria-label="Agent activity table"><table><thead><tr><th>Decided</th><th>Tool</th><th>Decision</th><th>Outcome</th><th>Reasons</th><th>Execution</th><th>Evidence</th></tr></thead><tbody>{activity.map((row) => <tr key={text(row.request_id)}><td>{displayDate(row.decided_at)}</td><td>{text(row.tool_name)}</td><td><StatusBadge value={row.decision}/></td><td>{row.outcome ? <StatusBadge value={row.outcome}/> : "Not forwarded"}</td><td>{((row.reasons as string[] | undefined) ?? []).join("; ")}</td><td className="mono">{text(row.execution_id).slice(0, 8)}{row.claimed_parent_execution_id ? ` ← ${text(row.claimed_parent_execution_id).slice(0, 8)} (claimed by agent)` : ""}</td><td>{row.evidence_verified ? "Hash verified" : "Hash mismatch"}</td></tr>)}</tbody></table></div>}
+    </div></section>
   </>;
 }

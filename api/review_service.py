@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import urlparse
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -25,7 +25,10 @@ from pydantic import BaseModel, Field
 from common import ai_artifacts, auth, config, evidence_manifest, repo, snapshot_history, workflow, workspaces
 from common.ai import provider_controls, retrieval, review_qa, telemetry
 from common.ai_assets import registry as ai_inventory
+from common.agent_identity import delegation as delegations
 from common.agent_identity import registry as agents
+from common.agent_runtime import gateway
+from common.agent_runtime import policy as agent_policy
 from common.blueprints import registry as blueprints
 from common.db import db
 
@@ -114,11 +117,39 @@ class AgentOwnerRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=4000)
 
 
+class DelegationRequest(BaseModel):
+    blueprint_id: str = Field(min_length=1, max_length=128)
+    tools: list[str] = Field(min_length=1, max_length=200)
+    expires_at: str = Field(min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=4000)
+
+
+class CredentialRequest(BaseModel):
+    ttl_seconds: int = Field(default=900, ge=60, le=3600)
+
+
 class EvidenceInvalidationRequest(BaseModel):
     reason_code: Literal[
         "EVIDENCE_DEFECT", "SOURCE_CORRECTION", "POLICY_DOCUMENT_ERROR"
     ]
     detail: str = Field(min_length=1, max_length=4000)
+
+
+GATEWAY_MAX_BODY = 1024 * 1024
+
+
+@app.middleware("http")
+async def limit_gateway_body(request: Request, call_next):
+    # Agents reach the gateway directly; refuse large bodies before anything reads or parses them.
+    if request.url.path.startswith("/agent-gateway/") and request.method == "POST":
+        length = request.headers.get("content-length")
+        if not (length and length.isdigit()):
+            return JSONResponse(status_code=411, content={"error": {
+                "code": "LENGTH_REQUIRED", "message": "Content-Length is required"}})
+        if int(length) > GATEWAY_MAX_BODY:
+            return JSONResponse(status_code=413, content={"error": {
+                "code": "PAYLOAD_TOO_LARGE", "message": "Gateway requests are limited to 1 MiB"}})
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -2096,6 +2127,138 @@ def accept_agent_ownership(principal_id: str, claims: dict = Depends(current_rev
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         return agents.load(conn, account_id, principal_id)
+
+
+# --- Delegation and credentials (M5), approvals (M6), activity (M7) ---
+
+def _agent_admin(claims: dict) -> bool:
+    return auth.has_group(claims, os.getenv("AGENT_ADMIN_GROUP", ""))
+
+
+def _agent_delegation(conn, account_id: str, principal_id: str, delegation_id: str) -> dict:
+    grant = delegations.load(conn, account_id, delegation_id)
+    if grant is None or grant["principal_id"] != principal_id:
+        raise HTTPException(status_code=404, detail="Delegation not found")
+    return grant
+
+
+@app.get("/agents/{principal_id}/delegations")
+def list_agent_delegations(principal_id: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        return {"delegations": delegations.list_delegations(conn, account_id, principal_id)}
+
+
+@app.get("/agents/{principal_id}/delegable")
+def list_agent_delegable(principal_id: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        return {"blueprints": delegations.delegable(conn, account_id, principal_id)}
+
+
+@app.post("/agents/{principal_id}/delegations", status_code=201)
+def grant_agent_delegation(principal_id: str, request: DelegationRequest, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            delegation_id = delegations.grant(
+                conn, account_id, principal_id, request.blueprint_id.strip(), request.tools,
+                request.expires_at.strip(), claims["sub"], request.reason.strip() or None)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return delegations.load(conn, account_id, delegation_id)
+
+
+@app.post("/agents/{principal_id}/delegations/{delegation_id}/revoke")
+def revoke_agent_delegation(principal_id: str, delegation_id: str, request: BlueprintActionRequest,
+                            claims: dict = Depends(current_reviewer)):
+    reason = _nonblank(request.reason, "reason")
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        _agent_delegation(conn, account_id, principal_id, delegation_id)
+        try:
+            delegations.revoke(conn, account_id, delegation_id, claims["sub"], reason, is_admin=_agent_admin(claims))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return delegations.load(conn, account_id, delegation_id)
+
+
+@app.post("/agents/{principal_id}/delegations/{delegation_id}/credentials", status_code=201)
+def issue_agent_credential(principal_id: str, delegation_id: str, request: CredentialRequest,
+                           response: Response, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        _agent_delegation(conn, account_id, principal_id, delegation_id)
+        try:
+            issued = delegations.issue_credential(conn, account_id, delegation_id, claims["sub"], request.ttl_seconds)
+        except delegations.SigningKeyMissing as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+    response.headers["Cache-Control"] = "no-store"
+    return issued
+
+
+@app.post("/agents/{principal_id}/credentials/{jti}/revoke")
+def revoke_agent_credential(principal_id: str, jti: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            delegations.revoke_credential(conn, account_id, jti, claims["sub"], is_admin=_agent_admin(claims))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"jti": jti, "revoked": True}
+
+
+@app.get("/agents/{principal_id}/approvals")
+def list_agent_approvals(principal_id: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        return {"approvals": agent_policy.list_approvals(conn, account_id, principal_id)}
+
+
+@app.post("/agents/{principal_id}/approvals/{approval_id}/{action}")
+def decide_agent_approval(principal_id: str, approval_id: str, action: Literal["approve", "deny"],
+                          request: BlueprintActionRequest, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            agent_policy.decide_approval(conn, account_id, principal_id, approval_id, claims["sub"],
+                                         action == "approve", request.reason.strip() or None)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"approval_id": approval_id, "status": "APPROVED" if action == "approve" else "DENIED"}
+
+
+@app.get("/agents/{principal_id}/activity")
+def agent_activity(principal_id: str, limit: int = Query(default=200, ge=1, le=1000),
+                   claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        return {"activity": agent_policy.activity(conn, account_id, principal_id, limit)}
+
+
+@app.post("/agent-gateway/mcp/{server_name}", include_in_schema=False)
+def agent_gateway(
+    server_name: str, body: dict = Body(...),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    mcp_session_id: str | None = Header(default=None),
+    x_parent_execution_id: str | None = Header(default=None),
+):
+    """MCP endpoint for agent runtimes; authenticated by a delegation credential, not a user token."""
+    token = credentials.credentials if credentials and credentials.scheme.lower() == "bearer" else None
+    try:
+        reply, headers = gateway.handle(token, server_name, body, mcp_session_id, x_parent_execution_id)
+    except gateway.GatewayError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc),
+                            headers={"WWW-Authenticate": "Bearer"} if exc.status == 401 else None) from None
+    except delegations.SigningKeyMissing:
+        raise HTTPException(status_code=503, detail="Agent gateway is not configured") from None
+    if reply is None:
+        return Response(status_code=202)
+    return JSONResponse(reply, headers=headers)
 
 
 @app.post("/agents/{principal_id}/{action}")

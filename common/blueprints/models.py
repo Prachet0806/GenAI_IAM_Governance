@@ -37,7 +37,8 @@ def _parameter_rules(rules, tool_id: str) -> dict:
             except re.error as exc:
                 raise ValueError(f"Parameter {name!r} pattern is invalid: {exc}") from None
             # shortcut: patterns run with Python re (no timeout), so a backtracking-heavy pattern can be
-            # slow on hostile input; switch to a linear-time engine before runtime enforcement (M6).
+            # slow on hostile input, and the M6 gateway runs them on agent arguments (capped at 64 KiB);
+            # patterns need two-person approval. Switch to a linear-time engine (re2) before trusting more authors.
             result[name] = {"pattern": pattern}
     return result
 

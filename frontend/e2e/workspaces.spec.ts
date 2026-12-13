@@ -16,6 +16,9 @@ const roleGroups: Record<string, string[]> = {
   staff: [],
 };
 const agentId = `agt_${"0".repeat(32)}`;
+const activeAgentId = `agt_${"1".repeat(32)}`;
+const delegationId = "11111111-2222-3333-4444-555555555555";
+const approvalId = "66666666-7777-8888-9999-000000000000";
 const hash = (c: string) => c.repeat(64);
 const bpAssets = [
   { asset_id: hash("a"), kind: "AGENT", external_id: "ops-agent", content_sha256: hash("1"), attributes: {}, source_name: "platform" },
@@ -62,6 +65,15 @@ async function authenticate(page: Page, role: keyof typeof roleGroups) {
     if (path === "agents" && method === "GET") return json({ agents: [agentRow] });
     if (path === "agents" && method === "POST") { const body = request.postDataJSON(); return body.agent_asset_id === hash("a") && body.owner_sub === "e2e|staff" ? json({ principal_id: agentId, status: "PENDING" }, 201) : json({ error: { message: "unexpected registration" } }, 409); }
     if (path === `agents/${agentId}`) return json({ ...agentRow, history: [{ seq: 1, event: "REGISTERED", actor_sub: "e2e|agent_admin", owner_sub: "e2e|staff", reason: null, recorded_at: "2026-12-01T00:00:00Z" }], effective: { effective: false, problems: ["Agent principal is PENDING"] } });
+    const active = `agents/${activeAgentId}`;
+    if (path === active) return json({ ...agentRow, principal_id: activeAgentId, status: "ACTIVE", owner_sub: "e2e|staff", pending_owner_sub: null, history: [], effective: { effective: true, problems: [] } });
+    if (path === `${active}/delegable`) return json({ blueprints: [{ blueprint_id: "BP-1", name: "ops", version: 1, tools: [{ asset_id: hash("t"), name: "files-mcp/read_file", mode: "ALLOW" }, { asset_id: hash("d"), name: "files-mcp/delete_record", mode: "REQUIRE_APPROVAL" }] }] });
+    if (path === `${active}/delegations` && method === "GET") return json({ delegations: [{ delegation_id: delegationId, blueprint_id: "BP-1", blueprint_version: 1, tools: [hash("t")], expires_at: "2099-01-01T00:00:00Z", state: "ACTIVE", credentials: [] }] });
+    if (path === `${active}/delegations` && method === "POST") { const body = request.postDataJSON(); return body.blueprint_id === "BP-1" && body.tools.length === 2 ? json({ delegation_id: delegationId }, 201) : json({ error: { message: "unexpected delegation" } }, 409); }
+    if (path === `${active}/delegations/${delegationId}/credentials` && method === "POST") return json({ token: "agent-token-value", jti: approvalId, expires_at: "2099-01-01T00:15:00Z" }, 201);
+    if (path === `${active}/approvals`) return json({ approvals: [{ approval_id: approvalId, tool_asset_id: hash("d"), tool_name: "files-mcp/delete_record", arguments: { id: 7 }, status: "PENDING", requested_at: "2026-12-01T00:00:00Z" }] });
+    if (path === `${active}/approvals/${approvalId}/approve` && method === "POST") return json({ approval_id: approvalId, status: "APPROVED" });
+    if (path === `${active}/activity`) return json({ activity: [{ request_id: "r1", execution_id: "e1234567", decided_at: "2026-12-01T00:00:00Z", tool_name: "read_file", decision: "ALLOW", outcome: "SUCCEEDED", reasons: [], evidence_verified: true }] });
     if (path === `agents/${agentId}/accept-ownership` && method === "POST") return json({ ...agentRow, status: "ACTIVE", owner_sub: "e2e|staff", pending_owner_sub: null });
     if (path.startsWith("reviews/queue")) return json({ reviews: [{ review_id: "REV-1", status: "PENDING", name: "Quarterly certification", account_id: "123456789012", principal: "Jordan Lee", grant_name: "BillingReadOnly", risk_level: "HIGH", due_at: null }], limit: 25, offset: 0, total: 1, has_more: false });
     if (path === "reviews/summary") return json({ assigned: 1, pending: 1, approved: 0, revoked: 0, high_risk: 1, overdue: 0 });
@@ -238,4 +250,22 @@ test("agent admin registers an agent and its owner accepts ownership", async ({ 
   await expectAccessible(page);
   await page.getByRole("button", { name: "Accept ownership" }).click();
   await expect(page.getByRole("status")).toContainText("You now own this agent");
+});
+
+test("agent owner delegates tools, issues a credential and approves one call", async ({ page }) => {
+  await authenticate(page, "staff");
+  await page.goto(`/agents/${activeAgentId}`);
+  await expect(page.getByRole("heading", { name: "Delegations" })).toBeVisible();
+  await expect(page.getByText("Hash verified")).toBeVisible();
+  await expectAccessible(page);
+  await page.getByLabel("Blueprint").selectOption("BP-1");
+  await page.getByLabel("files-mcp/read_file").check();
+  await page.getByLabel(/files-mcp\/delete_record/).check();
+  await page.getByRole("button", { name: "Grant delegation" }).click();
+  await expect(page.getByRole("status")).toContainText("Delegation granted");
+  await page.getByRole("button", { name: "Issue credential" }).click();
+  await expect(page.getByLabel("Credential")).toHaveValue("agent-token-value");
+  await expect(page.getByText("files-mcp/delete_record", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Approve this call" }).click();
+  await expect(page.getByRole("status")).toContainText("Call approved");
 });

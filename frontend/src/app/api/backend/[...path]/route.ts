@@ -27,7 +27,7 @@ function allowed(path: string[], method: string): boolean {
       /^blueprints\/[^/]+\/versions\/\d+$/,
       /^blueprints\/[^/]+\/compare\/\d+\/\d+$/,
       "agents",
-      /^agents\/agt_[0-9a-f]{32}$/,
+      /^agents\/agt_[0-9a-f]{32}(\/(delegations|delegable|approvals|activity))?$/,
       /^reviews\/[^/]+$/,
       /^reviews\/[^/]+\/history$/,
       /^campaigns\/[^/]+$/,
@@ -47,7 +47,8 @@ function allowed(path: string[], method: string): boolean {
       /^approvals\/[^/]+\/decision$/,
       /^exports$/,
       /^blueprints(\/[^/]+\/versions(\/\d+\/(content|submit|approve|reject|deprecate|revoke))?)?$/,
-      /^agents(\/agt_[0-9a-f]{32}\/(owner|accept-ownership|suspend|reactivate|decommission))?$/,
+      /^agents(\/agt_[0-9a-f]{32}\/(owner|accept-ownership|suspend|reactivate|decommission|delegations))?$/,
+      /^agents\/agt_[0-9a-f]{32}\/(delegations\/[0-9a-f-]{36}\/(revoke|credentials)|credentials\/[0-9a-f-]{36}\/revoke|approvals\/[0-9a-f-]{36}\/(approve|deny))$/,
     ].some((route) => route.test(joined));
   }
   if (method === "DELETE") return /^campaigns\/[^/]+\/reviewers$/.test(joined);
