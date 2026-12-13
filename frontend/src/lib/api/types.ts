@@ -7,6 +7,8 @@ export type AppIdentity = {
   account_scopes: string[] | null;
   scope_mode: "claim" | "global_admin";
   reviewer_assignment_available: boolean;
+  /** Agents this person owns or is proposed to own, within their account scope. */
+  agent_ownerships: number;
 };
 
 export type ReviewQueueItem = {

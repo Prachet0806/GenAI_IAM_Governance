@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from common import ai_artifacts, auth, config, evidence_manifest, repo, snapshot_history, workflow, workspaces
 from common.ai import provider_controls, retrieval, review_qa, telemetry
 from common.ai_assets import registry as ai_inventory
+from common.agent_identity import registry as agents
 from common.blueprints import registry as blueprints
 from common.db import db
 
@@ -99,6 +100,18 @@ class BlueprintContentRequest(BaseModel):
 
 class BlueprintActionRequest(BaseModel):
     reason: str = Field(default="", max_length=4000)
+
+
+class AgentRegisterRequest(BaseModel):
+    account_id: str = Field(min_length=12, max_length=12, pattern=r"^\d{12}$")
+    agent_asset_id: str = Field(min_length=1, max_length=128)
+    owner_sub: str = Field(min_length=1, max_length=256)
+    reason: str = Field(default="", max_length=4000)
+
+
+class AgentOwnerRequest(BaseModel):
+    owner_sub: str = Field(min_length=1, max_length=256)
+    reason: str = Field(min_length=1, max_length=4000)
 
 
 class EvidenceInvalidationRequest(BaseModel):
@@ -317,7 +330,12 @@ def health():
 
 @app.get("/me")
 def get_me(claims: dict = Depends(current_reviewer)):
-    return auth.identity_summary(claims)
+    identity = auth.identity_summary(claims)
+    # Lets the UI route people with no role but an agent to own or accept.
+    with db.get_connection() as conn:
+        identity["agent_ownerships"] = len(agents.list_principals(
+            conn, identity["account_scopes"], person_sub=claims["sub"]))
+    return identity
 
 
 @app.get("/reviews/summary")
@@ -1997,3 +2015,100 @@ def blueprint_action(
             raise HTTPException(status_code=409, detail=str(exc)) from None
         return {"blueprint_id": blueprint_id, "version": version,
                 "status": blueprints.load_version(conn, account_id, blueprint_id, version)["status"]}
+
+
+# --- Agent identity (M4) ---
+
+def _agent_reader(claims: dict) -> bool:
+    return any(auth.has_group(claims, os.getenv(name, "")) for name in (
+        "AGENT_ADMIN_GROUP", "BLUEPRINT_AUTHOR_GROUP", "BLUEPRINT_APPROVER_GROUP", "AUDITOR_GROUP"))
+
+
+def _agent_scope(conn, claims: dict, principal_id: str) -> tuple[str, dict]:
+    """Account of a principal the caller may see: a reader role, or its owner or proposed owner."""
+    account_id = agents.principal_account(conn, principal_id)
+    if account_id is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    require_account_scope(claims, account_id)
+    principal = agents.load(conn, account_id, principal_id)
+    if not _agent_reader(claims) and claims["sub"] not in (
+            principal["owner_sub"], principal["pending_owner_sub"]):
+        raise HTTPException(status_code=403, detail="Agent reader role or ownership required")
+    return account_id, principal
+
+
+@app.get("/agents")
+def list_agents(
+    account_id: str | None = Query(default=None, min_length=12, max_length=12),
+    claims: dict = Depends(current_reviewer),
+):
+    if account_id:
+        require_account_scope(claims, account_id)
+    with db.get_connection() as conn:
+        return {"agents": agents.list_principals(
+            conn, auth.identity_summary(claims)["account_scopes"], account_id=account_id,
+            person_sub=None if _agent_reader(claims) else claims["sub"])}
+
+
+@app.post("/agents", status_code=201)
+def register_agent(request: AgentRegisterRequest, claims: dict = Depends(current_reviewer)):
+    require_blueprint_group(claims, "AGENT_ADMIN_GROUP", "Agent admin")
+    require_account_scope(claims, request.account_id)
+    with db.get_connection() as conn:
+        try:
+            principal_id = agents.register(
+                conn, request.account_id, request.agent_asset_id.strip(),
+                _nonblank(request.owner_sub, "owner_sub"), claims["sub"], request.reason.strip() or None)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"principal_id": principal_id, "status": "PENDING"}
+
+
+@app.get("/agents/{principal_id}")
+def get_agent(principal_id: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, principal = _agent_scope(conn, claims, principal_id)
+        return {**principal,
+                "history": agents.history(conn, account_id, principal_id),
+                "effective": agents.check_effective(conn, account_id, principal_id)}
+
+
+@app.post("/agents/{principal_id}/owner")
+def propose_agent_owner(principal_id: str, request: AgentOwnerRequest, claims: dict = Depends(current_reviewer)):
+    require_blueprint_group(claims, "AGENT_ADMIN_GROUP", "Agent admin")
+    reason = _nonblank(request.reason, "reason")
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            agents.propose_owner(conn, account_id, principal_id, _nonblank(request.owner_sub, "owner_sub"),
+                                 claims["sub"], reason)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return agents.load(conn, account_id, principal_id)
+
+
+@app.post("/agents/{principal_id}/accept-ownership")
+def accept_agent_ownership(principal_id: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            agents.accept_ownership(conn, account_id, principal_id, claims["sub"])
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return agents.load(conn, account_id, principal_id)
+
+
+@app.post("/agents/{principal_id}/{action}")
+def agent_status_action(
+    principal_id: str, action: Literal["suspend", "reactivate", "decommission"],
+    request: BlueprintActionRequest, claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_group(claims, "AGENT_ADMIN_GROUP", "Agent admin")
+    reason = _nonblank(request.reason, "reason")
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            getattr(agents, action)(conn, account_id, principal_id, claims["sub"], reason)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return agents.load(conn, account_id, principal_id)

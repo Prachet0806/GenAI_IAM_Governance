@@ -67,6 +67,7 @@ services:
       AUDITOR_GROUP: ${AUDITOR_GROUP:-auditor}
       BLUEPRINT_AUTHOR_GROUP: ${BLUEPRINT_AUTHOR_GROUP:-blueprint_author}
       BLUEPRINT_APPROVER_GROUP: ${BLUEPRINT_APPROVER_GROUP:-blueprint_approver}
+      AGENT_ADMIN_GROUP: ${AGENT_ADMIN_GROUP:-agent_admin}
     volumes:
       - ./reports:/app/reports
     depends_on:

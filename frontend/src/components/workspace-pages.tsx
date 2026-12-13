@@ -457,3 +457,85 @@ export function BlueprintWorkspace({ blueprintId }: { blueprintId?: string }) {
     {current && <ConfirmDialog title={`${current.label}?`} danger={current.danger} summary={<><p>{current.action === "approve" ? "Publishing makes this version the approved configuration and deprecates the previous published version." : current.action === "revoke" ? "A revoked version can never be used again." : "This lifecycle change is recorded with your identity."}</p><dl className="evidence-list compact-evidence">{field("Blueprint", detail.data?.name)}{field("Version", versionNumber)}{field("Reason", reason.trim() || "None")}</dl></>} confirmLabel={current.label} onCancel={() => setPending(null)} onConfirm={() => void run(() => apiFetch(`${base}/${versionNumber}/${current.action}`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), `${current.label} recorded.`)}/>}
   </>;
 }
+
+export function AgentWorkspace({ principalId }: { principalId?: string }) {
+  const router = useRouter();
+  const qc = useQueryClient();
+  const me = useData<Row>("me", "me");
+  const canManage = ((me.data?.permissions as string[] | undefined) ?? []).includes("agents:manage");
+  const scopes = (me.data?.account_scopes as string[] | undefined) ?? [];
+  const [accountId, setAccountId] = useState("");
+  const account = accountId || (scopes[0] !== "*" ? scopes[0] ?? "" : "");
+  const [agentAsset, setAgentAsset] = useState("");
+  const [owner, setOwner] = useState("");
+  const [reason, setReason] = useState("");
+  const [message, setMessage] = useState("");
+  const [pending, setPending] = useState<string | null>(null);
+  const list = useData<Row>("agents", "agents", !principalId);
+  const detail = useData<Row>("agent", `agents/${encodeURIComponent(principalId ?? "")}`, Boolean(principalId));
+  const inventoryAccount = principalId ? String(detail.data?.account_id ?? "") : account;
+  const inventory = useData<Row>("ai-assets", `ai-assets?account_id=${inventoryAccount}`, canManage && /^\d{12}$/.test(inventoryAccount));
+  const agentAssets = ((inventory.data?.assets as Row[] | undefined) ?? []).filter((asset) => asset.kind === "AGENT");
+  const agentName = (id: unknown) => text(agentAssets.find((asset) => asset.asset_id === id)?.external_id ?? id);
+  const run = async (fn: () => Promise<unknown>, done: string) => {
+    try { await fn(); setMessage(done); setPending(null); setReason(""); setOwner(""); await qc.invalidateQueries(); }
+    catch (error) { setPending(null); setMessage(error instanceof Error ? error.message : "The request failed."); }
+  };
+
+  if (!principalId) {
+    const rows = (list.data?.agents as Row[] | undefined) ?? [];
+    const register = () => run(async () => {
+      const result = await apiFetch<Row>("agents", { method: "POST", body: JSON.stringify({ account_id: account, agent_asset_id: agentAsset, owner_sub: owner.trim(), reason: reason.trim() }) });
+      router.push(`/agents/${encodeURIComponent(String(result.principal_id))}`);
+    }, "Agent registered; waiting for the owner to accept.");
+    return <>
+      <Heading eyebrow="AI identity governance" heading="AI agents" subtitle="Each agent has its own principal and an accountable owner who accepted it. A principal grants no access by itself."/>
+      <ErrorBox error={list.error}/>{message && <div className="notice" role="status">{message}</div>}
+      <section className="panel"><SectionTitle title={canManage ? "Agent principals" : "Agents you own or may accept"} count={rows.length}/>
+        {list.isLoading ? <div className="loading" role="status">Loading agents…</div> : rows.length === 0 ? <EmptyState title="No agents in this view"/> : <div className="table-wrap" tabIndex={0} role="region" aria-label="Agents table"><table><thead><tr><th>Principal</th><th>Account</th><th>Owner</th><th>Pending owner</th><th>Status</th><th></th></tr></thead><tbody>{rows.map((row) => <tr key={text(row.principal_id)}><td className="mono">{text(row.principal_id)}</td><td>{text(row.account_id)}</td><td>{text(row.owner_sub)}</td><td>{row.pending_owner_sub ? text(row.pending_owner_sub) : "—"}</td><td><StatusBadge value={row.status}/></td><td><Link className="row-link" href={`/agents/${encodeURIComponent(String(row.principal_id))}`}>Open agent</Link></td></tr>)}</tbody></table></div>}
+      </section>
+      {canManage && <section className="panel"><SectionTitle title="Register an agent" detail="The owner must be a USER owner of the agent in the current inventory, and must accept while signed in"/><div className="panel-body">
+        <div className="filters"><div className="field"><label htmlFor="agent-account">AWS account</label><input id="agent-account" className="input" value={account} maxLength={12} onChange={(e) => setAccountId(e.target.value)}/></div>
+          <div className="field"><label htmlFor="agent-asset">Inventory agent</label><select id="agent-asset" className="select" value={agentAsset} onChange={(e) => setAgentAsset(e.target.value)}><option value="">Choose an agent</option>{agentAssets.map((asset) => <option key={`${text(asset.asset_id)}-${text(asset.source_name)}`} value={text(asset.asset_id)}>{text(asset.external_id)}</option>)}</select></div>
+          <div className="field"><label htmlFor="agent-owner">Owner subject</label><input id="agent-owner" className="input" value={owner} maxLength={256} onChange={(e) => setOwner(e.target.value)}/></div></div>
+        <ErrorBox error={inventory.error}/>
+        <div className="field form-space"><label htmlFor="agent-reason">Reason <span className="optional">Optional</span></label><textarea id="agent-reason" className="textarea" maxLength={4000} value={reason} onChange={(e) => setReason(e.target.value)}/></div>
+        <button className="button primary form-space" disabled={!/^\d{12}$/.test(account) || !agentAsset || !owner.trim()} onClick={() => void register()}>Register agent</button>
+      </div></section>}
+    </>;
+  }
+
+  const status = String(detail.data?.status ?? "");
+  const effective = detail.data?.effective as Row | undefined;
+  const subject = String(me.data?.subject ?? "");
+  const canAccept = Boolean(subject) && detail.data?.pending_owner_sub === subject;
+  const base = `agents/${encodeURIComponent(principalId)}`;
+  const history = ((detail.data?.history as Row[] | undefined) ?? []).map((event) => ({ event_id: `${text(event.seq)}`, event_type: event.owner_sub ? `${text(event.event)}: ${text(event.owner_sub)}` : event.event, created_at: event.recorded_at, actor_sub: event.actor_sub, comment: event.reason }));
+  const actions = [
+    { action: "suspend", label: "Suspend agent", allowed: status === "ACTIVE", danger: true },
+    { action: "reactivate", label: "Reactivate agent", allowed: status === "SUSPENDED", danger: false },
+    { action: "decommission", label: "Decommission agent", allowed: status !== "DECOMMISSIONED", danger: true },
+  ];
+  const current = actions.find((item) => item.action === pending);
+  return <>
+    <div className="breadcrumb-link"><Link className="row-link" href="/agents">← AI agents</Link></div>
+    <Heading eyebrow="Agent principal" heading={agentName(detail.data?.agent_asset_id)} subtitle={`${text(principalId)} · ${text(detail.data?.account_id)}`}/>
+    <ErrorBox error={detail.error}/>{message && <div className="notice" role="status">{message}</div>}
+    <section className="cards"><MetricCard label="Status" value={<StatusBadge value={status}/>} note="Decommissioned principals are never reused"/><MetricCard label="Effective now" value={<StatusBadge value={effective?.effective ? "APPROVED" : "BLOCKED"}/>} note="Active, in the inventory, and owned by a listed owner"/><MetricCard label="Owner" value={text(detail.data?.owner_sub)} note={detail.data?.pending_owner_sub ? `Waiting for ${text(detail.data?.pending_owner_sub)} to accept` : "Accepted while signed in"}/></section>
+    {effective && !effective.effective && <div className="notice warning"><strong>This agent cannot act right now.</strong><ul>{((effective.problems as string[] | undefined) ?? []).map((problem) => <li key={problem}>{problem}</li>)}</ul></div>}
+    <div className="detail-grid"><div className="stack">
+      <section className="panel"><SectionTitle title="Identity"/><div className="panel-body"><dl className="evidence-list">{field("Principal ID", principalId, true)}{field("Inventory agent", detail.data?.agent_asset_id, true)}{field("Registered by", detail.data?.registered_by)}{field("Registered", displayDate(detail.data?.registered_at))}</dl></div></section>
+      <section className="panel"><SectionTitle title="History" detail="Append-only identity events"/><div className="panel-body"><Timeline rows={history} empty="No events recorded."/></div></section>
+    </div><section className="panel"><SectionTitle title="Actions" detail="Whoever proposed an owner cannot accept that ownership"/><div className="panel-body">
+      {canAccept && <button className="button primary full-width form-space" onClick={() => void run(() => apiFetch(`${base}/accept-ownership`, { method: "POST" }), "You now own this agent.")}>Accept ownership</button>}
+      {canManage && status !== "DECOMMISSIONED" && <>
+        <div className="field form-space"><label htmlFor="agent-reason">Reason</label><textarea id="agent-reason" className="textarea" maxLength={4000} value={reason} onChange={(e) => setReason(e.target.value)}/></div>
+        <div className="field form-space"><label htmlFor="agent-new-owner">New owner subject</label><input id="agent-new-owner" className="input" value={owner} maxLength={256} onChange={(e) => setOwner(e.target.value)}/></div>
+        <button className="button full-width form-space" disabled={!owner.trim() || !reason.trim()} onClick={() => void run(() => apiFetch(`${base}/owner`, { method: "POST", body: JSON.stringify({ owner_sub: owner.trim(), reason: reason.trim() }) }), "Ownership proposed; the new owner must accept.")}>Propose new owner</button>
+        {actions.filter((item) => item.allowed).map((item) => <button key={item.action} className={`button ${item.danger ? "danger" : "primary"} full-width form-space`} disabled={!reason.trim()} onClick={() => setPending(item.action)}>{item.label}</button>)}
+      </>}
+      {!canAccept && !(canManage && status !== "DECOMMISSIONED") && <p className="secondary">No action is available to you for this agent.</p>}
+    </div></section></div>
+    {current && <ConfirmDialog title={`${current.label}?`} danger={current.danger} summary={<><p>{current.action === "decommission" ? "A decommissioned principal can never be used again; registering the agent later creates a new principal." : "This change is recorded with your identity."}</p><dl className="evidence-list compact-evidence">{field("Principal", principalId)}{field("Reason", reason.trim())}</dl></>} confirmLabel={current.label} onCancel={() => setPending(null)} onConfirm={() => void run(() => apiFetch(`${base}/${current.action}`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), `${current.label} recorded.`)}/>}
+  </>;
+}

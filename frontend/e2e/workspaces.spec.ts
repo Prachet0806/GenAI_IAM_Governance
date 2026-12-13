@@ -12,7 +12,10 @@ const roleGroups: Record<string, string[]> = {
   remediation_operator: ["remediation_operator"],
   blueprint_author: ["blueprint_author"],
   blueprint_approver: ["blueprint_approver"],
+  agent_admin: ["agent_admin"],
+  staff: [],
 };
+const agentId = `agt_${"0".repeat(32)}`;
 const hash = (c: string) => c.repeat(64);
 const bpAssets = [
   { asset_id: hash("a"), kind: "AGENT", external_id: "ops-agent", content_sha256: hash("1"), attributes: {}, source_name: "platform" },
@@ -48,13 +51,18 @@ async function authenticate(page: Page, role: keyof typeof roleGroups) {
     const method = request.method();
     const json = (data: unknown, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) });
 
-    if (path === "me") return json({ subject: `e2e|${role}`, display_name: `Test ${role}`, email: `${role}@example.test`, roles: roleGroups[role], permissions: role === "blueprint_author" ? ["ai_assets:read", "blueprints:read", "blueprints:write"] : role === "blueprint_approver" ? ["ai_assets:read", "blueprints:approve", "blueprints:read"] : [], account_scopes: ["123456789012"], scope_mode: "claim", reviewer_assignment_available: true });
+    if (path === "me") return json({ subject: `e2e|${role}`, display_name: `Test ${role}`, email: `${role}@example.test`, roles: roleGroups[role], permissions: role === "blueprint_author" ? ["ai_assets:read", "blueprints:read", "blueprints:write"] : role === "blueprint_approver" ? ["ai_assets:read", "blueprints:approve", "blueprints:read"] : role === "agent_admin" ? ["agents:manage", "agents:read", "ai_assets:read"] : [], account_scopes: ["123456789012"], scope_mode: "claim", reviewer_assignment_available: true, agent_ownerships: role === "staff" ? 1 : 0 });
     if (path === "ai-assets") return json({ account_id: "123456789012", assets: bpAssets });
     if (path === "blueprints" && method === "GET") return json({ blueprints: [{ blueprint_id: "BP-1", account_id: "123456789012", name: "ops", owner_sub: "alice", latest_version: 1, published_version: null }] });
     if (path === "blueprints" && method === "POST") { const body = request.postDataJSON(); return body.content.tools.length === 1 && body.content.tools[0].mode === "ALLOW" ? json({ blueprint_id: "BP-1", version: 1 }, 201) : json({ error: { message: "unexpected content" } }, 422); }
     if (path === "blueprints/BP-1") return json({ blueprint_id: "BP-1", account_id: "123456789012", name: "ops", owner_sub: "alice", latest_version: 1, published_version: null, versions: [{ version: 1, status: "SUBMITTED", author_sub: "e2e|blueprint_author", content_sha256: hash("e") }], history: [{ version: 1, event: "SUBMITTED", actor_sub: "e2e|blueprint_author", reason: null, recorded_at: "2026-12-01T00:00:00Z" }], effective: { version: null, effective: false, problems: ["No published version"] } });
     if (path === "blueprints/BP-1/versions/1") return json({ blueprint_id: "BP-1", version: 1, status: "SUBMITTED", content: bpContent, content_sha256: hash("e"), author_sub: "e2e|blueprint_author", problems: [] });
     if (path === "blueprints/BP-1/versions/1/approve" && method === "POST") return json({ blueprint_id: "BP-1", version: 1, status: "PUBLISHED" });
+    const agentRow = { principal_id: agentId, account_id: "123456789012", agent_asset_id: hash("a"), status: "PENDING", owner_sub: null, pending_owner_sub: "e2e|staff", registered_by: "e2e|agent_admin", registered_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z" };
+    if (path === "agents" && method === "GET") return json({ agents: [agentRow] });
+    if (path === "agents" && method === "POST") { const body = request.postDataJSON(); return body.agent_asset_id === hash("a") && body.owner_sub === "e2e|staff" ? json({ principal_id: agentId, status: "PENDING" }, 201) : json({ error: { message: "unexpected registration" } }, 409); }
+    if (path === `agents/${agentId}`) return json({ ...agentRow, history: [{ seq: 1, event: "REGISTERED", actor_sub: "e2e|agent_admin", owner_sub: "e2e|staff", reason: null, recorded_at: "2026-12-01T00:00:00Z" }], effective: { effective: false, problems: ["Agent principal is PENDING"] } });
+    if (path === `agents/${agentId}/accept-ownership` && method === "POST") return json({ ...agentRow, status: "ACTIVE", owner_sub: "e2e|staff", pending_owner_sub: null });
     if (path.startsWith("reviews/queue")) return json({ reviews: [{ review_id: "REV-1", status: "PENDING", name: "Quarterly certification", account_id: "123456789012", principal: "Jordan Lee", grant_name: "BillingReadOnly", risk_level: "HIGH", due_at: null }], limit: 25, offset: 0, total: 1, has_more: false });
     if (path === "reviews/summary") return json({ assigned: 1, pending: 1, approved: 0, revoked: 0, high_risk: 1, overdue: 0 });
     if (path === "reviews/REV-1") return json({ review_id: "REV-1", status: "PENDING", user: "Jordan Lee", entitlement: "BillingReadOnly", risk_level: "HIGH", policy_document: { Version: "2012-10-17", Statement: [{ Sid: "BillingRead", Effect: "Allow", Action: ["billing:GetInvoice"], Resource: "*" }] }, risk_reason: "Billing data access", risk_evidence: { actions: ["billing:GetInvoice"] }, assessment: { risk_severity: "UNKNOWN", assessment_status: "PARTIAL", assessment_confidence: "INSUFFICIENT", reason_codes: ["UNKNOWN_ACTION"], manual_review_required: true, evidence_completeness: { source_coverage: "COMPLETE", document_coverage: "COMPLETE", unassessed_surfaces: [] }, statement_refs: [{ statement_index: 0, sid: "BillingRead", reason_codes: ["UNKNOWN_ACTION"], matched_actions: ["billing:GetInvoice"], policy_sha256: "aabbccdd", attachment_id: "billing-policy", policy_version: "v1" }] }, observed_path: { principal_id: "U-1", principal_name: "Jordan Lee", principal_arn: "arn:aws:iam::123456789012:user/jordan", grant_type: "GROUP_MANAGED", source_id: "G-1", source_name: "FinanceReviewers", attachment_id: "billing-policy", policy_id: "billing-policy", policy_name: "BillingReadOnly", policy_version: "v1", policy_sha256: "aabbccdd", observed_at: "2026-11-01T00:00:00Z", collected_at: "2026-11-01T00:10:00Z", observation_id: "OBS-1" }, risk_rule_version: "rules-v1", snapshot_id: "SNAP-1", grant_id: "GRANT-1", observation_id: "OBS-1", risk_assessment_id: "RISK-1", grant_type: "GROUP_MANAGED", grant_source: "FinanceReviewers", policy_version: "v1", policy_sha256: "aabbccdd", evidence_state: "SNAPSHOT_PINNED", policy_evidence_status: "COMPLETE", missing_policy_reason: null, source_coverage: { complete: true }, source_account_id: "123456789012", source_scope: "IAM_USER_POLICY", snapshot_published_at: "2026-11-01T00:15:00Z", snapshot_current_eligible: true, review_scope: "GRANT_PATH", principal_access_status: "not_evaluated", ai_explanation: { status: "not_available" }, assigned_reviewer_sub: `e2e|${role}`, can_decide: true, can_decide_reason: null, due_at: null, exception_state: "NONE", campaign_state: "OPEN" });
@@ -178,6 +186,12 @@ test("operator requests a safe exact path reconciliation", async ({ page }) => {
 
 
 test("blueprint author drafts from inventory and approver publishes", async ({ page }) => {
+  await authenticate(page, "reviewer");
+  await page.goto("/reviews");
+  await expect(page.getByRole("link", { name: "AI agents" })).toHaveCount(0);
+  await page.goto("/agents");
+  await expect(page.getByRole("heading", { name: "Your role does not include this workspace" })).toBeVisible();
+
   await authenticate(page, "blueprint_author");
   await page.goto("/blueprints");
   await expect(page.getByRole("heading", { name: "AI Blueprints" })).toBeVisible();
@@ -201,4 +215,27 @@ test("blueprint author drafts from inventory and approver publishes", async ({ p
   await expect(page.getByRole("dialog")).toContainText("deprecates the previous published version");
   await page.getByRole("dialog").getByRole("button", { name: "Approve and publish" }).click();
   await expect(page.getByRole("status")).toContainText("Approve and publish recorded");
+});
+
+test("agent admin registers an agent and its owner accepts ownership", async ({ page }) => {
+  await authenticate(page, "agent_admin");
+  await page.goto("/agents");
+  await expect(page.getByRole("heading", { name: "AI agents" })).toBeVisible();
+  await expectAccessible(page);
+  await page.getByLabel("Inventory agent").selectOption({ label: "ops-agent" });
+  await page.getByLabel("Owner subject").fill("e2e|staff");
+  await page.getByRole("button", { name: "Register agent" }).click();
+  await expect(page).toHaveURL(new RegExp(`agents/${agentId}`));
+  await expect(page.getByRole("button", { name: "Accept ownership" })).toHaveCount(0);
+
+  await authenticate(page, "staff");
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/agents$/);
+  await expect(page.getByRole("heading", { name: "Agents you own or may accept" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "AI agents" }).first()).toBeVisible();
+  await page.goto(`/agents/${agentId}`);
+  await expect(page.getByText("Agent principal is PENDING")).toBeVisible();
+  await expectAccessible(page);
+  await page.getByRole("button", { name: "Accept ownership" }).click();
+  await expect(page.getByRole("status")).toContainText("You now own this agent");
 });
