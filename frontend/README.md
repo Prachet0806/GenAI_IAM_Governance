@@ -1,6 +1,6 @@
 # Frontend setup and workspaces
 
-The Next.js app uses unversioned FastAPI routes through a same-origin BFF. Auth.js holds access tokens server-side; the API decides role, AWS account scope, resource access, and decision eligibility. The UI covers five roles:
+The Next.js app uses unversioned FastAPI routes through a same-origin BFF. Auth.js holds access tokens server-side; the API decides role, AWS account scope, resource access, and decision eligibility. The UI covers five IAM roles and two AI governance workspaces:
 
 | Workspace | Main work |
 | --- | --- |
@@ -9,8 +9,10 @@ The Next.js app uses unversioned FastAPI routes through a same-origin BFF. Auth.
 | Remediation approver | Independent approve/decline with eligibility blockers and action/reconciliation history. |
 | Auditor | Scoped history and verifiable CSV/JSON/evidence/manifest exports. |
 | Operator | Health, integration configuration, recorded jobs/redacted events, and read-only exact-path reconciliation. Worker heartbeat is unavailable. |
+| Blueprints | Blueprint authors draft from the current AI asset inventory; approvers attest tools and approve, reject, deprecate or revoke versions. |
+| Agents | Agent admins register principals and propose owners; owners accept, delegate Blueprint tools, issue credentials, decide tool-call approvals and view activity. |
 
-The landing page routes to the first available role in that order; users with none see access denied. Lists use bounded API `limit`/`offset` pages. Confirmation dialogs show impact; bulk assignment makes separate requests and can partially succeed. A review decision concerns **one observed grant path**, not all effective access.
+The landing page routes to the first available role in that order (agent owners without a role land on Agents); users with none see access denied. Lists use bounded API `limit`/`offset` pages. Confirmation dialogs show impact; bulk assignment makes separate requests and can partially succeed. A review decision concerns **one observed grant path**, not all effective access.
 
 ## Local development
 
@@ -26,4 +28,4 @@ For the local container stack, fill root `.env` from `.env.example`, including `
 
 ## Checks
 
-Run `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build`, and `pnpm test:e2e`. Install the Playwright Chromium binary with `pnpm exec playwright install chromium` if needed. E2E runs five role journeys with test-only Auth.js sessions, mocked BFF responses, and Axe checks against WCAG 2.2 AA. These checks do not establish real OIDC, backend authorization, AWS behavior, worker execution, or manual assistive-technology acceptance. Keep test secrets out of deployment.
+Run `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build`, and `pnpm test:e2e`. Install the Playwright Chromium binary with `pnpm exec playwright install chromium` if needed. E2E runs eight role journeys (five IAM, one Blueprint, two agent) with test-only Auth.js sessions, mocked BFF responses, and Axe checks against WCAG 2.2 AA. These checks do not establish real OIDC, backend authorization, AWS behavior, worker execution, or manual assistive-technology acceptance. Keep test secrets out of deployment.
