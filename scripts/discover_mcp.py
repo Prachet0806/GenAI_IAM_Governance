@@ -36,7 +36,7 @@ def main(argv=None):
         "added": [a["external_id"] for a in diff["added"]],
         "removed": [a["external_id"] for a in diff["removed"]],
         "modified": [m["after"]["external_id"] for m in diff["modified"]],
-        "schema_changes": [c["external_id"] for c in result["schema_changes"]],
+        "contract_changes": {c["external_id"]: c["fields"] for c in result["contract_changes"]},
     }, indent=2))
 
 

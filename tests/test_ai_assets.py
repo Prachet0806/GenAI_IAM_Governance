@@ -147,12 +147,28 @@ def test_account_isolation_and_ordering(database):
     (lambda a, r: r.append({"from": ["AGENT", "support-agent"], "relation": "USES_TOOL",
                             "to": ["TOOL", "missing"]}), "unknown asset"),
     (lambda a, r: a[0].update(owners=[{"type": "BOT", "ref": "x"}]), "Unknown owner type"),
+    (lambda a, r: a.append("AGENT"), "Each asset must be an object"),
+    (lambda a, r: a[0].update(owners=["alice"]), "Each owner must be an object"),
+    (lambda a, r: a[0].update(owners={"type": "USER"}), "owners must be a list"),
+    (lambda a, r: r.append(None), "Each relationship must be an object"),
+    (lambda a, r: r[0].update({"from": "AGENT"}), "must be \\[kind, external_id\\]"),
+    (lambda a, r: r[0].update({"to": ["MODEL", 7]}), "must be \\[kind, external_id\\]"),
 ])
 def test_rejects_invalid_reports(mutate, message):
     assets, rels = _inventory()
     mutate(assets, rels)
     with pytest.raises(ValueError, match=message):
         models.normalize_observation(ACCOUNT, assets, rels)
+
+
+def test_malformed_report_is_not_partially_recorded(database):
+    with db.get_connection() as conn:
+        source = registry.register_source(conn, ACCOUNT, "MANUAL", "platform-team", "admin")
+    with pytest.raises(ValueError):
+        with db.get_connection() as conn:
+            registry.record_observation(conn, ACCOUNT, source, "2026-12-01T10:00:00+00:00", {"kind": "AGENT"}, [])
+    with db.get_connection() as conn:
+        assert registry.list_observations(conn, ACCOUNT, source) == []
 
 
 def test_digest_ignores_input_order_and_requires_timezone():

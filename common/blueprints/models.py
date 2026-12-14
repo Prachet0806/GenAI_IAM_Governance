@@ -1,6 +1,9 @@
 """Blueprint content: validation, canonical form and version comparison (no database)."""
 
+import functools
 import re
+
+import re2
 
 from common.ai_assets.models import sha256
 
@@ -11,6 +14,15 @@ ALLOWABLE_RISKS = {"LOW", "MEDIUM"}
 PIN_SECTIONS = {"models": "MODEL", "mcp_servers": "MCP_SERVER", "tools": "TOOL", "resources": "RESOURCE"}
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 MAX_PATTERN_LENGTH = 200
+MAX_MATCHED_ARGUMENT = 4096
+
+
+@functools.lru_cache(maxsize=1024)
+def _compile(pattern: str):
+    """RE2 runs in time linear in the input, so no pattern can backtrack catastrophically."""
+    options = re2.Options()
+    options.log_errors = False
+    return re2.compile(pattern, options)
 MAX_SECTION_ITEMS = 200
 
 
@@ -33,12 +45,9 @@ def _parameter_rules(rules, tool_id: str) -> dict:
             if not isinstance(pattern, str) or not 0 < len(pattern) <= MAX_PATTERN_LENGTH:
                 raise ValueError(f"Parameter {name!r} pattern must be 1-{MAX_PATTERN_LENGTH} characters")
             try:
-                re.compile(pattern)
-            except re.error as exc:
-                raise ValueError(f"Parameter {name!r} pattern is invalid: {exc}") from None
-            # shortcut: patterns run with Python re (no timeout), so a backtracking-heavy pattern can be
-            # slow on hostile input, and the M6 gateway runs them on agent arguments (capped at 64 KiB);
-            # patterns need two-person approval. Switch to a linear-time engine (re2) before trusting more authors.
+                _compile(pattern)
+            except Exception as exc:  # RE2 rejects backreferences and lookarounds
+                raise ValueError(f"Parameter {name!r} pattern is invalid for RE2: {exc}") from None
             result[name] = {"pattern": pattern}
     return result
 
@@ -55,7 +64,8 @@ def parameter_violations(tool: dict, arguments: dict) -> list[str]:
                 type(arguments[name]) is type(v) and arguments[name] == v for v in rule["enum"]):
             problems.append(f"{name} is not an allowed value")
         elif "pattern" in rule and not (
-                isinstance(arguments[name], str) and re.fullmatch(rule["pattern"], arguments[name])):
+                isinstance(arguments[name], str) and len(arguments[name]) <= MAX_MATCHED_ARGUMENT
+                and _compile(rule["pattern"]).fullmatch(arguments[name])):
             problems.append(f"{name} does not match the allowed pattern")
     return problems
 

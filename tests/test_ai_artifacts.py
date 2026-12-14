@@ -257,6 +257,14 @@ def test_empty_limitations_are_not_validated(ai_review):
         }, ["assessment"])
 
 
+def test_action_advice_hidden_in_limitations_is_rejected(ai_review):
+    for limitations in ("Limited evidence; you should revoke this grant.", "Unclear scope, so approve it.",
+                        "Detach the policy if unsure."):
+        with pytest.raises(ValueError, match="AI limitations attempts to direct"):
+            ai_artifacts.validate_output({"summary": "Review the cited policy risk.",
+                                          "citations": ["assessment"], "limitations": limitations}, ["assessment"])
+
+
 def test_failed_job_admin_retry_creates_audited_new_generation(ai_review, monkeypatch):
     review_id, _, client = ai_review
     monkeypatch.setenv("CAMPAIGN_ADMIN_GROUP", "campaign-admins")

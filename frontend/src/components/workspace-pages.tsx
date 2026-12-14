@@ -348,13 +348,13 @@ function BlueprintBuilder({ assets, onChange }: { assets: Row[]; onChange: (cont
   const section = (kind: string, label: string) => <fieldset className="field form-space" key={kind}><legend>{label}</legend>{byKind(kind).length === 0 ? <span className="secondary">None in the current inventory</span> : byKind(kind).map((asset) => {
     const id = String(asset.asset_id);
     const risk = assetRisk(asset);
-    const allowable = risk === "LOW" || risk === "MEDIUM";
+    const allowable = (risk === "LOW" || risk === "MEDIUM") && Boolean(asset.attestation);
     return <div key={`${id}-${text(asset.source_name)}`} className="secondary"><label><input type="checkbox" checked={Boolean(picked[id])} onChange={(e) => toggle(id, e.target.checked)} aria-label={`Include ${text(asset.external_id)}`}/> {text(asset.external_id)}</label>{kind === "TOOL" && <> <StatusBadge value={risk}/> <select className="select" aria-label={`Mode for ${text(asset.external_id)}`} value={modes[id] ?? "REQUIRE_APPROVAL"} disabled={!picked[id]} onChange={(e) => setMode(id, e.target.value)}><option value="REQUIRE_APPROVAL">Require approval per call</option>{allowable && <option value="ALLOW">Allow</option>}</select></>}</div>;
   })}</fieldset>;
   return <div>
     <div className="field form-space"><label htmlFor="bp-agent">Agent</label><select className="select" id="bp-agent" value={agent} onChange={(e) => { setAgent(e.target.value); build(e.target.value, picked, modes); }}><option value="">Choose an agent</option>{byKind("AGENT").map((asset) => <option key={text(asset.asset_id)} value={text(asset.asset_id)}>{text(asset.external_id)}</option>)}</select></div>
     {section("MODEL", "Approved models")}{section("MCP_SERVER", "Approved MCP servers")}{section("TOOL", "Approved tools")}{section("RESOURCE", "Resource boundary")}
-    <p className="secondary">Only low or medium risk tools can be allowed without per-call approval. Add per-parameter rules in the JSON below, for example {"{\"path\": {\"pattern\": \"/srv/share/.*\"}}"}.</p>
+    <p className="secondary">Only low or medium risk tools that a Blueprint approver has attested can be allowed without per-call approval. Add per-parameter rules in the JSON below, for example {"{\"path\": {\"pattern\": \"/srv/share/.*\"}}"}.</p>
   </div>;
 }
 
@@ -410,6 +410,7 @@ export function BlueprintWorkspace({ blueprintId }: { blueprintId?: string }) {
         <div className="field form-space"><label htmlFor="bp-content">Blueprint content (JSON)</label><textarea id="bp-content" className="textarea mono" rows={14} value={contentText} onChange={(e) => setContentText(e.target.value)}/></div>
         <button className="button primary form-space" disabled={!/^\d{12}$/.test(account) || name.trim().length < 3 || !owner.trim() || !contentText.trim()} onClick={() => void create()}>Create draft</button>
       </div></section>}
+      {canApprove && /^\d{12}$/.test(account) && <ToolAttestations account={account} assets={assets} run={run}/>}
     </>;
   }
 
@@ -601,4 +602,19 @@ function AgentRuntime({ principalId, isOwner, canManage }: { principalId: string
       {activity.length === 0 ? <EmptyState title="No tool calls yet"/> : <div className="table-wrap" tabIndex={0} role="region" aria-label="Agent activity table"><table><thead><tr><th>Decided</th><th>Tool</th><th>Decision</th><th>Outcome</th><th>Reasons</th><th>Execution</th><th>Evidence</th></tr></thead><tbody>{activity.map((row) => <tr key={text(row.request_id)}><td>{displayDate(row.decided_at)}</td><td>{text(row.tool_name)}</td><td><StatusBadge value={row.decision}/></td><td>{row.outcome ? <StatusBadge value={row.outcome}/> : "Not forwarded"}</td><td>{((row.reasons as string[] | undefined) ?? []).join("; ")}</td><td className="mono">{text(row.execution_id).slice(0, 8)}{row.claimed_parent_execution_id ? ` ← ${text(row.claimed_parent_execution_id).slice(0, 8)} (claimed by agent)` : ""}</td><td>{row.evidence_verified ? "Hash verified" : "Hash mismatch"}</td></tr>)}</tbody></table></div>}
     </div></section>
   </>;
+}
+
+function ToolAttestations({ account, assets, run }: { account: string; assets: Row[]; run: (fn: () => Promise<unknown>, done: string) => Promise<void> }) {
+  const [evidence, setEvidence] = useState<Record<string, string>>({});
+  const tools = assets.filter((asset) => asset.kind === "TOOL" && ["LOW", "MEDIUM"].includes(assetRisk(asset)));
+  const attest = (asset: Row, capability: string) => run(() => apiFetch(`ai-assets/${encodeURIComponent(String(asset.asset_id))}/attestations`, { method: "POST", body: JSON.stringify({ account_id: account, capability, evidence: (evidence[String(asset.asset_id)] ?? "").trim() }) }), `Attested ${text(asset.external_id)} as ${capability}.`);
+  return <section className="panel"><SectionTitle title="Tool attestations" detail="A tool's name only suggests what it does. Confirm the real behaviour before any Blueprint may allow it without per-call approval; a contract change needs a new attestation." count={tools.length}/><div className="panel-body">
+    {tools.length === 0 ? <EmptyState title="No low or medium risk tools in this inventory"/> : <ul className="stack">{tools.map((asset) => {
+      const id = String(asset.asset_id);
+      const current = asset.attestation as Row | null | undefined;
+      return <li key={`${id}-${text(asset.source_name)}`} className="evidence-item"><div><strong>{text(asset.external_id)}</strong> <StatusBadge value={assetRisk(asset)}/> {current ? `Attested ${text(current.capability)} by ${text(current.attested_by)}` : "Not attested"}</div>
+        {!current && <><div className="field form-space"><label htmlFor={`attest-${id}`}>Evidence for {text(asset.external_id)}</label><textarea id={`attest-${id}`} className="textarea" maxLength={4000} value={evidence[id] ?? ""} onChange={(e) => setEvidence({ ...evidence, [id]: e.target.value })}/></div>
+          <button className="button" disabled={!(evidence[id] ?? "").trim()} onClick={() => void attest(asset, "READ")}>Attest read-only</button> <button className="button" disabled={!(evidence[id] ?? "").trim()} onClick={() => void attest(asset, "WRITE")}>Attest writes data</button></>}</li>;
+    })}</ul>}
+  </div></section>;
 }

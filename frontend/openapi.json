@@ -414,6 +414,38 @@
         "title": "ReviewerAssignmentRequest",
         "type": "object"
       },
+      "ToolAttestationRequest": {
+        "properties": {
+          "account_id": {
+            "maxLength": 12,
+            "minLength": 12,
+            "pattern": "^\\d{12}$",
+            "title": "Account Id",
+            "type": "string"
+          },
+          "capability": {
+            "enum": [
+              "READ",
+              "WRITE"
+            ],
+            "title": "Capability",
+            "type": "string"
+          },
+          "evidence": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Evidence",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "capability",
+          "evidence"
+        ],
+        "title": "ToolAttestationRequest",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -1279,6 +1311,59 @@
           }
         ],
         "summary": "List Ai Assets"
+      }
+    },
+    "/ai-assets/{asset_id}/attestations": {
+      "post": {
+        "description": "A Blueprint approver states what a tool really does; only then may a Blueprint ALLOW it.",
+        "operationId": "attest_ai_tool_ai_assets__asset_id__attestations_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "title": "Asset Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolAttestationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Attest Ai Tool"
       }
     },
     "/ai/jobs/{job_id}": {

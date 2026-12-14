@@ -198,8 +198,12 @@ def assess_document(raw, policy_type: str, account_id: str) -> dict:
                 elif normalized in MUTATING_ACTIONS:
                     found, code = "MEDIUM", "MUTATING_ACTION"
                 elif normalized in READ_ACTIONS:
+                    # A wildcard anywhere (arn:aws:s3:::bucket/*) is a pattern, not one resource.
+                    patterns = [r for r in resources or [] if "*" in r or "?" in r]
+                    if patterns:
+                        ref["wildcard_resources"] = patterns
                     found, code = (
-                        ("MEDIUM", "BROAD_READ_RESOURCE") if "*" in resources
+                        ("MEDIUM", "BROAD_READ_RESOURCE") if patterns
                         else ("LOW", "REVIEWED_READ_ACTION")
                     ) if resources is not None else ("UNKNOWN", "RESOURCE_CONTEXT_MISSING")
                 else:

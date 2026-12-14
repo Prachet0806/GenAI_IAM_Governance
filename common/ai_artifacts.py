@@ -268,8 +268,9 @@ def validate_output(value, allowed_ids: list[str]):
         raise ValueError("AI citation does not resolve to review evidence")
     if len(set(citations)) != len(citations):
         raise ValueError("Duplicate AI citations")
-    if re.search(r"\b(approve|approved|revoke|revoked|detach|execute)\b", summary, re.I):
-        raise ValueError("AI summary attempts to direct a decision or action")
+    for field, text in (("summary", summary), ("limitations", limitations)):
+        if re.search(r"\b(approve|approved|revoke|revoked|detach|execute)\b", text, re.I):
+            raise ValueError(f"AI {field} attempts to direct a decision or action")
     return {
         "summary": " ".join(summary.split()),
         "citations": citations,

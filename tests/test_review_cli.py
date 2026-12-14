@@ -37,7 +37,7 @@ def _seed_db(tmp_path, monkeypatch, *, source="MOCK"):
          "SourceName": user["UserName"], "AttachmentId": role_id}
         for role_id, name, action, resource in (
             ("R-HIGH", "AdministratorAccess", "*", "*"),
-            ("R-LOW", "ReadOnlyAccess", "s3:GetObject", "arn:aws:s3:::bucket/*"),
+            ("R-LOW", "ReadOnlyAccess", "s3:GetObject", "arn:aws:s3:::bucket/report.csv"),
         )
     ]
     observations = [

@@ -101,6 +101,12 @@ class BlueprintContentRequest(BaseModel):
     content: dict
 
 
+class ToolAttestationRequest(BaseModel):
+    account_id: str = Field(min_length=12, max_length=12, pattern=r"^\d{12}$")
+    capability: Literal["READ", "WRITE"]
+    evidence: str = Field(min_length=1, max_length=4000)
+
+
 class BlueprintActionRequest(BaseModel):
     reason: str = Field(default="", max_length=4000)
 
@@ -1921,7 +1927,27 @@ def list_ai_assets(
     require_blueprint_reader(claims)
     require_account_scope(claims, account_id)
     with db.get_connection() as conn:
-        return {"account_id": account_id, "assets": ai_inventory.current_assets(conn, account_id)}
+        assets = ai_inventory.current_assets(conn, account_id)
+        for asset in assets:
+            if asset["kind"] == "TOOL":
+                asset["attestation"] = blueprints.attestation(
+                    conn, account_id, asset["asset_id"], asset["content_sha256"])
+        return {"account_id": account_id, "assets": assets}
+
+
+@app.post("/ai-assets/{asset_id}/attestations", status_code=201)
+def attest_ai_tool(asset_id: str, request: ToolAttestationRequest, claims: dict = Depends(current_reviewer)):
+    """A Blueprint approver states what a tool really does; only then may a Blueprint ALLOW it."""
+    require_blueprint_group(claims, "BLUEPRINT_APPROVER_GROUP", "Blueprint approver")
+    require_account_scope(claims, request.account_id)
+    with db.get_connection() as conn:
+        try:
+            attestation_id = blueprints.attest_tool(
+                conn, request.account_id, asset_id, request.capability,
+                _nonblank(request.evidence, "evidence"), claims["sub"])
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"attestation_id": attestation_id}
 
 
 @app.get("/blueprints")

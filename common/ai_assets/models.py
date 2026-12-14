@@ -50,8 +50,12 @@ def _text(value, field: str) -> str:
 
 def normalize_observation(account_id: str, assets: list[dict], relationships: list[dict]) -> dict:
     """Validate one complete source report and return its canonical form and digest."""
+    if not isinstance(assets, list) or not isinstance(relationships, list):
+        raise ValueError("Assets and relationships must be lists")
     normalized = {}
     for item in assets:
+        if not isinstance(item, dict):
+            raise ValueError("Each asset must be an object")
         kind = item.get("kind")
         if kind not in ASSET_KINDS:
             raise ValueError(f"Unknown asset kind: {kind!r}")
@@ -66,7 +70,11 @@ def normalize_observation(account_id: str, assets: list[dict], relationships: li
         if not isinstance(attributes, dict):
             raise ValueError("Asset attributes must be an object")
         owners = set()
+        if not isinstance(item.get("owners", []), list):
+            raise ValueError("Asset owners must be a list")
         for owner in item.get("owners", []):
+            if not isinstance(owner, dict):
+                raise ValueError("Each owner must be an object")
             if owner.get("type") not in OWNER_TYPES:
                 raise ValueError(f"Unknown owner type: {owner.get('type')!r}")
             owners.add((owner["type"], _text(owner.get("ref"), "owner ref")))
@@ -85,12 +93,17 @@ def normalize_observation(account_id: str, assets: list[dict], relationships: li
 
     edges = set()
     for edge in relationships:
+        if not isinstance(edge, dict):
+            raise ValueError("Each relationship must be an object")
         relation = edge.get("relation")
         if relation not in RELATIONS:
             raise ValueError(f"Unknown relation: {relation!r}")
         ends = []
         for side, expected_kind in zip(("from", "to"), RELATIONS[relation]):
-            ref = tuple(edge.get(side) or ())
+            end = edge.get(side)
+            if not (isinstance(end, list) and len(end) == 2 and all(isinstance(v, str) for v in end)):
+                raise ValueError(f"Relationship {side} must be [kind, external_id]")
+            ref = tuple(end)
             if ref not in normalized:
                 raise ValueError(f"Relationship {relation} references unknown asset {ref!r}")
             if ref[0] != expected_kind:

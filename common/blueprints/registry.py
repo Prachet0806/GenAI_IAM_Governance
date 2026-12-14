@@ -66,7 +66,47 @@ def validate_against_inventory(conn, account_id: str, content: dict) -> list[str
         risks = {attrs.get("risk") for _, _, attrs in seen}
         if tool["mode"] == "ALLOW" and not (risks and risks <= models.ALLOWABLE_RISKS):
             problems.append(f"Tool {tool['asset_id']} is not low/medium risk and must REQUIRE_APPROVAL")
+        elif tool["mode"] == "ALLOW" and attestation(conn, account_id, tool["asset_id"], tool["content_sha256"]) is None:
+            problems.append(f"Tool {tool['asset_id']} has no human attestation of its current contract "
+                            "and must REQUIRE_APPROVAL")
     return problems
+
+
+# --- tool attestations ---
+
+_ATTESTATION_FIELDS = ("attestation_id", "tool_asset_id", "tool_content_sha256", "capability",
+                       "suggested_capability", "classification_version", "evidence", "attested_by", "attested_at")
+
+
+def attestation(conn, account_id: str, tool_asset_id: str, content_sha256: str) -> dict | None:
+    """Latest attestation of this exact tool contract, or None."""
+    cur = conn.cursor()
+    db.execute(cur, f"""SELECT {','.join(_ATTESTATION_FIELDS)} FROM ai_tool_attestations
+        WHERE account_id=? AND tool_asset_id=? AND tool_content_sha256=? ORDER BY attested_at DESC""",
+        (account_id, tool_asset_id, content_sha256))
+    row = cur.fetchone()
+    return dict(zip(_ATTESTATION_FIELDS, row)) if row else None
+
+
+def attest_tool(conn, account_id: str, tool_asset_id: str, capability: str, evidence: str, actor_sub: str) -> str:
+    """Record that a person checked what a current tool does; a contract change needs a new one."""
+    if capability not in {"READ", "WRITE"}:
+        raise ValueError("Capability must be READ or WRITE; other tools stay REQUIRE_APPROVAL")
+    if not (evidence or "").strip():
+        raise ValueError("Attestation needs evidence (what was checked)")
+    cur = conn.cursor()
+    db.execute(cur, f"""SELECT a.kind,a.content_sha256,a.attributes FROM ai_assets a
+        {inventory.CURRENT.format(t='a')} AND a.asset_id=?""", (account_id, tool_asset_id))
+    seen = cur.fetchall()
+    if not seen or {row[0] for row in seen} != {"TOOL"} or len({row[1] for row in seen}) != 1:
+        raise ValueError("Tool is not in the current inventory with one consistent contract")
+    attributes = json.loads(seen[0][2])
+    attestation_id = str(uuid.uuid4())
+    db.execute(cur, f"""INSERT INTO ai_tool_attestations (account_id,{','.join(_ATTESTATION_FIELDS)})
+        VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (account_id, attestation_id, tool_asset_id, seen[0][1], capability, attributes.get("capability"),
+         attributes.get("classification_version"), evidence.strip(), actor_sub, _now()))
+    return attestation_id
 
 
 # --- drafts ---

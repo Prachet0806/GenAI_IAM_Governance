@@ -23,7 +23,8 @@ const hash = (c: string) => c.repeat(64);
 const bpAssets = [
   { asset_id: hash("a"), kind: "AGENT", external_id: "ops-agent", content_sha256: hash("1"), attributes: {}, source_name: "platform" },
   { asset_id: hash("b"), kind: "MCP_SERVER", external_id: "files-mcp", content_sha256: hash("2"), attributes: {}, source_name: "files-mcp" },
-  { asset_id: hash("c"), kind: "TOOL", external_id: "files-mcp/read_file", content_sha256: hash("3"), attributes: { risk: "LOW" }, source_name: "files-mcp" },
+  { asset_id: hash("c"), kind: "TOOL", external_id: "files-mcp/read_file", content_sha256: hash("3"), attributes: { risk: "LOW" }, source_name: "files-mcp", attestation: { capability: "READ", attested_by: "dana" } },
+  { asset_id: hash("e"), kind: "TOOL", external_id: "files-mcp/list_files", content_sha256: hash("5"), attributes: { risk: "LOW" }, source_name: "files-mcp", attestation: null },
   { asset_id: hash("d"), kind: "TOOL", external_id: "files-mcp/delete_record", content_sha256: hash("4"), attributes: { risk: "CRITICAL" }, source_name: "files-mcp" },
 ];
 const bpContent = { agent: { asset_id: hash("a"), content_sha256: hash("1") }, models: [], mcp_servers: [{ asset_id: hash("b"), content_sha256: hash("2") }], resources: [], tools: [{ asset_id: hash("c"), content_sha256: hash("3"), mode: "ALLOW", resources: [], parameters: { path: { pattern: "/srv/.*" } } }] };
@@ -60,6 +61,7 @@ async function authenticate(page: Page, role: keyof typeof roleGroups) {
     if (path === "blueprints" && method === "POST") { const body = request.postDataJSON(); return body.content.tools.length === 1 && body.content.tools[0].mode === "ALLOW" ? json({ blueprint_id: "BP-1", version: 1 }, 201) : json({ error: { message: "unexpected content" } }, 422); }
     if (path === "blueprints/BP-1") return json({ blueprint_id: "BP-1", account_id: "123456789012", name: "ops", owner_sub: "alice", latest_version: 1, published_version: null, versions: [{ version: 1, status: "SUBMITTED", author_sub: "e2e|blueprint_author", content_sha256: hash("e") }], history: [{ version: 1, event: "SUBMITTED", actor_sub: "e2e|blueprint_author", reason: null, recorded_at: "2026-12-01T00:00:00Z" }], effective: { version: null, effective: false, problems: ["No published version"] } });
     if (path === "blueprints/BP-1/versions/1") return json({ blueprint_id: "BP-1", version: 1, status: "SUBMITTED", content: bpContent, content_sha256: hash("e"), author_sub: "e2e|blueprint_author", problems: [] });
+    if (path === `ai-assets/${hash("e")}/attestations` && method === "POST") { const body = request.postDataJSON(); return body.capability === "READ" && body.evidence ? json({ attestation_id: "A-1" }, 201) : json({ error: { message: "unexpected attestation" } }, 409); }
     if (path === "blueprints/BP-1/versions/1/approve" && method === "POST") return json({ blueprint_id: "BP-1", version: 1, status: "PUBLISHED" });
     const agentRow = { principal_id: agentId, account_id: "123456789012", agent_asset_id: hash("a"), status: "PENDING", owner_sub: null, pending_owner_sub: "e2e|staff", registered_by: "e2e|agent_admin", registered_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z" };
     if (path === "agents" && method === "GET") return json({ agents: [agentRow] });
@@ -215,10 +217,17 @@ test("blueprint author drafts from inventory and approver publishes", async ({ p
   await page.getByRole("checkbox", { name: "Include files-mcp/read_file" }).check();
   await page.getByLabel("Mode for files-mcp/read_file").selectOption("ALLOW");
   await expect(page.getByLabel("Mode for files-mcp/delete_record").locator("option[value=ALLOW]")).toHaveCount(0);
+  await expect(page.getByLabel("Mode for files-mcp/list_files").locator("option[value=ALLOW]")).toHaveCount(0);  // low risk but not attested
   await page.getByRole("button", { name: "Create draft" }).click();
   await expect(page).toHaveURL(/blueprints\/BP-1/);
 
   await authenticate(page, "blueprint_approver");
+  await page.goto("/blueprints");
+  await expect(page.getByRole("heading", { name: "Tool attestations" })).toBeVisible();
+  await expectAccessible(page);
+  await page.getByLabel("Evidence for files-mcp/list_files").fill("Read the server source; it only lists files.");
+  await page.getByRole("button", { name: "Attest read-only" }).click();
+  await expect(page.getByRole("status")).toContainText("Attested files-mcp/list_files as READ");
   await page.goto("/blueprints/BP-1");
   await expect(page.getByText("files-mcp/read_file")).toBeVisible();
   await expect(page.getByText('{"path":{"pattern":"/srv/.*"}}')).toBeVisible();

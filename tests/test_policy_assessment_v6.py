@@ -11,6 +11,15 @@ def _policy(action, resource="arn:aws:s3:::private/*", **extra):
     }
 
 
+def test_wildcard_inside_a_resource_arn_is_broad_read():
+    broad = assess_document(_policy("s3:GetObject", "arn:aws:s3:::private/*"), "IDENTITY", "123456789012")
+    assert broad["risk_severity"] == "MEDIUM" and "BROAD_READ_RESOURCE" in broad["reason_codes"]
+    assert broad["statement_refs"][0]["wildcard_resources"] == ["arn:aws:s3:::private/*"]
+    single = assess_document(_policy("s3:GetObject", "arn:aws:s3:::private/report.csv"), "IDENTITY", "123456789012")
+    assert single["risk_severity"] == "LOW" and "REVIEWED_READ_ACTION" in single["reason_codes"]
+    assert "wildcard_resources" not in single["statement_refs"][0]
+
+
 def test_full_wildcard_is_critical_pattern_without_effective_access_claim():
     result = assess_document(_policy("*", "*"), "IDENTITY", "123456789012")
     assert (result["risk_severity"], result["assessment_status"],

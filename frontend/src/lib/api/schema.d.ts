@@ -244,6 +244,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/ai-assets/{asset_id}/attestations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Attest Ai Tool
+         * @description A Blueprint approver states what a tool really does; only then may a Blueprint ALLOW it.
+         */
+        post: operations["attest_ai_tool_ai_assets__asset_id__attestations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ai/jobs/{job_id}": {
         parameters: {
             query?: never;
@@ -1332,6 +1352,18 @@ export interface components {
             /** Reviewer Sub */
             reviewer_sub: string;
         };
+        /** ToolAttestationRequest */
+        ToolAttestationRequest: {
+            /** Account Id */
+            account_id: string;
+            /**
+             * Capability
+             * @enum {string}
+             */
+            capability: "READ" | "WRITE";
+            /** Evidence */
+            evidence: string;
+        };
         /** ValidationError */
         ValidationError: {
             /** Context */
@@ -1866,6 +1898,41 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    attest_ai_tool_ai_assets__asset_id__attestations_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                asset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ToolAttestationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -1,6 +1,6 @@
 # Evidence and risk contract
 
-Status: the single-source receipt/manifest and `policy-risk-v6` triage paths are implemented locally. Independent IAM review, PostgreSQL concurrency at the release revision, hosted CI, and live AWS acceptance remain open. This contract describes **observed grant paths and document triage**, not a principal's effective AWS permissions.
+Status: the single-source receipt/manifest and `policy-risk-v7` triage paths are implemented locally (v7: a read action on a resource pattern with `*` or `?` anywhere, such as `arn:aws:s3:::bucket/*`, is `MEDIUM` `BROAD_READ_RESOURCE` with the patterns kept as `wildcard_resources`; v6 treated only an exact `*` as broad). Independent IAM review, PostgreSQL concurrency at the release revision, hosted CI, and live AWS acceptance remain open. This contract describes **observed grant paths and document triage**, not a principal's effective AWS permissions.
 
 ## Collection and publication
 

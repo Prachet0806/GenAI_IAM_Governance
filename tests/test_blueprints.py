@@ -31,6 +31,8 @@ def _seed(conn):
         {"kind": "RESOURCE", "external_id": "share", "name": "File share"},
     ], [])
     _record_mcp(conn, "2026-12-01T00:00:00Z")
+    read_file = next(a for a in inventory.current_assets(conn, ACCOUNT) if a["external_id"] == "files-mcp/read_file")
+    bp.attest_tool(conn, ACCOUNT, read_file["asset_id"], "READ", "Read the server source: read-only", "dana")
 
 
 def _pins(conn):
@@ -94,8 +96,11 @@ def test_tool_change_stops_published_blueprint_matching(database):
         result = bp.check_effective(conn, ACCOUNT, blueprint)
         assert result["effective"] is False
         assert result["problems"] == [f"{p['files-mcp/read_file']['asset_id']} changed since it was pinned"]
-        # Re-pinning the new schema needs a new reviewed version.
+        # Re-pinning the new schema needs a new attestation and a new reviewed version.
         bp.create_version(conn, ACCOUNT, blueprint, "bob", _content(_pins(conn)))
+        with pytest.raises(ValueError, match="no human attestation"):
+            bp.submit(conn, ACCOUNT, blueprint, 2, "bob")
+        bp.attest_tool(conn, ACCOUNT, p["files-mcp/read_file"]["asset_id"], "READ", "Re-checked", "dana")
         bp.submit(conn, ACCOUNT, blueprint, 2, "bob")
         bp.approve(conn, ACCOUNT, blueprint, 2, "dana")
         assert bp.check_effective(conn, ACCOUNT, blueprint)["effective"] is True
@@ -293,6 +298,14 @@ def test_api_enforces_roles_scope_and_lifecycle(database, monkeypatch):
     detail = call("GET", f"/blueprints/{bid}", auditor).json()
     assert detail["published_version"] == 1 and detail["effective"]["effective"] is True
     assert [v["status"] for v in detail["versions"]] == ["PUBLISHED", "REJECTED"]
+    tool = next(a for a in call("GET", f"/ai-assets?account_id={ACCOUNT}", auditor).json()["assets"]
+                if a["external_id"] == "files-mcp/delete_record")
+    assert tool["attestation"] is None
+    attest = {"account_id": ACCOUNT, "capability": "WRITE", "evidence": "Checked"}
+    assert call("POST", f"/ai-assets/{tool['asset_id']}/attestations", author, attest).status_code == 403
+    assert call("POST", f"/ai-assets/{tool['asset_id']}/attestations", approver,
+                {**attest, "capability": "DESTRUCTIVE"}).status_code == 422
+    assert call("POST", f"/ai-assets/{tool['asset_id']}/attestations", approver, attest).status_code == 201
     version = call("GET", f"/blueprints/{bid}/versions/1", auditor).json()
     assert version["problems"] == [] and version["content"]["tools"][0]["mode"] == "ALLOW"
     diff = call("GET", f"/blueprints/{bid}/compare/1/2", auditor).json()
@@ -303,3 +316,48 @@ def test_api_enforces_roles_scope_and_lifecycle(database, monkeypatch):
     assert call("POST", f"{base}/revoke", approver, {"reason": "Retired"}).json()["status"] == "REVOKED"
     assert call("GET", "/me", approver).json()["permissions"] == [
         "ai_assets:read", "blueprints:approve", "blueprints:read"]
+
+
+def test_allow_needs_a_human_attestation_of_the_current_contract(database):
+    with db.get_connection() as conn:
+        _seed(conn)
+        p = _pins(conn)
+        create = p["files-mcp/delete_record"]["asset_id"]
+        with pytest.raises(ValueError, match="READ or WRITE"):
+            bp.attest_tool(conn, ACCOUNT, create, "DESTRUCTIVE", "x", "dana")
+        with pytest.raises(ValueError, match="evidence"):
+            bp.attest_tool(conn, ACCOUNT, create, "WRITE", " ", "dana")
+        with pytest.raises(ValueError, match="not in the current inventory"):
+            bp.attest_tool(conn, ACCOUNT, p["gpt"]["asset_id"], "READ", "x", "dana")
+        # A harmless-looking name is not enough: un-attested contract stays REQUIRE_APPROVAL.
+        _record_mcp(conn, "2026-12-02T00:00:00Z", read_schema={"type": "object", "properties": {
+            "path": {"type": "string"}, "recursive": {"type": "boolean"}}})
+        p = _pins(conn)
+        assert bp.validate_against_inventory(conn, ACCOUNT, models.normalize_content(_content(p))["content"]) == [
+            f"Tool {p['files-mcp/read_file']['asset_id']} has no human attestation of its current contract "
+            "and must REQUIRE_APPROVAL"]
+        attested = bp.attest_tool(conn, ACCOUNT, p["files-mcp/read_file"]["asset_id"], "READ", "Re-checked", "dana")
+        assert bp.validate_against_inventory(conn, ACCOUNT, models.normalize_content(_content(p))["content"]) == []
+        record = bp.attestation(conn, ACCOUNT, p["files-mcp/read_file"]["asset_id"],
+                                p["files-mcp/read_file"]["content_sha256"])
+        assert (record["attestation_id"], record["suggested_capability"], record["attested_by"]) == (
+            attested, "READ", "dana")
+        with pytest.raises(Exception):
+            db.execute(conn.cursor(), "UPDATE ai_tool_attestations SET capability='WRITE'")
+
+
+def test_parameter_patterns_cannot_backtrack_on_hostile_arguments():
+    import time
+
+    for pattern in (r"(a+)+$", r"(a|aa)+", r"(.*a){12}", r"(\w+\s?)+$", r"(a|a?)+b"):
+        tool = {"parameters": models._parameter_rules({"q": {"pattern": pattern}}, "t")}
+        started = time.perf_counter()
+        for hostile in ("a" * 4096, "a" * 4095 + "!", "ab " * 1365):
+            models.parameter_violations(tool, {"q": hostile})
+        assert time.perf_counter() - started < 0.5, pattern
+    for unsupported in (r"(a)\1", r"(?=a)a", r"(?<!x)y"):
+        with pytest.raises(ValueError, match="invalid for RE2"):
+            models._parameter_rules({"q": {"pattern": unsupported}}, "t")
+    tool = {"parameters": models._parameter_rules({"q": {"pattern": "a+"}}, "t")}
+    assert models.parameter_violations(tool, {"q": "a" * 4096}) == []
+    assert models.parameter_violations(tool, {"q": "a" * 4097}) == ["q does not match the allowed pattern"]

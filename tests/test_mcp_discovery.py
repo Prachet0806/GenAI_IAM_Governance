@@ -60,7 +60,14 @@ class FakeMcp(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def fake_server():
+def local_dev(monkeypatch):
+    """Local development: loopback http allowed, and only 127.0.0.1 is an approved host."""
+    monkeypatch.setenv("MCP_ALLOW_PRIVATE_NETWORK", "true")
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "127.0.0.1")
+
+
+@pytest.fixture
+def fake_server(local_dev):
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeMcp)
     FakeMcp.tools, FakeMcp.seen = list(TOOLS), []
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -112,7 +119,7 @@ def test_discovers_records_and_tracks_schema_changes(database, fake_server, monk
     FakeMcp.tools = [changed, TOOLS[1], TOOLS[2]]
     discover_mcp.main(args)
     second = json.loads(capsys.readouterr().out)
-    assert second["schema_changes"] == ["github-mcp/read_file"]
+    assert second["contract_changes"] == {"github-mcp/read_file": ["input_schema"]}
     assert second["removed"] == ["github-mcp/delete_database_record"]
     assert second["added"] == []
     with db.get_connection() as conn:
@@ -129,8 +136,15 @@ def _rpc(pages):
 
 
 def test_rejects_untrusted_server_misbehaviour(monkeypatch):
+    pages = []
+    with pytest.raises(mcp.McpError, match="repeated cursor on page 2"):
+        mcp.list_tools(_rpc(lambda p: pages.append(p) or {"tools": [], "nextCursor": "again"}))
+    assert len(pages) == 2  # fails at once, not after MAX_PAGES requests
+    with pytest.raises(mcp.McpError, match="invalid cursor"):
+        mcp.list_tools(_rpc(lambda p: {"tools": [], "nextCursor": "x" * 2000}))
+    counter = iter(range(10_000))
     with pytest.raises(mcp.McpError, match="did not terminate"):
-        mcp.list_tools(_rpc(lambda p: {"tools": [], "nextCursor": "again"}))
+        mcp.list_tools(_rpc(lambda p: {"tools": [], "nextCursor": f"c{next(counter)}"}))
     monkeypatch.setattr(mcp, "MAX_TOOLS", 2)
     with pytest.raises(mcp.McpError, match="too many"):
         mcp.list_tools(_rpc(lambda p: {"tools": TOOLS}))
@@ -141,11 +155,74 @@ def test_rejects_untrusted_server_misbehaviour(monkeypatch):
             mcp.observation_assets("srv", "https://x", {"protocol_version": "v", "server_info": {}, "tools": bad})
     with pytest.raises(ValueError, match="server name"):
         mcp.observation_assets("a/b", "https://x", {"protocol_version": "v", "server_info": {}, "tools": []})
-    with pytest.raises(ValueError, match="https"):
-        mcp.http_rpc("http://mcp.example.com/mcp")
+    with pytest.raises(McpErrorOrValue, match="output schema"):
+        mcp.observation_assets("srv", "https://x", {"protocol_version": "v", "server_info": {}, "tools": [
+            {"name": "x", "inputSchema": {}, "outputSchema": "text"}]})
 
 
-def test_refuses_redirects():
+McpErrorOrValue = (mcp.McpError, ValueError)
+
+
+def _resolves_to(monkeypatch, *addresses):
+    """Fake DNS for names; IP literals resolve to themselves, as real resolvers do."""
+    real = mcp.socket.getaddrinfo
+
+    def fake(host, port, *args, **kwargs):
+        try:
+            mcp.ipaddress.ip_address(host)
+            return real(host, port, *args, **kwargs)
+        except ValueError:
+            return [(mcp.socket.AF_INET, mcp.socket.SOCK_STREAM, 6, "", (a, port)) for a in addresses]
+    monkeypatch.setattr(mcp.socket, "getaddrinfo", fake)
+
+
+def test_destination_checks_stop_ssrf(monkeypatch):
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "mcp.example.com,*.tools.example.com")
+    monkeypatch.delenv("MCP_ALLOW_PRIVATE_NETWORK", raising=False)
+    _resolves_to(monkeypatch, "93.184.216.34")
+    assert mcp.resolve_destination("https://mcp.example.com/mcp")[1] == "93.184.216.34"
+    assert mcp.resolve_destination("https://a.tools.example.com/mcp?team=x")[1] == "93.184.216.34"
+    for url, match in [
+        ("https://evil.example.org/mcp", "not in MCP_ALLOWED_HOSTS"),
+        ("https://tools.example.com.evil.org/mcp", "not in MCP_ALLOWED_HOSTS"),
+        ("http://mcp.example.com/mcp", "https"),
+        ("http://127.0.0.1/mcp", "https"),  # loopback http only in local development
+        ("https://user:pw@mcp.example.com/mcp", "credentials"),
+        ("https://mcp.example.com/mcp?access_token=abc", "credentials in its query"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            mcp.http_rpc(url, "secret")
+    for private in ("10.0.0.5", "127.0.0.1", "169.254.169.254", "fd00::1", "224.0.0.1", "0.0.0.0"):
+        _resolves_to(monkeypatch, private)
+        with pytest.raises(ValueError, match="private, loopback"):
+            mcp.http_rpc("https://mcp.example.com/mcp", "secret")
+    _resolves_to(monkeypatch, "93.184.216.34", "10.0.0.5")  # one internal answer is enough to refuse
+    with pytest.raises(ValueError, match="private, loopback"):
+        mcp.http_rpc("https://mcp.example.com/mcp", "secret")
+
+
+def test_dns_answer_change_cannot_move_an_operation(local_dev, fake_server, monkeypatch):
+    port = int(fake_server.rsplit(":", 1)[1].split("/")[0])
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "localhost")
+    _resolves_to(monkeypatch, "127.0.0.1")
+    rpc = mcp.http_rpc(f"http://localhost:{port}/mcp", "secret")
+    _resolves_to(monkeypatch, "10.9.9.9")  # rebinding after validation
+    assert mcp.list_tools(rpc)["tools"]  # still talks to the validated address
+    assert all(h["Authorization"] == "Bearer secret" for _, h in FakeMcp.seen)
+
+
+def test_contract_changes_cover_output_schema_and_annotations():
+    base = {"protocol_version": "v", "server_info": {}}
+    tool = {"name": "read_file", "inputSchema": SCHEMA, "outputSchema": {"type": "object"}}
+    before = mcp.observation_assets("srv", "https://x", {**base, "tools": [tool]})[0][1]
+    after = mcp.observation_assets("srv", "https://x", {**base, "tools": [
+        {**tool, "outputSchema": {"type": "string"}, "annotations": {"openWorldHint": True}}]})[0][1]
+    assert before["attributes"]["contract_sha256"] != after["attributes"]["contract_sha256"]
+    diff = {"modified": [{"before": {**before, "asset_id": "t"}, "after": {**after, "asset_id": "t"}}]}
+    assert mcp.contract_changes(diff)[0]["fields"] == ["output_schema", "annotations"]
+
+
+def test_refuses_redirects(local_dev):
     class Redirect(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -159,7 +236,7 @@ def test_refuses_redirects():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         rpc = mcp.http_rpc(f"http://127.0.0.1:{server.server_address[1]}/", "secret")
-        with pytest.raises(Exception, match="302"):
+        with pytest.raises(mcp.McpError, match="HTTP 302"):
             rpc("initialize")
     finally:
         server.shutdown()

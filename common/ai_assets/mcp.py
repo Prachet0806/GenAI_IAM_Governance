@@ -5,19 +5,27 @@ metadata. It is size-limited, stored and hashed; descriptions are never interpre
 and server annotations can only raise a tool's risk, never lower it.
 """
 
+import http.client
+import ipaddress
 import json
+import os
 import re
+import socket
+import ssl
 import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 
 from common.ai_assets import models, registry
 
 PROTOCOL_VERSION = "2025-06-18"
 CLASSIFICATION_VERSION = "mcp-tool-class-v1"
+# Fields of a tool that change what an agent may do or how it reads results.
+CONTRACT_VERSION = "mcp-tool-contract-v1"
+CONTRACT_FIELDS = ("name", "description", "input_schema", "output_schema", "annotations")
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 MAX_TOOLS = 1000
 MAX_PAGES = 50
+MAX_CURSOR_LENGTH = 1024
 TIMEOUT_SECONDS = 10
 
 # Highest-risk match wins; a name with no known verb is treated as high risk.
@@ -44,15 +52,6 @@ class McpError(RuntimeError):
     pass
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # A redirect could carry the bearer token to another host; refuse it.
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-_opener = urllib.request.build_opener(_NoRedirect)
-
-
 def classify_tool(name: str, annotations: dict | None = None) -> dict:
     """Capability from the tool name's verbs; an explicit destructive hint can only escalate."""
     words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
@@ -65,11 +64,77 @@ def classify_tool(name: str, annotations: dict | None = None) -> dict:
             "classification_version": CLASSIFICATION_VERSION}
 
 
-def http_rpc(url: str, bearer_token: str | None = None):
-    """Return rpc(method, params, notify=False) speaking MCP Streamable HTTP to url."""
+_SECRET_QUERY = re.compile(r"(token|key|secret|password|passwd|auth|sig|credential)", re.I)
+
+
+def _allowed_host(host: str) -> bool:
+    """MCP_ALLOWED_HOSTS: comma-separated host names, or *.example.com for any subdomain."""
+    for entry in filter(None, (e.strip().lower() for e in os.getenv("MCP_ALLOWED_HOSTS", "").split(","))):
+        if host == entry or (entry.startswith("*.") and host.endswith(entry[1:])):
+            return True
+    return False
+
+
+def resolve_destination(url: str) -> tuple[urllib.parse.SplitResult, str]:
+    """Check an MCP URL and pick the one address every request of this operation will use.
+
+    Resolving once and connecting only to that address stops a DNS answer that changes
+    mid-operation (rebinding) from moving the connection, and the bearer token with it.
+    """
     parts = urllib.parse.urlsplit(url)
-    if not (parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1", "::1"})):
-        raise ValueError("MCP server URL must be https (http only for localhost)")
+    host = (parts.hostname or "").lower()
+    local_dev = os.getenv("MCP_ALLOW_PRIVATE_NETWORK", "").lower() == "true"
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("MCP server URL must not contain credentials")
+    if any(_SECRET_QUERY.search(name) for name, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)):
+        raise ValueError("MCP server URL must not carry credentials in its query")
+    if not (parts.scheme == "https" or (parts.scheme == "http" and local_dev
+                                         and host in {"localhost", "127.0.0.1", "::1"})):
+        raise ValueError("MCP server URL must be https (http only for localhost in local development)")
+    if not host or not _allowed_host(host):
+        raise ValueError(f"MCP host {host!r} is not in MCP_ALLOWED_HOSTS")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        answers = {info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+    except OSError as exc:
+        raise ValueError(f"MCP host {host!r} does not resolve") from exc
+    addresses = sorted(ipaddress.ip_address(a.split("%")[0]) for a in answers)
+    # Every answer must be public, so a mixed answer cannot slip in an internal address.
+    if not addresses or not (local_dev or all(a.is_global and not a.is_multicast for a in addresses)):
+        raise ValueError(f"MCP host {host!r} resolves to a private, loopback, link-local or reserved address")
+    return parts, str(addresses[0])
+
+
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    """Connects to a fixed address but verifies TLS (certificate and hostname) for the URL's host."""
+
+    def __init__(self, host, port, address, timeout):
+        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        self._address = address
+
+    def connect(self):
+        sock = socket.create_connection((self._address, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class _PinnedHTTP(http.client.HTTPConnection):
+    def __init__(self, host, port, address, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._address = address
+
+    def connect(self):
+        self.sock = socket.create_connection((self._address, self.port), self.timeout)
+
+
+def http_rpc(url: str, bearer_token: str | None = None):
+    """Return rpc(method, params, notify=False) speaking MCP Streamable HTTP to url.
+
+    The URL is checked and resolved before any request, so a bearer token is only ever
+    sent to an approved host at the address validated here. Redirects are not followed.
+    """
+    parts, address = resolve_destination(url)
+    connection = _PinnedHTTPS if parts.scheme == "https" else _PinnedHTTP
+    target = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
     state = {"session": None, "id": 0}
 
     def rpc(method: str, params: dict | None = None, notify: bool = False):
@@ -85,11 +150,17 @@ def http_rpc(url: str, bearer_token: str | None = None):
             headers["Mcp-Session-Id"] = state["session"]
         if method != "initialize":
             headers["MCP-Protocol-Version"] = PROTOCOL_VERSION
-        request = urllib.request.Request(url, json.dumps(body).encode(), headers, method="POST")
-        with _opener.open(request, timeout=TIMEOUT_SECONDS) as response:
-            state["session"] = response.headers.get("Mcp-Session-Id") or state["session"]
+        conn = connection(parts.hostname, parts.port, address, TIMEOUT_SECONDS)
+        try:
+            conn.request("POST", target, json.dumps(body).encode(), headers)
+            response = conn.getresponse()
+            if not 200 <= response.status < 300:
+                raise McpError(f"MCP server answered HTTP {response.status}")  # redirects included
+            state["session"] = response.getheader("Mcp-Session-Id") or state["session"]
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             kind = response.headers.get_content_type()
+        finally:
+            conn.close()
         if notify:
             return None
         if len(raw) > MAX_RESPONSE_BYTES:
@@ -114,7 +185,7 @@ def list_tools(rpc) -> dict:
     if not isinstance(init, dict):
         raise McpError("Invalid initialize result")
     rpc("notifications/initialized", notify=True)
-    tools, cursor = [], None
+    tools, cursor, seen = [], None, set()
     for _ in range(MAX_PAGES):
         page = rpc("tools/list", {"cursor": cursor} if cursor else {})
         if not isinstance(page, dict) or not isinstance(page.get("tools"), list):
@@ -125,6 +196,11 @@ def list_tools(rpc) -> dict:
         cursor = page.get("nextCursor")
         if not cursor:
             break
+        if not isinstance(cursor, str) or len(cursor) > MAX_CURSOR_LENGTH:
+            raise McpError(f"tools/list returned an invalid cursor on page {len(seen) + 1}")
+        if cursor in seen:
+            raise McpError(f"tools/list repeated cursor on page {len(seen) + 1}")
+        seen.add(cursor)
     else:
         raise McpError("tools/list pagination did not terminate")
     server_info = init.get("serverInfo") if isinstance(init.get("serverInfo"), dict) else {}
@@ -153,10 +229,18 @@ def observation_assets(server_name: str, url: str, discovered: dict) -> tuple[li
             raise McpError(f"MCP tool {name!r} has no input schema")
         annotations = tool.get("annotations") if isinstance(tool.get("annotations"), dict) else {}
         description = tool.get("description") if isinstance(tool.get("description"), str) else None
+        output = tool.get("outputSchema")
+        if output is not None and not isinstance(output, dict):
+            raise McpError(f"MCP tool {name!r} has an invalid output schema")
+        contract = {"name": name, "description": description, "input_schema": schema,
+                    "output_schema": output, "annotations": annotations}
         external_id = f"{server_name}/{name}"
         assets.append({"kind": "TOOL", "external_id": external_id, "name": name, "attributes": {
             "description": description, "annotations": annotations,
             "input_schema": schema, "input_schema_sha256": models.sha256(schema),
+            "output_schema": output, "output_schema_sha256": models.sha256(output) if output is not None else None,
+            "contract_version": CONTRACT_VERSION,
+            "contract_sha256": models.sha256({"version": CONTRACT_VERSION, **contract}),
             **classify_tool(name, annotations),
         }})
         relationships.append({"from": ["MCP_SERVER", server_name], "relation": "PROVIDES_TOOL",
@@ -164,17 +248,20 @@ def observation_assets(server_name: str, url: str, discovered: dict) -> tuple[li
     return assets, relationships
 
 
-def schema_changes(diff: dict) -> list[dict]:
-    """Tools whose input schema hash changed; approvals bound to the old hash no longer apply."""
-    return [
-        {"asset_id": m["after"]["asset_id"], "external_id": m["after"]["external_id"],
-         "before_sha256": m["before"]["attributes"].get("input_schema_sha256"),
-         "after_sha256": m["after"]["attributes"].get("input_schema_sha256")}
-        for m in diff["modified"]
-        if m["after"]["kind"] == "TOOL"
-        and m["before"]["attributes"].get("input_schema_sha256")
-        != m["after"]["attributes"].get("input_schema_sha256")
-    ]
+def contract_changes(diff: dict) -> list[dict]:
+    """Tools whose contract changed, and which fields; Blueprint pins to the old tool stop matching."""
+    changes = []
+    for m in diff["modified"]:
+        if m["after"]["kind"] != "TOOL":
+            continue
+        before, after = m["before"]["attributes"], m["after"]["attributes"]
+        fields = [f for f in CONTRACT_FIELDS if (m["before"]["name"] if f == "name" else before.get(f))
+                  != (m["after"]["name"] if f == "name" else after.get(f))]
+        if fields:
+            changes.append({"asset_id": m["after"]["asset_id"], "external_id": m["after"]["external_id"],
+                            "fields": fields, "before_sha256": before.get("contract_sha256"),
+                            "after_sha256": after.get("contract_sha256")})
+    return changes
 
 
 def discover_server(conn, account_id: str, server_name: str, url: str, actor_sub: str, rpc=None) -> dict:
@@ -186,4 +273,4 @@ def discover_server(conn, account_id: str, server_name: str, url: str, actor_sub
         conn, account_id, source_id, observed_at, *observation_assets(server_name, url, discovered))
     diff = registry.diff_observation(conn, account_id, observation_id)
     return {"source_id": source_id, "observation_id": observation_id,
-            "diff": diff, "schema_changes": schema_changes(diff)}
+            "diff": diff, "contract_changes": contract_changes(diff)}
