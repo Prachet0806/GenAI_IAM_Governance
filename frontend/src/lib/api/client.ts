@@ -13,11 +13,26 @@ export class ApiError extends Error {
   }
 }
 
+export function toApiError(error: unknown): ApiError {
+  if (error instanceof ApiError) return error;
+  return new ApiError(error instanceof Error ? error.message : "The request could not be completed.", 0, "REQUEST_FAILED");
+}
+
+// Parallel queries share one session read, so a near-expiry token is refreshed
+// once; identity providers may revoke a session when a refresh token is reused.
+let sessionRequest: ReturnType<typeof getSession> | null = null;
+function sharedSession() {
+  sessionRequest ??= getSession().finally(() => { sessionRequest = null; });
+  return sessionRequest;
+}
+
 export async function apiFetch<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
-  const session = await getSession();
+  const session = await sharedSession().catch(() => {
+    throw new ApiError("The session could not be checked. Try again.", 0, "SESSION_UNAVAILABLE");
+  });
   if (!session || session.error) {
     throw new ApiError("Your organization session has expired. Sign in again.", 401, "AUTHENTICATION_REQUIRED");
   }
@@ -30,6 +45,8 @@ export async function apiFetch<T>(
       ...(init.body ? { "content-type": "application/json" } : {}),
       ...init.headers,
     },
+  }).catch(() => {
+    throw new ApiError("The governance API could not be reached. Try again.", 0, "NETWORK_UNAVAILABLE");
   });
   const body = (await response.json().catch(() => ({}))) as T & ApiErrorBody;
   if (!response.ok) {

@@ -1,6 +1,17 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { toApiError } from "@/lib/api/client";
+
+export function ApiErrorNotice({ error }: { error: unknown }) {
+  const failure = toApiError(error);
+  return <div className="error" role="alert">
+    {failure.message}
+    {failure.status === 401 && <> <Link className="row-link" href="/login">Sign in again</Link></>}
+    {failure.requestId && <div className="secondary">Request {failure.requestId}</div>}
+  </div>;
+}
 
 export function pretty(value: unknown): string {
   if (value === null || value === undefined || value === "") return "Not recorded";
@@ -47,9 +58,10 @@ export function Pagination({ offset, limit, total, hasMore, busy, onPage }: {
 }
 
 export function ConfirmDialog({ title, summary, confirmLabel, danger, busy, onConfirm, onCancel }: {
-  title: string; summary: React.ReactNode; confirmLabel: string; danger?: boolean; busy?: boolean; onConfirm: () => void; onCancel: () => void;
+  title: string; summary: React.ReactNode; confirmLabel: string; danger?: boolean; busy?: boolean; onConfirm: () => void | Promise<unknown>; onCancel: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const inFlight = useRef(false);
   const [confirming, setConfirming] = useState(false);
   useEffect(() => {
     const element = dialog.current;
@@ -59,14 +71,25 @@ export function ConfirmDialog({ title, summary, confirmLabel, danger, busy, onCo
     }
     return () => { if (element?.open && typeof element.close === "function") element.close(); };
   }, []);
-  return <dialog className="confirm-dialog" ref={dialog} aria-labelledby="confirm-title" onCancel={(event) => { event.preventDefault(); onCancel(); }}>
+  return <dialog className="confirm-dialog" ref={dialog} aria-labelledby="confirm-title" onCancel={(event) => {
+    event.preventDefault();
+    if (!busy && !inFlight.current) onCancel();
+  }}>
     <div className="confirm-content">
       <div className="eyebrow">Confirm governance action</div>
       <h2 id="confirm-title">{title}</h2>
       <div className="confirm-summary">{summary}</div>
       <div className="decision-actions">
         <button className="button" disabled={busy || confirming} onClick={onCancel}>Go back</button>
-        <button className={`button ${danger ? "danger" : "primary"}`} disabled={busy || confirming} onClick={async () => { setConfirming(true); try { await onConfirm(); } finally { setConfirming(false); } }}>{busy || confirming ? "Saving…" : confirmLabel}</button>
+        <button className={`button ${danger ? "danger" : "primary"}`} disabled={busy || confirming} onClick={async () => {
+          if (inFlight.current) return;
+          inFlight.current = true;
+          setConfirming(true);
+          try { await onConfirm(); } finally {
+            inFlight.current = false;
+            setConfirming(false);
+          }
+        }}>{busy || confirming ? "Saving…" : confirmLabel}</button>
       </div>
     </div>
   </dialog>;

@@ -8,6 +8,7 @@ import json
 import hashlib
 import os
 import re
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,18 +16,27 @@ from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import urlparse
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from common import ai_artifacts, auth, config, repo, workflow, workspaces
+from common import ai_artifacts, auth, config, evidence_manifest, repo, snapshot_history, workflow, workspaces
+from common.ai import provider_controls, retrieval, review_qa, telemetry
+from common.ai_assets import registry as ai_inventory
+from common.agent_identity import delegation as delegations
+from common.agent_identity import registry as agents
+from common.agent_runtime import gateway
+from common.agent_runtime import policy as agent_policy
+from common.blueprints import registry as blueprints
 from common.db import db
 
 @asynccontextmanager
 async def lifespan(_app):
     auth.validate_account_scope_configuration()
+    config.mcp_loopback_enabled()
+    gateway.upstream_tokens()
     yield
 
 
@@ -42,8 +52,16 @@ class DecisionRequest(BaseModel):
     comment: str = Field(default="", max_length=4000)
 
 
+class ReviewQuestionRequest(BaseModel):
+    intent: str = Field(min_length=1, max_length=40)
+
+
 class ReviewerAssignmentRequest(BaseModel):
     reviewer_sub: str = Field(min_length=1, max_length=256)
+
+
+class BulkReviewerAssignmentRequest(ReviewerAssignmentRequest):
+    review_ids: list[str] = Field(min_length=1, max_length=100)
 
 
 class CampaignStateRequest(BaseModel):
@@ -76,6 +94,76 @@ class RemediationApprovalRequest(BaseModel):
 class ExportRequest(BaseModel):
     campaign_id: str | None = Field(default=None, max_length=128)
     account_id: str | None = Field(default=None, min_length=12, max_length=12)
+
+
+class BlueprintCreateRequest(BaseModel):
+    account_id: str = Field(min_length=12, max_length=12, pattern=r"^\d{12}$")
+    name: str = Field(min_length=3, max_length=160)
+    owner_sub: str = Field(min_length=1, max_length=256)
+    content: dict
+
+
+class BlueprintContentRequest(BaseModel):
+    content: dict
+
+
+class ToolAttestationRequest(BaseModel):
+    account_id: str = Field(min_length=12, max_length=12, pattern=r"^\d{12}$")
+    capability: Literal["READ", "WRITE"]
+    evidence: str = Field(min_length=1, max_length=4000)
+    override_reason: str | None = Field(default=None, max_length=4000)
+    disputed: bool = False
+
+
+class BlueprintActionRequest(BaseModel):
+    reason: str = Field(default="", max_length=4000)
+
+
+class AgentRegisterRequest(BaseModel):
+    account_id: str = Field(min_length=12, max_length=12, pattern=r"^\d{12}$")
+    agent_asset_id: str = Field(min_length=1, max_length=128)
+    owner_sub: str = Field(min_length=1, max_length=256)
+    reason: str = Field(default="", max_length=4000)
+
+
+class AgentOwnerRequest(BaseModel):
+    owner_sub: str = Field(min_length=1, max_length=256)
+    reason: str = Field(min_length=1, max_length=4000)
+
+
+class DelegationRequest(BaseModel):
+    blueprint_id: str = Field(min_length=1, max_length=128)
+    tools: list[str] = Field(min_length=1, max_length=200)
+    expires_at: str = Field(min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=4000)
+
+
+class CredentialRequest(BaseModel):
+    ttl_seconds: int = Field(default=900, ge=60, le=3600)
+
+
+class EvidenceInvalidationRequest(BaseModel):
+    reason_code: Literal[
+        "EVIDENCE_DEFECT", "SOURCE_CORRECTION", "POLICY_DOCUMENT_ERROR"
+    ]
+    detail: str = Field(min_length=1, max_length=4000)
+
+
+GATEWAY_MAX_BODY = 1024 * 1024
+
+
+@app.middleware("http")
+async def limit_gateway_body(request: Request, call_next):
+    # Agents reach the gateway directly; refuse large bodies before anything reads or parses them.
+    if request.url.path.startswith("/agent-gateway/") and request.method == "POST":
+        length = request.headers.get("content-length")
+        if not (length and length.isdigit()):
+            return JSONResponse(status_code=411, content={"error": {
+                "code": "LENGTH_REQUIRED", "message": "Content-Length is required"}})
+        if int(length) > GATEWAY_MAX_BODY:
+            return JSONResponse(status_code=413, content={"error": {
+                "code": "PAYLOAD_TOO_LARGE", "message": "Gateway requests are limited to 1 MiB"}})
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -287,7 +375,12 @@ def health():
 
 @app.get("/me")
 def get_me(claims: dict = Depends(current_reviewer)):
-    return auth.identity_summary(claims)
+    identity = auth.identity_summary(claims)
+    # Lets the UI route people with no role but an agent to own or accept.
+    with db.get_connection() as conn:
+        identity["agent_ownerships"] = len(agents.list_principals(
+            conn, identity["account_scopes"], person_sub=claims["sub"]))
+    return identity
 
 
 @app.get("/reviews/summary")
@@ -303,7 +396,7 @@ def reviewer_queue(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     status: Literal["ALL", "PENDING", "APPROVED", "REVOKED"] = "PENDING",
-    risk_level: Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"] | None = None,
+    risk_level: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL", "UNKNOWN"] | None = None,
     sort_by: Literal["due_date", "risk", "principal"] = "due_date",
     campaign_id: str | None = Query(default=None, max_length=128),
     account_id: str | None = Query(default=None, min_length=12, max_length=12),
@@ -368,6 +461,49 @@ def list_snapshots(
         )
 
 
+@app.get("/discovery-attempts")
+def list_discovery_attempts(
+    account_id: str | None = Query(default=None, min_length=12, max_length=12),
+    source_scope: str | None = Query(default=None, min_length=1, max_length=160),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    claims: dict = Depends(current_reviewer),
+):
+    require_campaign_admin(claims)
+    if account_id:
+        require_account_scope(claims, account_id)
+    with db.get_connection() as conn:
+        return snapshot_history.list_attempts(
+            conn, auth.identity_summary(claims)["account_scopes"],
+            account_id=account_id, source_scope=source_scope,
+            limit=limit, offset=offset,
+        )
+
+
+@app.get("/snapshots/{snapshot_id}/compare/{other_snapshot_id}")
+def compare_snapshots(
+    snapshot_id: str, other_snapshot_id: str,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    claims: dict = Depends(current_reviewer),
+):
+    require_campaign_admin(claims)
+    with db.get_connection() as conn:
+        try:
+            result = snapshot_history.compare_snapshots(
+                conn, snapshot_id, other_snapshot_id,
+                auth.identity_summary(claims)["account_scopes"],
+                limit=limit, offset=offset,
+            )
+        except snapshot_history.ComparisonTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="Snapshot pair not found")
+        return result
+
+
 @app.get("/snapshots/{snapshot_id}/readiness")
 def get_snapshot_readiness(snapshot_id: str, claims: dict = Depends(current_reviewer)):
     require_campaign_admin(claims)
@@ -378,6 +514,28 @@ def get_snapshot_readiness(snapshot_id: str, claims: dict = Depends(current_revi
         if not readiness:
             raise HTTPException(status_code=404, detail="Snapshot not found")
         return readiness
+
+
+@app.post("/snapshots/{snapshot_id}/invalidate", status_code=201)
+def invalidate_snapshot(
+    snapshot_id: str, request: EvidenceInvalidationRequest,
+    claims: dict = Depends(current_reviewer),
+):
+    require_campaign_admin(claims)
+    with db.get_connection() as conn:
+        cur = conn.cursor()
+        db.execute(
+            cur, "SELECT account_id FROM published_snapshots WHERE snapshot_id=?",
+            (snapshot_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Snapshot not found")
+        require_account_scope(claims, row[0])
+        repo.lock_inventory_remediation(conn)
+        return repo.record_evidence_invalidation(
+            conn, snapshot_id, request.reason_code, request.detail, claims["sub"],
+        )
 
 
 @app.post("/campaigns", status_code=201)
@@ -426,6 +584,9 @@ def _review_detail_payload(conn, review_id: str, review_state: dict, claims: dic
     row = repo.fetch_review_ai_context(conn, review_id)
     if not row:
         raise HTTPException(status_code=404, detail="Review not found")
+    assessment = repo.review_assessment_payload(conn, review_id)
+    pinned_manifest = evidence_manifest.review_manifest(conn, review_id)
+    binding = repo.review_evidence_binding(conn, review_id)
     if not auth.has_group(claims, os.getenv("REVIEWER_GROUP", "")):
         decision_reason = "REVIEWER_GROUP_REQUIRED"
     elif not repo.is_campaign_reviewer(
@@ -445,6 +606,24 @@ def _review_detail_payload(conn, review_id: str, review_state: dict, claims: dic
             "policy_document": json.loads(row[7]) if row[7] else None,
             "risk_reason": row[8],
             "risk_evidence": json.loads(row[9]) if row[9] else None,
+            "assessment": assessment,
+            "observed_path": ({
+                key: binding[key] for key in (
+                    "principal_id", "principal_name", "principal_arn",
+                    "grant_type", "source_id", "source_name",
+                    "attachment_id", "policy_id", "policy_name",
+                    "policy_version", "policy_sha256", "observed_at",
+                    "collected_at", "observation_id",
+                )
+            } if binding else None),
+            "source_manifest_sha256": (
+                pinned_manifest["manifest"]["source_manifest_sha256"]
+                if pinned_manifest else None
+            ),
+            "review_manifest_sha256": pinned_manifest["sha256"] if pinned_manifest else None,
+            "evidence_invalidations": (
+                repo.list_evidence_invalidations(conn, row[11]) if row[11] else []
+            ),
             "risk_rule_version": row[10],
             "snapshot_id": row[11],
             "grant_id": row[12],
@@ -469,6 +648,7 @@ def _review_detail_payload(conn, review_id: str, review_state: dict, claims: dic
             "review_scope": "GRANT_PATH" if row[12] else "LEGACY_UNKNOWN_PATH",
             "principal_access_status": "not_evaluated",
             "ai_explanation": ai_artifacts.projection(conn, review_id),
+            "review_qa_enabled": config.is_review_qa_enabled(),
             "assigned_reviewer_sub": review_state["assigned_reviewer_sub"],
             "can_decide": decision_reason is None,
             "can_decide_reason": decision_reason,
@@ -597,6 +777,49 @@ def decide_review(
     return {"review_id": review_id, "status": request.decision}
 
 
+@app.post("/reviews/{review_id}/ai/questions")
+def answer_review_question(
+    review_id: str, request: ReviewQuestionRequest,
+    http_request: Request,
+    claims: dict = Depends(current_reviewer),
+):
+    require_reviewer_group(claims)
+    if not config.is_review_qa_enabled():
+        raise HTTPException(status_code=409, detail="Review Q&A is disabled")
+    key = telemetry.telemetry_key()
+    if key is None:
+        raise HTTPException(status_code=409, detail="Review Q&A telemetry is not configured")
+    started = time.monotonic()
+    with db.get_connection() as conn:
+        item = workflow.review_workflow(conn, review_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Review not found")
+        require_review_assignment(
+            conn, review_id, item["campaign_id"], claims["sub"], claims=claims,
+        )
+        if item["status"] != "PENDING" or item["campaign_state"] != "OPEN":
+            raise HTTPException(status_code=409, detail="Review is not open for questions")
+        bundle = retrieval.pinned_review(conn, review_id)
+        if bundle is None:
+            raise HTTPException(status_code=409, detail="Pinned review evidence unavailable")
+        intent = request.intent.strip().upper()
+        answer = (
+            review_qa.answer(bundle, intent) if intent in review_qa.INTENTS
+            else review_qa.abstain(bundle)
+        )
+        current = repo.eligible_published_snapshot(
+            conn, bundle["binding"]["account_id"], bundle["binding"]["source_scope"],
+        )
+        result = {**answer, "current_snapshot_eligible": bool(
+            current and current["snapshot_id"] == bundle["binding"]["snapshot_id"]
+        )}
+        telemetry.log_review_qa_turn(
+            request_id=http_request.state.request_id, intent=intent, result=result,
+            latency_ms=int((time.monotonic() - started) * 1000), key=key,
+        )
+        return result
+
+
 @app.post("/reviews/{review_id}/ai/explanation", status_code=202)
 def enqueue_review_explanation(review_id: str, claims: dict = Depends(current_reviewer)):
     require_reviewer_group(claims)
@@ -607,6 +830,12 @@ def enqueue_review_explanation(review_id: str, claims: dict = Depends(current_re
         or not os.getenv("GOOGLE_API_KEY")
     ):
         raise HTTPException(status_code=409, detail="AI explanation is disabled")
+    try:
+        provider_controls.current_approval(
+            model=config.get_genai_model(), prompt=provider_controls.PROMPT_PREFIX,
+        )
+    except provider_controls.ApprovalRejected:
+        raise HTTPException(status_code=409, detail="AI provider approval is unavailable") from None
     with db.get_connection() as conn:
         item = workflow.review_workflow(conn, review_id)
         if not item:
@@ -614,6 +843,13 @@ def enqueue_review_explanation(review_id: str, claims: dict = Depends(current_re
         require_review_assignment(
             conn, review_id, item["campaign_id"], claims["sub"], claims=claims
         )
+        try:
+            provider_controls.current_approval(
+                model=config.get_genai_model(), prompt=provider_controls.PROMPT_PREFIX,
+                account_id=item["account_id"],
+            )
+        except provider_controls.ApprovalRejected:
+            raise HTTPException(status_code=409, detail="AI provider approval is unavailable for this account") from None
         job = ai_artifacts.enqueue_review(
             conn, review_id, pseudonym_key=os.getenv("AI_PSEUDONYM_KEY")
         )
@@ -646,6 +882,12 @@ def retry_ai_job(job_id: str, claims: dict = Depends(current_reviewer)):
         or not os.getenv("GOOGLE_API_KEY")
     ):
         raise HTTPException(status_code=409, detail="AI explanation is disabled")
+    try:
+        provider_controls.current_approval(
+            model=config.get_genai_model(), prompt=provider_controls.PROMPT_PREFIX,
+        )
+    except provider_controls.ApprovalRejected:
+        raise HTTPException(status_code=409, detail="AI provider approval is unavailable") from None
     with db.get_connection() as conn:
         try:
             job = ai_artifacts.retry_failed_job(
@@ -658,6 +900,13 @@ def retry_ai_job(job_id: str, claims: dict = Depends(current_reviewer)):
             raise HTTPException(status_code=404, detail="AI job not found")
         item = require_review_scope(conn, claims, job["review_id"])
         require_campaign_scope(conn, claims, item["campaign_id"])
+        try:
+            provider_controls.current_approval(
+                model=config.get_genai_model(), prompt=provider_controls.PROMPT_PREFIX,
+                account_id=item["account_id"],
+            )
+        except provider_controls.ApprovalRejected:
+            raise HTTPException(status_code=409, detail="AI provider approval is unavailable for this account") from None
     return job
 
 
@@ -679,6 +928,15 @@ def source_coverage(account_id: str, claims: dict = Depends(current_reviewer)):
         return {"sources": repo.list_source_coverage(conn, account_id)}
 
 
+def _verify_assignment(reviewer_sub: str, account_id: str):
+    try:
+        auth.require_verified_reviewer_assignment(reviewer_sub, account_id)
+    except auth.ReviewerDirectoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except auth.AuthorizationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+
+
 @app.post("/campaigns/{campaign_id}/reviewers", status_code=201)
 def assign_reviewer(
     campaign_id: str,
@@ -686,10 +944,8 @@ def assign_reviewer(
     claims: dict = Depends(current_reviewer),
 ):
     require_campaign_admin(claims)
-    try:
-        auth.require_verified_reviewer_assignment()
-    except auth.AuthorizationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if not auth.reviewer_assignment_available():
+        raise HTTPException(status_code=503, detail="Reviewer assignment requires identity-provider directory verification")
     reviewer_sub = _nonblank(request.reviewer_sub, "reviewer_sub")
     with db.get_connection() as conn:
         campaign_row = workflow.campaign(conn, campaign_id, lock=True)
@@ -698,6 +954,7 @@ def assign_reviewer(
         require_account_scope(claims, campaign_row["account_id"])
         if campaign_row["state"] == "CLOSED":
             raise HTTPException(status_code=409, detail="Campaign is closed")
+        _verify_assignment(reviewer_sub, campaign_row["account_id"])
         created = repo.assign_campaign_reviewer(
             conn, campaign_id, reviewer_sub, claims["sub"]
         )
@@ -878,18 +1135,56 @@ def set_review_assignment(
     claims: dict = Depends(current_reviewer),
 ):
     require_campaign_admin(claims)
-    try:
-        auth.require_verified_reviewer_assignment()
-    except auth.AuthorizationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if not auth.reviewer_assignment_available():
+        raise HTTPException(status_code=503, detail="Reviewer assignment requires identity-provider directory verification")
     reviewer_sub = _nonblank(request.reviewer_sub, "reviewer_sub")
     with db.get_connection() as conn:
         item = require_review_scope(conn, claims, review_id)
         require_campaign_scope(conn, claims, item["campaign_id"], lock=True)
+        _verify_assignment(reviewer_sub, item["account_id"])
         result = _workflow_result(
             workflow.assign_review(conn, review_id, reviewer_sub, claims["sub"])
         )
     return {"review_id": review_id, "reviewer_sub": reviewer_sub, "result": result}
+
+
+@app.post("/campaigns/{campaign_id}/assignments")
+def set_bulk_review_assignment(
+    campaign_id: str, request: BulkReviewerAssignmentRequest, claims: dict = Depends(current_reviewer),
+):
+    require_campaign_admin(claims)
+    if not auth.reviewer_assignment_available():
+        raise HTTPException(status_code=503, detail="Reviewer assignment requires identity-provider directory verification")
+    reviewer_sub = _nonblank(request.reviewer_sub, "reviewer_sub")
+    ids = request.review_ids
+    if len(set(ids)) != len(ids) or any(not rid.strip() or len(rid) > 128 for rid in ids):
+        raise HTTPException(status_code=422, detail="Review IDs must be unique and contain 1–128 characters")
+    with db.get_connection() as conn:
+        if db._is_sqlite_now():
+            conn.execute("BEGIN IMMEDIATE")
+        campaign_row = require_campaign_scope(conn, claims, campaign_id, lock=True)
+        cur = conn.cursor()
+        suffix = "" if db._is_sqlite_now() else " FOR UPDATE"
+        db.execute(cur, f"""SELECT review_id FROM access_reviews WHERE campaign_id=?
+            AND review_id IN ({','.join('?' * len(ids))}) ORDER BY review_id{suffix}""", [campaign_id, *ids])
+        if {row[0] for row in cur.fetchall()} != set(ids):
+            raise HTTPException(status_code=404, detail="One or more reviews are outside this campaign")
+        _verify_assignment(reviewer_sub, campaign_row["account_id"])
+        operation_id = str(uuid.uuid4())
+        results = []
+        for review_id in sorted(ids):
+            result = _workflow_result(workflow.assign_review(
+                conn, review_id, reviewer_sub, claims["sub"], operation_id=operation_id,
+            ))
+            results.append({"review_id": review_id, "result": result})
+        repo.insert_audit_log(
+            conn, operation_id, datetime.now(timezone.utc), "INFO", "campaign_bulk_assignment", "success",
+            "Campaign review assignments recorded", entity_type="campaign", entity_id=campaign_id,
+            details={"operation_id": operation_id, "account_id": campaign_row["account_id"],
+                     "assigned_by": claims["sub"], "reviewer_sub": reviewer_sub, "outcomes": results},
+        )
+    return {"campaign_id": campaign_id, "reviewer_sub": reviewer_sub, "operation_id": operation_id,
+            "outcomes": results}
 
 
 @app.post("/reviews/{review_id}/deadline")
@@ -996,7 +1291,8 @@ def approve_remediation(
             )
         require_account_scope(claims, binding["account_id"])
         snapshot = repo.eligible_published_snapshot(
-            conn, binding["account_id"], binding["source_scope"], require_aws=True
+            conn, binding["account_id"], binding["source_scope"],
+            required_source=config.remediation_source_mode(),
         )
         if (
             not snapshot
@@ -1189,7 +1485,7 @@ def request_remediation_reconciliation(
         review = repo.fetch_review_for_decision(conn, review_id)
         if not review:
             raise HTTPException(status_code=404, detail="Review not found")
-        campaign = require_campaign_scope(conn, claims, review[1])
+        require_campaign_scope(conn, claims, review[1])
         repo.lock_inventory_remediation(conn)
         request_id = repo.request_remediation_reconciliation(
             conn, review_id, claims["sub"], reason,
@@ -1211,6 +1507,20 @@ def request_remediation_reconciliation(
 def _audit_reader_scope(claims: dict):
     role = require_auditor_or_campaign_admin(claims)
     return auth.identity_summary(claims)["account_scopes"], role
+
+
+@app.get("/audit/reviews/{review_id}")
+def get_audit_review(
+    review_id: str, claims: dict = Depends(current_reviewer),
+):
+    require_auditor_or_campaign_admin(claims)
+    with db.get_connection() as conn:
+        result = workspaces.audit_review_evidence(
+            conn, review_id, auth.identity_summary(claims)["account_scopes"],
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail="Review not found")
+        return result
 
 
 @app.get("/audit/events")
@@ -1253,14 +1563,18 @@ def _export_record(conn, export_id: str, claims: dict):
     if not re.fullmatch(r"[0-9a-fA-F-]{36}", export_id):
         raise HTTPException(status_code=404, detail="Export not found")
     cur = conn.cursor()
-    db.execute(cur, """SELECT id,timestamp,status,details FROM audit_logs
-        WHERE action='export_audit' AND status='success' ORDER BY timestamp DESC""")
+    # Narrow in SQL (export_id is hex/dash only, so no LIKE wildcards); the exact
+    # match on the parsed export_run_id below still decides.
+    db.execute(cur, """SELECT id,timestamp,status,CAST(details AS TEXT) FROM audit_logs
+        WHERE action='export_audit' AND status='success'
+          AND CAST(details AS TEXT) LIKE ? ORDER BY timestamp DESC""",
+        (f"%{export_id}%",))
     for row in cur.fetchall():
         try:
             details = json.loads(row[3]) if row[3] else {}
         except (TypeError, json.JSONDecodeError):
             continue
-        if details.get("export_run_id") != export_id:
+        if not isinstance(details, dict) or details.get("export_run_id") != export_id:
             continue
         scopes = details.get("account_scopes")
         campaign_id = details.get("campaign_id")
@@ -1284,25 +1598,32 @@ def _export_record(conn, export_id: str, claims: dict):
 def _read_export_bytes(record: dict, artifact: str) -> bytes:
     details = record["details"]
     run_id = details["export_run_id"]
-    if artifact not in {"csv", "json", "manifest"}:
+    if artifact not in {"csv", "json", "evidence", "manifest"}:
         raise HTTPException(status_code=422, detail="Unsupported export artifact")
     s3_location = details.get("s3_location")
     if s3_location:
         parsed = urlparse(s3_location)
         bucket = parsed.netloc
         prefix = parsed.path.lstrip("/")
-        suffix = "manifest.json" if artifact == "manifest" else f"access_certification.{artifact}"
+        suffix = (
+            "manifest.json" if artifact == "manifest"
+            else "evidence.json" if artifact == "evidence"
+            else f"access_certification.{artifact}"
+        )
         try:
-            import boto3
-            response = boto3.client("s3", region_name=config.get_aws_region()).get_object(
+            from common import aws_clients
+            response = aws_clients.client("s3").get_object(
                 Bucket=bucket, Key=f"{prefix}/{suffix}"
             )
             return response["Body"].read()
         except Exception:
             raise HTTPException(status_code=503, detail="The authorized export artifact is unavailable") from None
     reports_dir = Path(__file__).resolve().parents[1] / "reports"
-    pattern = (f"access_certification_*_{run_id}.manifest.json" if artifact == "manifest"
-               else f"access_certification_*_{run_id}.{artifact}")
+    pattern = (
+        f"access_certification_*_{run_id}.manifest.json" if artifact == "manifest"
+        else f"access_certification_*_{run_id}.evidence.json" if artifact == "evidence"
+        else f"access_certification_*_{run_id}.{artifact}"
+    )
     match = next(iter(reports_dir.glob(pattern)), None)
     if not match or match.resolve().parent != reports_dir.resolve():
         raise HTTPException(status_code=404, detail="Export artifact not found")
@@ -1315,36 +1636,82 @@ def list_exports(
     offset: int = Query(default=0, ge=0),
     claims: dict = Depends(current_reviewer),
 ):
-    _audit_reader_scope(claims)
+    scopes, _role = _audit_reader_scope(claims)
+    if db._is_sqlite_now():
+        document = "CASE WHEN json_valid(details) THEN details END"
+        valid_run_id = """length(run_id)=36 AND run_id NOT GLOB '*[^0-9a-fA-F-]*'
+                       AND instr(run_id,char(0))=0"""
+        scopes_are_array = "json_type(export_scopes)='array'"
+        scope_elements = "json_each"
+        scope_is_string = "scope.type='text'"
+        scope_value = "scope.value"
+    else:
+        # Some legacy PostgreSQL audit tables retained TEXT after migration.
+        document = """CASE WHEN pg_input_is_valid(details::text, 'jsonb')
+                      THEN details::jsonb END"""
+        valid_run_id = "run_id ~ '^[0-9a-fA-F-]{36}$'"
+        scopes_are_array = "jsonb_typeof(export_scopes)='array'"
+        scope_elements = "jsonb_array_elements"
+        scope_is_string = "jsonb_typeof(scope.value)='string'"
+        scope_value = "(scope.value #>> '{}')"
+
+    values: list = []
+    campaign_scope = workspaces._scope_filter("c.account_id", scopes, values)
+    account_scope = workspaces._scope_filter(scope_value, scopes, values)
+    campaign_visible = "c.campaign_id IS NOT NULL"
+    unbound_visible = "1=1"
+    if campaign_scope:
+        campaign_visible += f" AND {campaign_scope}"
+        # An account-scoped export is visible only if every account is in scope.
+        unbound_visible = f"""{scopes_are_array} AND NOT EXISTS (
+            SELECT 1 FROM {scope_elements}(
+                CASE WHEN {scopes_are_array} THEN export_scopes ELSE '[]' END
+            ) AS scope WHERE NOT COALESCE(({scope_is_string} AND {account_scope}), FALSE)
+        )"""
+
     with db.get_connection() as conn:
         cur = conn.cursor()
-        db.execute(cur, """SELECT id,timestamp,status,details FROM audit_logs
-            WHERE action='export_audit' ORDER BY timestamp DESC,id DESC""")
-        visible = []
-        for row in cur.fetchall():
-            try:
-                details = json.loads(row[3]) if row[3] else {}
-            except (TypeError, json.JSONDecodeError):
+        db.execute(cur, f"""WITH export_logs AS (
+            SELECT id,timestamp,status,{document} AS document
+            FROM audit_logs WHERE action='export_audit' AND status='success'
+        ), export_records AS (
+            SELECT id,timestamp,status,document,document ->> 'export_run_id' AS run_id,
+                NULLIF(document ->> 'campaign_id', '') AS campaign_ref,
+                document -> 'account_scopes' AS export_scopes
+            FROM export_logs
+        ), visible AS (
+            SELECT e.id,e.timestamp,e.status,e.run_id,e.document
+            FROM export_records e LEFT JOIN campaigns c ON c.campaign_id=e.campaign_ref
+            WHERE {valid_run_id} AND (
+                (e.campaign_ref IS NOT NULL AND {campaign_visible})
+                OR (e.campaign_ref IS NULL AND {unbound_visible})
+            )
+        ), page AS (
+            SELECT * FROM visible ORDER BY timestamp DESC,id DESC LIMIT ? OFFSET ?
+        )
+        SELECT totals.total,page.run_id,page.timestamp,page.status,CAST(page.document AS TEXT)
+        FROM (SELECT COUNT(*) AS total FROM visible) AS totals LEFT JOIN page ON TRUE
+        ORDER BY page.timestamp DESC,page.id DESC""",
+            [*values, limit, min(offset, (1 << 63) - 1)])
+        rows = cur.fetchall()
+        total = rows[0][0]
+        exports = []
+        for _, run_id, created_at, status, document_json in rows:
+            if run_id is None:
                 continue
-            run_id = details.get("export_run_id")
-            if not run_id:
-                continue
-            try:
-                record = _export_record(conn, run_id, claims)
-            except HTTPException:
-                continue
-            visible.append({
-                "export_id": run_id, "created_at": record["created_at"],
-                "status": record["status"], "requested_by": details.get("requested_by"),
+            details = json.loads(document_json)
+            exports.append({
+                "export_id": run_id, "created_at": str(created_at),
+                "status": status, "requested_by": details.get("requested_by"),
                 "campaign_id": details.get("campaign_id"),
                 "record_count": details.get("record_count", 0),
                 "csv_sha256": details.get("csv_sha256"),
                 "json_sha256": details.get("json_sha256"),
+                "evidence_sha256": details.get("evidence_sha256"),
                 "manifest_sha256": details.get("manifest_sha256"),
             })
-        return {"exports": visible[offset:offset + limit], "limit": limit,
-                "offset": offset, "total": len(visible),
-                "has_more": offset + limit < len(visible)}
+        return {"exports": exports, "limit": limit, "offset": offset,
+                "total": total, "has_more": offset + limit < total}
 
 
 @app.post("/exports", status_code=201)
@@ -1368,11 +1735,14 @@ def request_audit_export(request: ExportRequest, claims: dict = Depends(current_
         )
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from None
+    except LookupError:
+        raise HTTPException(status_code=409, detail="There are no access review records to export") from None
     except Exception:
         raise HTTPException(status_code=503, detail="The audit export could not be generated") from None
     return {"export_id": result["export_run_id"], "status": "complete",
             "created_at": result["generated_at"], "record_count": result["record_count"],
             "csv_sha256": result["csv_sha256"], "json_sha256": result["json_sha256"],
+            "evidence_sha256": result["evidence_sha256"],
             "manifest_sha256": result["manifest_sha256"]}
 
 
@@ -1386,6 +1756,7 @@ def get_audit_export(export_id: str, claims: dict = Depends(current_reviewer)):
                 "created_at": record["created_at"], "record_count": details.get("record_count"),
                 "csv_sha256": details.get("csv_sha256"),
                 "json_sha256": details.get("json_sha256"),
+                "evidence_sha256": details.get("evidence_sha256"),
                 "manifest_sha256": details.get("manifest_sha256"),
                 "campaign_id": details.get("campaign_id")}
 
@@ -1402,7 +1773,9 @@ def verify_audit_export(export_id: str, claims: dict = Depends(current_reviewer)
         except json.JSONDecodeError:
             raise HTTPException(status_code=409, detail="Export manifest is invalid") from None
         checked = {}
-        for artifact in ("csv", "json"):
+        for artifact in ("csv", "json", "evidence"):
+            if artifact == "evidence" and artifact not in manifest.get("artifacts", {}):
+                continue
             data = _read_export_bytes(record, artifact)
             actual = hashlib.sha256(data).hexdigest()
             expected = manifest.get("artifacts", {}).get(artifact, {}).get("sha256")
@@ -1417,7 +1790,7 @@ def verify_audit_export(export_id: str, claims: dict = Depends(current_reviewer)
 @app.get("/exports/{export_id}/download")
 def download_audit_export(
     export_id: str,
-    artifact: Literal["csv", "json", "manifest"] = "csv",
+    artifact: Literal["csv", "json", "evidence", "manifest"] = "csv",
     claims: dict = Depends(current_reviewer),
 ):
     _audit_reader_scope(claims)
@@ -1431,8 +1804,10 @@ def download_audit_export(
             details={"actor_sub": claims["sub"], "artifact": artifact},
         )
     media_type = {"csv": "text/csv", "json": "application/json",
+                  "evidence": "application/json",
                   "manifest": "application/json"}[artifact]
-    filename = f"access_certification_{export_id}.{artifact if artifact != 'manifest' else 'manifest.json'}"
+    suffix = "manifest.json" if artifact == "manifest" else "evidence.json" if artifact == "evidence" else artifact
+    filename = f"access_certification_{export_id}.{suffix}"
     return Response(content=data, media_type=media_type,
                     headers={"Content-Disposition": f'attachment; filename="{filename}"',
                              "Cache-Control": "no-store"})
@@ -1456,12 +1831,24 @@ def operations_health(claims: dict = Depends(current_reviewer)):
 @app.get("/operations/integrations")
 def operations_integrations(claims: dict = Depends(current_reviewer)):
     require_remediation_operator(claims)
+    try:
+        approval = provider_controls.current_approval(
+            model=config.get_genai_model(), prompt=provider_controls.PROMPT_PREFIX,
+        )
+    except provider_controls.ApprovalRejected:
+        approval = None
     return {
         "oidc": {"configured": bool(os.getenv("OIDC_ISSUER") and os.getenv("OIDC_AUDIENCE") and os.getenv("OIDC_JWKS_URL"))},
         "aws": {"credential_source_configured": bool(os.getenv("AWS_ROLE_ARN") or os.getenv("AWS_PROFILE") or os.getenv("AWS_ACCESS_KEY_ID")),
-                "mock_mode": config.is_mock_iam(), "region_configured": bool(os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")),
+                "source_mode": config.iam_source_mode(),
+                "mock_mode": config.is_seeded_iam(), "region_configured": bool(os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")),
                 "connectivity": "not_checked"},
-        "genai": {"enabled": config.is_genai_enabled(), "provider_data_approved": os.getenv("AI_PROVIDER_DATA_APPROVED", "").lower() == "true"},
+        "genai": {
+            "enabled": config.is_genai_enabled(),
+            "provider_data_approved": os.getenv("AI_PROVIDER_DATA_APPROVED", "").lower() == "true",
+            "provider_approval_current": approval is not None,
+            "provider_region": approval["region"] if approval else None,
+        },
         "audit_storage": {"s3_bucket_configured": bool(os.getenv("AUDIT_S3_BUCKET")),
                           "kms_key_configured": bool(os.getenv("AUDIT_S3_KMS_KEY_ID"))},
         "remediation": {"enabled": config.is_remediation_enabled(),
@@ -1561,3 +1948,416 @@ def operations_audit(
                  "details_redacted": True} for row in cur.fetchall()]
         return {"events": rows, "limit": limit, "offset": offset,
                 "next_offset": offset + len(rows) if len(rows) == limit else None}
+
+
+# --- AI asset inventory and Blueprints ---
+
+def require_blueprint_reader(claims: dict):
+    if not any(auth.has_group(claims, os.getenv(name, "")) for name in
+               ("BLUEPRINT_AUTHOR_GROUP", "BLUEPRINT_APPROVER_GROUP", "AUDITOR_GROUP")):
+        raise HTTPException(status_code=403, detail="Blueprint author, approver or auditor role required")
+
+
+def require_blueprint_group(claims: dict, env_name: str, label: str):
+    try:
+        auth.require_group(claims, os.getenv(env_name, ""))
+    except auth.AuthorizationError:
+        raise HTTPException(status_code=403, detail=f"{label} group membership required") from None
+
+
+def _blueprint_scope(conn, claims: dict, blueprint_id: str) -> str:
+    account_id = blueprints.blueprint_account(conn, blueprint_id)
+    if account_id is None:
+        raise HTTPException(status_code=404, detail="Blueprint not found")
+    require_account_scope(claims, account_id)
+    return account_id
+
+
+@app.get("/ai-assets")
+def list_ai_assets(
+    account_id: str = Query(min_length=12, max_length=12),
+    claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_reader(claims)
+    require_account_scope(claims, account_id)
+    with db.get_connection() as conn:
+        assets = ai_inventory.current_assets(conn, account_id)
+        for asset in assets:
+            if asset["kind"] == "TOOL":
+                asset["attestation"] = blueprints.attestation(
+                    conn, account_id, asset["asset_id"], asset["content_sha256"])
+                review = asset["attestation"]
+                if review:
+                    attributes = asset["attributes"]
+                    review["valid_for_current_classification"] = blueprints.attestation_valid(
+                        review, {(attributes.get("classification_version"), attributes.get("capability"))})
+        return {"account_id": account_id, "assets": assets}
+
+
+@app.post("/ai-assets/{asset_id}/attestations", status_code=201)
+def attest_ai_tool(asset_id: str, request: ToolAttestationRequest, claims: dict = Depends(current_reviewer)):
+    """A Blueprint approver states what a tool really does; only then may a Blueprint ALLOW it."""
+    require_blueprint_group(claims, "BLUEPRINT_APPROVER_GROUP", "Blueprint approver")
+    require_account_scope(claims, request.account_id)
+    with db.get_connection() as conn:
+        try:
+            attestation_id = blueprints.attest_tool(
+                conn, request.account_id, asset_id, request.capability,
+                _nonblank(request.evidence, "evidence"), claims["sub"],
+                override_reason=request.override_reason, disputed=request.disputed)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"attestation_id": attestation_id}
+
+
+@app.get("/blueprints")
+def list_blueprints(
+    account_id: str | None = Query(default=None, min_length=12, max_length=12),
+    claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_reader(claims)
+    if account_id:
+        require_account_scope(claims, account_id)
+    with db.get_connection() as conn:
+        return {"blueprints": blueprints.list_blueprints(
+            conn, auth.identity_summary(claims)["account_scopes"], account_id=account_id)}
+
+
+@app.post("/blueprints", status_code=201)
+def create_blueprint(request: BlueprintCreateRequest, claims: dict = Depends(current_reviewer)):
+    require_blueprint_group(claims, "BLUEPRINT_AUTHOR_GROUP", "Blueprint author")
+    require_account_scope(claims, request.account_id)
+    with db.get_connection() as conn:
+        try:
+            blueprint_id = blueprints.create_blueprint(
+                conn, request.account_id, _nonblank(request.name, "name"),
+                _nonblank(request.owner_sub, "owner_sub"), claims["sub"], request.content)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return {"blueprint_id": blueprint_id, "version": 1}
+
+
+@app.get("/blueprints/{blueprint_id}")
+def get_blueprint(blueprint_id: str, claims: dict = Depends(current_reviewer)):
+    require_blueprint_reader(claims)
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        summary = next(b for b in blueprints.list_blueprints(conn, None, account_id=account_id)
+                       if b["blueprint_id"] == blueprint_id)
+        return {**summary,
+                "versions": blueprints.list_versions(conn, account_id, blueprint_id),
+                "history": blueprints.history(conn, account_id, blueprint_id),
+                "effective": blueprints.check_effective(conn, account_id, blueprint_id)}
+
+
+@app.get("/blueprints/{blueprint_id}/versions/{version}")
+def get_blueprint_version(blueprint_id: str, version: int, claims: dict = Depends(current_reviewer)):
+    require_blueprint_reader(claims)
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        loaded = blueprints.load_version(conn, account_id, blueprint_id, version)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="Blueprint version not found")
+        loaded["problems"] = blueprints.validate_against_inventory(conn, account_id, loaded["content"])
+        return loaded
+
+
+@app.get("/blueprints/{blueprint_id}/compare/{before}/{after}")
+def compare_blueprint_versions(
+    blueprint_id: str, before: int, after: int, claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_reader(claims)
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        try:
+            return blueprints.compare_versions(conn, account_id, blueprint_id, before, after)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+
+@app.post("/blueprints/{blueprint_id}/versions", status_code=201)
+def create_blueprint_version(
+    blueprint_id: str, request: BlueprintContentRequest, claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_group(claims, "BLUEPRINT_AUTHOR_GROUP", "Blueprint author")
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        try:
+            version = blueprints.create_version(conn, account_id, blueprint_id, claims["sub"], request.content)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"blueprint_id": blueprint_id, "version": version}
+
+
+@app.post("/blueprints/{blueprint_id}/versions/{version}/content")
+def update_blueprint_draft(
+    blueprint_id: str, version: int, request: BlueprintContentRequest,
+    claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_group(claims, "BLUEPRINT_AUTHOR_GROUP", "Blueprint author")
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        try:
+            blueprints.update_draft(conn, account_id, blueprint_id, version, claims["sub"], request.content)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"blueprint_id": blueprint_id, "version": version}
+
+
+@app.post("/blueprints/{blueprint_id}/versions/{version}/{action}")
+def blueprint_action(
+    blueprint_id: str, version: int,
+    action: Literal["submit", "approve", "reject", "deprecate", "revoke"],
+    request: BlueprintActionRequest | None = None,
+    claims: dict = Depends(current_reviewer),
+):
+    if action == "submit":
+        require_blueprint_group(claims, "BLUEPRINT_AUTHOR_GROUP", "Blueprint author")
+    else:
+        require_blueprint_group(claims, "BLUEPRINT_APPROVER_GROUP", "Blueprint approver")
+    reason = (request.reason if request else "").strip()
+    if action in {"reject", "deprecate", "revoke"} and not reason:
+        raise HTTPException(status_code=422, detail="A reason is required")
+    with db.get_connection() as conn:
+        account_id = _blueprint_scope(conn, claims, blueprint_id)
+        args = (conn, account_id, blueprint_id, version, claims["sub"])
+        try:
+            if action == "submit":
+                blueprints.submit(*args)
+            elif action == "approve":
+                blueprints.approve(*args, reason or None)
+            else:
+                getattr(blueprints, action)(*args, reason)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"blueprint_id": blueprint_id, "version": version,
+                "status": blueprints.load_version(conn, account_id, blueprint_id, version)["status"]}
+
+
+# --- Agent identity (M4) ---
+
+def _agent_reader(claims: dict) -> bool:
+    return any(auth.has_group(claims, os.getenv(name, "")) for name in (
+        "AGENT_ADMIN_GROUP", "BLUEPRINT_AUTHOR_GROUP", "BLUEPRINT_APPROVER_GROUP", "AUDITOR_GROUP"))
+
+
+def _agent_scope(conn, claims: dict, principal_id: str) -> tuple[str, dict]:
+    """Account of a principal the caller may see: a reader role, or its owner or proposed owner."""
+    account_id = agents.principal_account(conn, principal_id)
+    if account_id is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    require_account_scope(claims, account_id)
+    principal = agents.load(conn, account_id, principal_id)
+    if not _agent_reader(claims) and claims["sub"] not in (
+            principal["owner_sub"], principal["pending_owner_sub"]):
+        raise HTTPException(status_code=403, detail="Agent reader role or ownership required")
+    return account_id, principal
+
+
+@app.get("/agents")
+def list_agents(
+    account_id: str | None = Query(default=None, min_length=12, max_length=12),
+    claims: dict = Depends(current_reviewer),
+):
+    if account_id:
+        require_account_scope(claims, account_id)
+    with db.get_connection() as conn:
+        return {"agents": agents.list_principals(
+            conn, auth.identity_summary(claims)["account_scopes"], account_id=account_id,
+            person_sub=None if _agent_reader(claims) else claims["sub"])}
+
+
+@app.post("/agents", status_code=201)
+def register_agent(request: AgentRegisterRequest, claims: dict = Depends(current_reviewer)):
+    require_blueprint_group(claims, "AGENT_ADMIN_GROUP", "Agent admin")
+    require_account_scope(claims, request.account_id)
+    with db.get_connection() as conn:
+        try:
+            principal_id = agents.register(
+                conn, request.account_id, request.agent_asset_id.strip(),
+                _nonblank(request.owner_sub, "owner_sub"), claims["sub"], request.reason.strip() or None)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"principal_id": principal_id, "status": "PENDING"}
+
+
+@app.get("/agents/{principal_id}")
+def get_agent(principal_id: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, principal = _agent_scope(conn, claims, principal_id)
+        return {**principal,
+                "history": agents.history(conn, account_id, principal_id),
+                "effective": agents.check_effective(conn, account_id, principal_id)}
+
+
+@app.post("/agents/{principal_id}/owner")
+def propose_agent_owner(principal_id: str, request: AgentOwnerRequest, claims: dict = Depends(current_reviewer)):
+    require_blueprint_group(claims, "AGENT_ADMIN_GROUP", "Agent admin")
+    reason = _nonblank(request.reason, "reason")
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            agents.propose_owner(conn, account_id, principal_id, _nonblank(request.owner_sub, "owner_sub"),
+                                 claims["sub"], reason)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return agents.load(conn, account_id, principal_id)
+
+
+@app.post("/agents/{principal_id}/accept-ownership")
+def accept_agent_ownership(principal_id: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            agents.accept_ownership(conn, account_id, principal_id, claims["sub"])
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return agents.load(conn, account_id, principal_id)
+
+
+# --- Delegation and credentials (M5), approvals (M6), activity (M7) ---
+
+def _agent_admin(claims: dict) -> bool:
+    return auth.has_group(claims, os.getenv("AGENT_ADMIN_GROUP", ""))
+
+
+def _agent_delegation(conn, account_id: str, principal_id: str, delegation_id: str) -> dict:
+    grant = delegations.load(conn, account_id, delegation_id)
+    if grant is None or grant["principal_id"] != principal_id:
+        raise HTTPException(status_code=404, detail="Delegation not found")
+    return grant
+
+
+@app.get("/agents/{principal_id}/delegations")
+def list_agent_delegations(principal_id: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        return {"delegations": delegations.list_delegations(conn, account_id, principal_id)}
+
+
+@app.get("/agents/{principal_id}/delegable")
+def list_agent_delegable(principal_id: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        return {"blueprints": delegations.delegable(conn, account_id, principal_id)}
+
+
+@app.post("/agents/{principal_id}/delegations", status_code=201)
+def grant_agent_delegation(principal_id: str, request: DelegationRequest, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            delegation_id = delegations.grant(
+                conn, account_id, principal_id, request.blueprint_id.strip(), request.tools,
+                request.expires_at.strip(), claims["sub"], request.reason.strip() or None)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return delegations.load(conn, account_id, delegation_id)
+
+
+@app.post("/agents/{principal_id}/delegations/{delegation_id}/revoke")
+def revoke_agent_delegation(principal_id: str, delegation_id: str, request: BlueprintActionRequest,
+                            claims: dict = Depends(current_reviewer)):
+    reason = _nonblank(request.reason, "reason")
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        _agent_delegation(conn, account_id, principal_id, delegation_id)
+        try:
+            delegations.revoke(conn, account_id, delegation_id, claims["sub"], reason, is_admin=_agent_admin(claims))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return delegations.load(conn, account_id, delegation_id)
+
+
+@app.post("/agents/{principal_id}/delegations/{delegation_id}/credentials", status_code=201)
+def issue_agent_credential(principal_id: str, delegation_id: str, request: CredentialRequest,
+                           response: Response, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        _agent_delegation(conn, account_id, principal_id, delegation_id)
+        try:
+            issued = delegations.issue_credential(conn, account_id, delegation_id, claims["sub"], request.ttl_seconds)
+        except delegations.SigningKeyMissing as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+    response.headers["Cache-Control"] = "no-store"
+    return issued
+
+
+@app.post("/agents/{principal_id}/credentials/{jti}/revoke")
+def revoke_agent_credential(principal_id: str, jti: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            delegations.revoke_credential(conn, account_id, jti, claims["sub"], is_admin=_agent_admin(claims))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"jti": jti, "revoked": True}
+
+
+@app.get("/agents/{principal_id}/approvals")
+def list_agent_approvals(principal_id: str, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        return {"approvals": agent_policy.list_approvals(conn, account_id, principal_id)}
+
+
+@app.post("/agents/{principal_id}/approvals/{approval_id}/{action}")
+def decide_agent_approval(principal_id: str, approval_id: str, action: Literal["approve", "deny"],
+                          request: BlueprintActionRequest, claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            agent_policy.decide_approval(conn, account_id, principal_id, approval_id, claims["sub"],
+                                         action == "approve", request.reason.strip() or None)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"approval_id": approval_id, "status": "APPROVED" if action == "approve" else "DENIED"}
+
+
+@app.get("/agents/{principal_id}/activity")
+def agent_activity(principal_id: str, limit: int = Query(default=200, ge=1, le=1000),
+                   claims: dict = Depends(current_reviewer)):
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        return {"activity": agent_policy.activity(conn, account_id, principal_id, limit)}
+
+
+@app.post("/agent-gateway/mcp/{server_name}", include_in_schema=False)
+def agent_gateway(
+    server_name: str, body: dict = Body(...),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    mcp_session_id: str | None = Header(default=None),
+    x_parent_execution_id: str | None = Header(default=None),
+):
+    """MCP endpoint for agent runtimes; authenticated by a delegation credential, not a user token."""
+    token = credentials.credentials if credentials and credentials.scheme.lower() == "bearer" else None
+    try:
+        reply, headers = gateway.handle(token, server_name, body, mcp_session_id, x_parent_execution_id)
+    except gateway.GatewayError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc),
+                            headers={"WWW-Authenticate": "Bearer"} if exc.status == 401 else None) from None
+    except delegations.SigningKeyMissing:
+        raise HTTPException(status_code=503, detail="Agent gateway is not configured") from None
+    if reply is None:
+        return Response(status_code=202)
+    return JSONResponse(reply, headers=headers)
+
+
+@app.post("/agents/{principal_id}/{action}")
+def agent_status_action(
+    principal_id: str, action: Literal["suspend", "reactivate", "decommission"],
+    request: BlueprintActionRequest, claims: dict = Depends(current_reviewer),
+):
+    require_blueprint_group(claims, "AGENT_ADMIN_GROUP", "Agent admin")
+    reason = _nonblank(request.reason, "reason")
+    with db.get_connection() as conn:
+        account_id, _ = _agent_scope(conn, claims, principal_id)
+        try:
+            getattr(agents, action)(conn, account_id, principal_id, claims["sub"], reason)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return agents.load(conn, account_id, principal_id)

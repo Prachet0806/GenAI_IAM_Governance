@@ -12,18 +12,28 @@ function allowed(path: string[], method: string): boolean {
       "reviews/queue",
       "campaigns",
       "snapshots",
+      "discovery-attempts",
       "approvals",
       "audit/events",
+      /^audit\/reviews\/[^/]+$/,
       "exports",
       "operations/health",
       "operations/integrations",
       "operations/jobs",
       "operations/audit",
+      "ai-assets",
+      "blueprints",
+      /^blueprints\/[^/]+$/,
+      /^blueprints\/[^/]+\/versions\/\d+$/,
+      /^blueprints\/[^/]+\/compare\/\d+\/\d+$/,
+      "agents",
+      /^agents\/agt_[0-9a-f]{32}(\/(delegations|delegable|approvals|activity))?$/,
       /^reviews\/[^/]+$/,
       /^reviews\/[^/]+\/history$/,
       /^campaigns\/[^/]+$/,
       /^campaigns\/[^/]+\/(events|progress|reviews|reviewers)$/,
       /^snapshots\/[^/]+\/readiness$/,
+      /^snapshots\/[^/]+\/compare\/[^/]+$/,
       /^approvals\/[^/]+$/,
       /^exports\/[^/]+(\/verify|\/download)?$/,
       /^ai\/jobs\/[^/]+$/,
@@ -31,10 +41,15 @@ function allowed(path: string[], method: string): boolean {
   }
   if (method === "POST") {
     return [
-      /^reviews\/[^/]+\/(decision|ai\/explanation|assignment|exception(\/resolve)?|remediation\/reconciliation)$/,
-      /^campaigns(\/[^/]+\/(reviewers|state|owner|deadline))?$/,
+      /^reviews\/[^/]+\/(decision|ai\/(explanation|questions)|assignment|exception(\/resolve)?|remediation\/reconciliation)$/,
+      /^campaigns(\/[^/]+\/(reviewers|assignments|state|owner|deadline))?$/,
+      /^snapshots\/[^/]+\/invalidate$/,
       /^approvals\/[^/]+\/decision$/,
       /^exports$/,
+      /^blueprints(\/[^/]+\/versions(\/\d+\/(content|submit|approve|reject|deprecate|revoke))?)?$/,
+      /^ai-assets\/[0-9a-f]{64}\/attestations$/,
+      /^agents(\/agt_[0-9a-f]{32}\/(owner|accept-ownership|suspend|reactivate|decommission|delegations))?$/,
+      /^agents\/agt_[0-9a-f]{32}\/(delegations\/[0-9a-f-]{36}\/(revoke|credentials)|credentials\/[0-9a-f-]{36}\/revoke|approvals\/[0-9a-f-]{36}\/(approve|deny))$/,
     ].some((route) => route.test(joined));
   }
   if (method === "DELETE") return /^campaigns\/[^/]+\/reviewers$/.test(joined);
@@ -87,7 +102,8 @@ async function proxy(request: NextRequest, context: RouteContext) {
       body: request.method === "GET" ? undefined : await request.arrayBuffer(),
       cache: "no-store",
       redirect: "manual",
-      signal: AbortSignal.timeout(15_000),
+      // Export generation writes and hashes every artifact before responding.
+      signal: AbortSignal.timeout(request.method === "POST" && path.join("/") === "exports" ? 120_000 : 15_000),
     });
     const responseHeaders = new Headers({
       "cache-control": "no-store",

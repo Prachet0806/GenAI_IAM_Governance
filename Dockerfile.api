@@ -10,7 +10,9 @@ COPY lambdas ./lambdas
 COPY sql ./sql
 COPY scripts ./scripts
 COPY reports/export_audit.py ./reports/export_audit.py
-RUN mkdir -p /app/reports && chown -R app:app /app
+RUN mkdir -p /app/reports /app/data && chown -R app:app /app/reports /app/data
+# Code stays read-only; SQLite (when DB_URL is not set) lives in the writable data folder.
+ENV DB_URL=sqlite:////app/data/iam_governance.db
 USER app
 EXPOSE 8080
 CMD ["uvicorn", "api.review_service:app", "--host", "0.0.0.0", "--port", "8080"]

@@ -36,7 +36,7 @@ describe("ReviewerQueue", () => {
     expect(await screen.findByText("Jordan Lee")).toBeInTheDocument();
     expect(screen.getByText("BillingReadOnly")).toBeInTheDocument();
     expect(screen.getByText("Quarterly access review")).toBeInTheDocument();
-    expect(screen.getByText("High risk").parentElement).toHaveTextContent("1");
+    expect(screen.getByText("High or critical risk").parentElement).toHaveTextContent("1");
 
     fireEvent.change(screen.getByLabelText("Decision status"), { target: { value: "ALL" } });
     fireEvent.change(screen.getByLabelText("Risk level"), { target: { value: "HIGH" } });

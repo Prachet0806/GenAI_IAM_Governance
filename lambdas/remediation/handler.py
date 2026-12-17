@@ -3,25 +3,50 @@
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote
 
-import boto3
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from common import config, evidence, logger, repo
-from common.db import db
+from common import aws_clients, config, evidence, logger, repo
+from common.db import db, psycopg2
+from botocore.exceptions import ClientError
 from lambdas.identity_discovery.handler import _get_policy_document
+
+
+_DATABASE_ERRORS = (sqlite3.Error,) + ((psycopg2.Error,) if psycopg2 else ())
 
 
 class PreflightRejected(RuntimeError):
     pass
+
+
+def _failure_code(exc: Exception) -> str:
+    if isinstance(exc, repo.RemediationLeaseLost):
+        return "LEASE_EXPIRED"
+    if isinstance(exc, PreflightRejected):
+        return {"principal_identity_changed": "PRINCIPAL_CHANGED",
+                "policy_document_changed": "POLICY_CHANGED",
+                "managed_policy_version_changed": "POLICY_CHANGED"}.get(str(exc), "PREFLIGHT_REJECTED")
+    if isinstance(exc, ClientError):
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation"}:
+            return "AWS_PERMISSION_DENIED"
+        if code in {"Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequestsException"}:
+            return "AWS_THROTTLED"
+        if code in {"NoSuchEntity", "NoSuchEntityException", "ResourceNotFoundException"}:
+            return "AWS_RESOURCE_NOT_FOUND"
+        return "AWS_REQUEST_FAILED"
+    if isinstance(exc, _DATABASE_ERRORS):
+        return "DATABASE_FAILURE"
+    return "UNEXPECTED_FAILURE"
 
 
 def _now() -> str:
@@ -37,7 +62,7 @@ def _should_detach(
     denylist: set | None = None,
 ):
     """Deny exact names/ARNs or explicit *substring* patterns; allow exact only."""
-    allow = {_norm(a) for a in (allowlist if allowlist is not None else config.get_allowlist())}
+    allow = {_norm(a) for a in (allowlist if allowlist is not None else config.get_allowlist())} - {""}
     deny = {_norm(d) for d in config.MANDATORY_DENYLIST}
     deny.update(_norm(d) for d in (denylist if denylist is not None else config.get_denylist()))
     name, arn = _norm(role_name), _norm(role_arn)
@@ -50,7 +75,7 @@ def _should_detach(
                 return False, f"Denied by denylist pattern ({entry})"
         elif name == entry or arn == entry:
             return False, f"Denied by denylist ({entry})"
-    if allow and not (name in allow or arn in allow):
+    if name not in allow and arn not in allow:
         return False, "Skipped: not in remediation allowlist"
     return True, "Allowed"
 
@@ -62,14 +87,7 @@ def _get_iam_client():
         connect_timeout=5, read_timeout=20,
         retries={"mode": "standard", "max_attempts": 3},
     )
-    profile = config.get_aws_profile()
-    if profile:
-        return boto3.Session(
-            profile_name=profile, region_name=config.get_aws_region()
-        ).client("iam", config=client_config)
-    return boto3.client(
-        "iam", region_name=config.get_aws_region(), config=client_config
-    )
+    return aws_clients.client("iam", client_config=client_config)
 
 
 def _is_policy_attached(iam, user_name: str, policy_arn: str) -> bool:
@@ -155,7 +173,8 @@ def _eligible_path(conn, review_id: str, binding: dict, account_id: str) -> bool
             or binding["account_id"] != account_id):
         return False
     snapshot = repo.eligible_published_snapshot(
-        conn, binding["account_id"], binding["source_scope"], require_aws=True
+        conn, binding["account_id"], binding["source_scope"],
+        required_source=config.remediation_source_mode(),
     )
     return bool(
         snapshot and snapshot["snapshot_id"] == binding["snapshot_id"]
@@ -178,17 +197,21 @@ def _event(conn, attempt_id, review_id, approval_event_id, kind, binding,
 
 def _renew(conn, review_id, claim_token, fencing_token) -> bool:
     now = datetime.now(timezone.utc)
-    return repo.renew_remediation_claim(
+    renewed = repo.renew_remediation_claim(
         conn, review_id, claim_token, fencing_token, now.isoformat(),
         (now + timedelta(minutes=5)).isoformat(),
     )
+    if not renewed:
+        logger.log("remediate_access", "skipped", "Remediation lease is no longer active", level="WARN",
+                   entity_type="access_review", entity_id=review_id, details={"failure_code": "LEASE_EXPIRED"})
+    return renewed
 
 
 def _finish(conn, review_id, claim_token, fencing_token, *, remediated=False):
     if remediated and not repo.mark_remediated_if_claim_owned(
         conn, review_id, claim_token, fencing_token, _now()
     ):
-        raise RuntimeError("Remediation claim no longer owns the review")
+        raise repo.RemediationLeaseLost("Remediation claim no longer owns the review")
     repo.release_remediation_claim(conn, review_id, claim_token, fencing_token)
     conn.commit()
 
@@ -203,7 +226,7 @@ def _reconcile(conn, iam, review_id, binding, pending, claim_token,
     try:
         observed = _read_live_path(iam, binding)
     except Exception as exc:
-        observed = {"read_error_type": type(exc).__name__}
+        observed = {"failure_code": _failure_code(exc), "read_error_type": type(exc).__name__}
     if observed.get("attachment_present") is False:
         _event(conn, attempt_id, review_id, approval_event_id,
                "ACTION_VERIFIED", binding, claim_token, fencing_token, actor_id,
@@ -213,7 +236,7 @@ def _reconcile(conn, iam, review_id, binding, pending, claim_token,
         return "remediated"
     _event(conn, attempt_id, review_id, approval_event_id,
            "RECONCILIATION_REQUIRED", binding, claim_token, fencing_token, actor_id,
-           {"postflight": observed, "reason": "action_outcome_uncertain"})
+           {"postflight": observed, "reason": "action_outcome_uncertain", "failure_code": "RECONCILIATION_REQUIRED"})
     _finish(conn, review_id, claim_token, fencing_token)
     return "reconciliation_required"
 
@@ -230,7 +253,7 @@ def _resolve_requested_reconciliation(conn, iam, review_id, binding, request,
         observed = _read_live_path(iam, binding)
         outcome = "STILL_PRESENT" if observed["attachment_present"] else "VERIFIED_ABSENT"
     except Exception as exc:
-        observed = {"read_error_type": type(exc).__name__}
+        observed = {"failure_code": _failure_code(exc), "read_error_type": type(exc).__name__}
         if isinstance(exc, PreflightRejected):
             observed["reason"] = str(exc)
         outcome = "UNREADABLE"
@@ -341,13 +364,14 @@ def _process_review(review_id: str, account_id: str, actor_id: str,
             # The mutex is held through the final AWS read, mutation, and
             # verification. The committed intent survives a later DB failure.
             repo.lock_inventory_remediation(conn)
-            if (not _renew(conn, review_id, claim_token, fencing_token)
-                    or not _eligible_path(conn, review_id, binding, account_id)
-                    or repo.current_remediation_approval_event(conn, review_id)
-                    != approval_event_id):
+            if not _renew(conn, review_id, claim_token, fencing_token):
+                _finish(conn, review_id, claim_token, fencing_token)
+                return "skipped"
+            if (not _eligible_path(conn, review_id, binding, account_id)
+                    or repo.current_remediation_approval_event(conn, review_id) != approval_event_id):
                 _event(conn, attempt_id, review_id, approval_event_id,
                        "ABORTED", binding, claim_token, fencing_token, actor_id,
-                       {"reason": "final_eligibility_or_lease_failed"})
+                       {"reason": "final_eligibility_changed", "failure_code": "ELIGIBILITY_CHANGED"})
                 _finish(conn, review_id, claim_token, fencing_token)
                 return "skipped"
             final = _read_live_path(iam, binding)
@@ -363,7 +387,12 @@ def _process_review(review_id: str, account_id: str, actor_id: str,
             except PreflightRejected as exc:
                 _event(conn, attempt_id, review_id, approval_event_id,
                        "ABORTED", binding, claim_token, fencing_token, actor_id,
-                       {"reason": str(exc), "final_preflight": final})
+                       {"reason": str(exc), "failure_code": _failure_code(exc), "final_preflight": final})
+                _finish(conn, review_id, claim_token, fencing_token)
+                return "skipped"
+            # The live read may consume the remaining lease. Refresh it while still
+            # holding the publication mutex before making an irreversible request.
+            if not _renew(conn, review_id, claim_token, fencing_token):
                 _finish(conn, review_id, claim_token, fencing_token)
                 return "skipped"
             if binding["grant_type"] == "DIRECT_MANAGED":
@@ -381,7 +410,7 @@ def _process_review(review_id: str, account_id: str, actor_id: str,
                 _event(conn, attempt_id, review_id, approval_event_id,
                        "RECONCILIATION_REQUIRED", binding, claim_token, fencing_token, actor_id,
                        {"final_preflight": final, "postflight": verified,
-                        "reason": "attachment_remained_after_action"})
+                        "reason": "attachment_remained_after_action", "failure_code": "RECONCILIATION_REQUIRED"})
                 _finish(conn, review_id, claim_token, fencing_token)
                 return "reconciliation_required"
             _event(conn, attempt_id, review_id, approval_event_id,
@@ -399,7 +428,7 @@ def _process_review(review_id: str, account_id: str, actor_id: str,
                         _event(conn, locals().get("attempt_id", str(uuid.uuid4())),
                                review_id, locals().get("approval_event_id"),
                                "PREFLIGHT_REJECTED", binding, claim_token, fencing_token,
-                               actor_id, {"error_type": type(exc).__name__,
+                               actor_id, {"error_type": type(exc).__name__, "failure_code": _failure_code(exc),
                                           "reason": str(exc) if isinstance(
                                               exc, PreflightRejected
                                           ) else "preflight_unavailable"})
@@ -412,7 +441,7 @@ def _process_review(review_id: str, account_id: str, actor_id: str,
             logger.log(
                 "remediate_access", "error", "Remediation attempt failed",
                 level="ERROR", entity_type="access_review", entity_id=review_id,
-                details={"error_type": type(exc).__name__,
+                details={"error_type": type(exc).__name__, "failure_code": _failure_code(exc),
                          "action_intent_recorded": intent_recorded},
             )
             return "failed"
@@ -421,8 +450,13 @@ def _process_review(review_id: str, account_id: str, actor_id: str,
 def remediate_access(event, context):
     dry_run = config.is_dry_run()
     enabled = config.is_remediation_enabled()
-    with db.get_connection() as conn:
-        revocations = repo.list_revocations(conn)
+    try:
+        with db.get_connection() as conn:
+            revocations = repo.list_revocations(conn)
+    except _DATABASE_ERRORS as exc:
+        logger.log("remediate_access", "error", "Candidate lookup failed", level="ERROR",
+                   details={"failure_code": _failure_code(exc), "phase": "candidate_lookup"})
+        raise
     if dry_run or not enabled:
         preview = [
             {"review_id": review_id, "policy": policy_name,
@@ -438,12 +472,27 @@ def remediate_access(event, context):
             "failed": 0, "reconciliation_required": 0, "dry_run": True,
             "total_pending": len(revocations), "preview": preview,
         }
-    if os.getenv("APP_ENV", "development").lower() == "production":
+    mode = config.iam_source_mode()
+    environment = os.getenv("APP_ENV", "development").lower()
+    if environment == "production":
         reason = "production_live_remediation_disabled"
-    elif os.getenv("APP_ENV", "development").lower() != "staging":
+    elif mode == "MOCK":
+        reason = "seeded_mode"
+    elif mode == "FLOCI":
+        if environment != "emulator":
+            reason = "emulator_environment_required"
+        elif (not config.is_emulator_mutation_allowed() or not config.get_allowlist()
+              or config.is_live_remediation_explicitly_allowed()):
+            reason = "missing_emulator_safety_configuration"
+        else:
+            try:
+                aws_clients.assert_floci_ready()
+            except Exception:
+                reason = "floci_unavailable"
+            else:
+                reason = None
+    elif environment != "staging":
         reason = "staging_environment_required"
-    elif config.is_mock_iam():
-        reason = "mock_mode"
     elif not config.is_live_remediation_explicitly_allowed() or not config.get_allowlist():
         reason = "missing_live_safety_configuration"
     elif not config.get_staging_remediation_acceptance_id():
@@ -455,9 +504,9 @@ def remediate_access(event, context):
                 "skipped": 0, "failed": 0, "reconciliation_required": 0,
                 "dry_run": False}
     try:
-        account_id = config.get_aws_account_id()
+        account_id = config.get_source_account_id()
     except ValueError:
-        return {"status": "blocked", "reason": "aws_account_id_required",
+        return {"status": "blocked", "reason": "source_account_id_invalid",
                 "remediated": 0, "skipped": 0, "failed": 0,
                 "reconciliation_required": 0, "dry_run": False}
     actor_id = getattr(context, "aws_request_id", None) or os.getenv(
@@ -466,9 +515,13 @@ def remediate_access(event, context):
     counts = {"remediated": 0, "skipped": 0, "failed": 0,
               "reconciliation_required": 0}
     for review_id, *_ in revocations:
-        outcome = _process_review(
-            review_id, account_id, actor_id, config.get_allowlist()
-        )
+        try:
+            outcome = _process_review(review_id, account_id, actor_id, config.get_allowlist())
+        except _DATABASE_ERRORS as exc:
+            logger.log("remediate_access", "error", "Remediation database unavailable", level="ERROR",
+                       entity_type="access_review", entity_id=review_id,
+                       details={"failure_code": _failure_code(exc)})
+            outcome = "failed"
         counts[outcome] += 1
     return {"status": "success" if not counts["failed"] else "partial_failure",
             **counts, "dry_run": False}

@@ -1,4 +1,12 @@
 services:
+  floci:
+    image: floci/floci:2.5.0
+    environment:
+      FLOCI_DEFAULT_ACCOUNT_ID: "111111111111"
+    ports:
+      - "127.0.0.1:4566:4566"
+    restart: unless-stopped
+
   postgres:
     image: postgres:17
     environment:
@@ -34,8 +42,16 @@ services:
       APP_ENV: ${APP_ENV:-development}
       DB_URL: postgresql://iam_governance:${POSTGRES_PASSWORD}@postgres:5432/iam_governance
       LOCAL_ONLY: "false"
-      MOCK_IAM: "true"
-      DRY_RUN: "true"
+      MOCK_IAM: "false"
+      SEEDED_IAM: "false"
+      FLOCI_ENDPOINT_URL: http://floci:4566
+      FLOCI_ACCOUNT_ID: "111111111111"
+      AWS_ACCOUNT_ID: "111111111111"
+      DRY_RUN: ${DRY_RUN:-true}
+      ENABLE_REMEDIATION: ${ENABLE_REMEDIATION:-false}
+      ALLOW_EMULATOR_MUTATION: ${ALLOW_EMULATOR_MUTATION:-false}
+      ALLOW_LIVE_REMEDIATION: "false"
+      REMEDIATION_ALLOWLIST: ${REMEDIATION_ALLOWLIST:-}
       ENABLE_GENAI: "false"
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3000}
       OIDC_ISSUER: ${OIDC_ISSUER:?Set OIDC_ISSUER in .env}
@@ -44,16 +60,27 @@ services:
       OIDC_ACCOUNT_SCOPE_CLAIM: ${OIDC_ACCOUNT_SCOPE_CLAIM:-aws_account_scopes}
       OIDC_ALLOW_GLOBAL_SCOPE: ${OIDC_ALLOW_GLOBAL_SCOPE:-false}
       OIDC_ALLOW_UNVERIFIED_REVIEWER_ASSIGNMENTS: ${OIDC_ALLOW_UNVERIFIED_REVIEWER_ASSIGNMENTS:-false}
+      OIDC_REVIEWER_DIRECTORY_URL: ${OIDC_REVIEWER_DIRECTORY_URL:-}
+      OIDC_REVIEWER_DIRECTORY_TOKEN: ${OIDC_REVIEWER_DIRECTORY_TOKEN:-}
       REVIEWER_GROUP: ${REVIEWER_GROUP:-reviewer}
       CAMPAIGN_ADMIN_GROUP: ${CAMPAIGN_ADMIN_GROUP:-campaign_admin}
       REMEDIATION_APPROVER_GROUP: ${REMEDIATION_APPROVER_GROUP:-remediation_approver}
       REMEDIATION_OPERATOR_GROUP: ${REMEDIATION_OPERATOR_GROUP:-remediation_operator}
       AUDITOR_GROUP: ${AUDITOR_GROUP:-auditor}
+      BLUEPRINT_AUTHOR_GROUP: ${BLUEPRINT_AUTHOR_GROUP:-blueprint_author}
+      BLUEPRINT_APPROVER_GROUP: ${BLUEPRINT_APPROVER_GROUP:-blueprint_approver}
+      AGENT_ADMIN_GROUP: ${AGENT_ADMIN_GROUP:-agent_admin}
+      AGENT_CREDENTIAL_SIGNING_KEY: ${AGENT_CREDENTIAL_SIGNING_KEY:-}
+      MCP_GATEWAY_UPSTREAM_TOKENS: ${MCP_GATEWAY_UPSTREAM_TOKENS:-}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_ALLOW_PRIVATE_NETWORK: ${MCP_ALLOW_PRIVATE_NETWORK:-false}
     volumes:
       - ./reports:/app/reports
     depends_on:
       migrate:
         condition: service_completed_successfully
+      floci:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
       interval: 10s

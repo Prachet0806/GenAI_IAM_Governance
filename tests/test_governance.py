@@ -68,19 +68,23 @@ def test_risk_classifier():
 def test_remediation_gating_exact_match():
     from lambdas.remediation.handler import _should_detach
 
+    for allowlist in (set(), {" "}):
+        allowed, _ = _should_detach("ReadOnlyAccess", allowlist=allowlist)
+        assert allowed is False
+
     # Exact deny
     allowed, _ = _should_detach(
-        "AdministratorAccess", "", allowlist=set(), denylist={"administratoraccess"}
+        "AdministratorAccess", "", allowlist={"administratoraccess"}, denylist={"administratoraccess"}
     )
     assert allowed is False
     # Substring should NOT block without wildcards
     allowed, _ = _should_detach(
-        "MyAdminAccess", "", allowlist=set(), denylist={"administratoraccess"}
+        "MyAdminAccess", "", allowlist={"myadminaccess"}, denylist={"administratoraccess"}
     )
     assert allowed is True
     # Wildcard opts into substring
     allowed, _ = _should_detach(
-        "x-break-glass-y", "", allowlist=set(), denylist={"*break-glass*"}
+        "x-break-glass-y", "", allowlist={"x-break-glass-y"}, denylist={"*break-glass*"}
     )
     assert allowed is False
     # Allowlist exact
