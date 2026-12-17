@@ -12,14 +12,14 @@ The Next.js app uses unversioned FastAPI routes through a same-origin BFF. Auth.
 | Blueprints | Blueprint authors draft from the current AI asset inventory; approvers attest tools and approve, reject, deprecate or revoke versions. |
 | Agents | Agent admins register principals and propose owners; owners accept, delegate Blueprint tools, issue credentials, decide tool-call approvals and view activity. |
 
-The landing page routes to the first available role in that order (agent owners without a role land on Agents); users with none see access denied. Lists use bounded API `limit`/`offset` pages. Confirmation dialogs show impact; bulk assignment makes separate requests and can partially succeed. A review decision concerns **one observed grant path**, not all effective access.
+The landing page routes to the first available role in that order (agent owners without a role land on Agents); users with none see access denied. Lists use bounded API `limit`/`offset` pages. Confirmation dialogs show impact; bulk assignment covers up to 100 reviews in one request that commits fully or not at all. A review decision concerns **one observed grant path**, not all effective access.
 
 ## Local development
 
 1. Install Node.js 22 and pnpm 11.25.0. Install root Python requirements and run `python scripts/migrate.py`.
 2. Start `uvicorn api.review_service:app --host 127.0.0.1 --port 8080` from the root.
 3. Copy `frontend/.env.example` to `frontend/.env.local`. Set `AUTH_OIDC_ISSUER`, `AUTH_CLIENT_ID`, `AUTH_CLIENT_SECRET`, `AUTH_SECRET`, and `IAM_API_BASE_URL`. Register `http://localhost:3000/api/auth/callback/corporate-oidc` with the identity provider.
-4. Configure API `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL`, role-group names, and `OIDC_ACCOUNT_SCOPE_CLAIM` to match the provider. Staging/production deny account access if the scope claim is missing or invalid. Shared-environment reviewer assignment needs directory-backed membership verification; unverified subject entry is a local opt-in only.
+4. Configure API `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL`, role-group names, and `OIDC_ACCOUNT_SCOPE_CLAIM` to match the provider. Staging/production deny account access if the scope claim is missing or invalid. Shared-environment reviewer assignment needs the [reviewer directory](../docs/production-readiness.md#reviewer-directory); unverified subject entry is a local opt-in only.
 5. From `frontend`, run `pnpm install`, `pnpm api:types`, and `pnpm dev`.
 
 For the local container stack, fill root `.env` from `.env.example`, including `POSTGRES_PASSWORD`, OIDC credentials, and a fresh `AUTH_SECRET`; run `docker compose up --build` from the root. Migrations run before API startup. PostgreSQL data and reports persist locally; `docker compose down -v` deletes the local database volume. Compose uses Floci (`MOCK_IAM=false`), disabled GenAI, and dry-run remediation. Frontend and emulator bind host loopback; use a TLS proxy for shared access. This is not managed AWS/OIDC staging.

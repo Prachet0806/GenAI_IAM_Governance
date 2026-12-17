@@ -54,21 +54,21 @@ flowchart LR
 ```
 
 - **Tools are pinned by content, not name.** Discovery hashes each tool's name, description, schemas and annotations. A Blueprint pins exact asset hashes, so any change to a tool stops every Blueprint that uses it from matching until a new version is reviewed.
-- **Tool names are untrusted.** Classification uses only name verbs and annotations can only raise risk. A tool may be `ALLOW`ed without per-call approval only if it is low or medium risk *and* a Blueprint approver has attested its real capability against that exact hash.
+- **Tool names are untrusted.** Classification uses only name verbs and annotations can only raise risk. A tool may be `ALLOW`ed without per-call approval only if it is low or medium risk *and* a Blueprint approver has attested its real capability against that exact hash. An attestation that overrides the classification needs a reason, is pinned in the Blueprint, and must be published by a different approver; a disputed tool cannot be `ALLOW`ed.
 - **No one approves their own work, and no admin owns an agent alone.** Whoever created, edited or submitted a Blueprint version cannot approve it. An agent principal stays `PENDING` until its inventory-listed owner accepts, and the proposer cannot accept.
-- **Agents never inherit their owner's access.** A principal carries no permissions. The owner delegates tools of one published Blueprint for at most 30 days; credentials are HS256 tokens from a dedicated key, last 1–60 minutes, carry no permissions and can be revoked at once.
-- **The gateway fails closed.** Each `tools/call` re-checks principal, owner, delegation, Blueprint, server, tool and parameter rules. The decision is stored before forwarding and keyed by execution and request id, so it cannot be replayed. `REQUIRE_APPROVAL` calls wait for the owner to approve that exact call. Upstream tokens stay in the gateway; MCP hosts must be allowlisted and resolve to public addresses.
+- **Agents never inherit their owner's access.** A principal carries no permissions. The owner delegates tools of one published Blueprint for at most 30 days; credentials are HS256 tokens from a dedicated key, last 1–60 minutes, carry no permissions and can be revoked at once. A delegation ends when ownership changes and does not revive if the owner returns.
+- **The gateway fails closed.** Each `tools/call` re-checks principal, owner, delegation, Blueprint, server, tool, input schema, parameter rules and resource boundary, holding a lock so a racing revocation cannot slip in before the decision commits. Sessions and tool lists need the same live authority. The decision is stored before forwarding and keyed by execution and request id, so it cannot be replayed. `REQUIRE_APPROVAL` calls wait for the owner to approve that exact call within 24 hours of the request. Upstream tokens stay in the gateway; MCP hosts must be allowlisted and resolve to public addresses.
 
 What exists (milestones M1–M7 of the [AI identity and runtime governance roadmap](docs/ai-governance-platform-roadmap.md)):
 
 - AI asset inventory (`common/ai_assets/`) with per-source observations, owners, typed relationships and change detection; MCP Streamable HTTP discovery with size, page, redirect and destination limits (`scripts/discover_mcp.py`).
-- Blueprint registry and approval (`common/blueprints/`) with tool attestations, per-parameter enum/RE2 rules, append-only events and a `/blueprints` workspace.
+- Blueprint registry and approval (`common/blueprints/`) with tool attestations, per-parameter enum, RE2 and resource-boundary rules, append-only events and a `/blueprints` workspace.
 - Agent principals, ownership, delegation and credentials (`common/agent_identity/`) with an `/agents` workspace for admins and owners.
 - Runtime policy decision point and MCP gateway at `POST /agent-gateway/mcp/{server}` (`common/agent_runtime/`), plus append-only executions, decisions and invocations shown as per-agent activity with re-verified evidence hashes.
 
-Not built: drift detection (M8), usage/cost attribution (M9), resource scope checks at call time, full input-schema argument validation, and approval expiry. Network isolation so the gateway is the only path to protected MCP servers is a deployment control this repository does not provide.
+Not built: drift detection (M8), usage/cost attribution (M9), and key rotation for agent credentials. A tool whose Blueprint entry lists no resources has no resource boundary. Network isolation so the gateway is the only path to protected MCP servers is a deployment control this repository does not provide.
 
-**Evidence:** 26 Python test modules cover migrations, auth, remediation, AI controls, AI asset/Blueprint/agent runtime governance, and Floci scenarios, with concurrency tests on SQLite and PostgreSQL. Eight mocked browser journeys cover the five IAM roles, Blueprints, and agents. Audit exports have SHA-256 verification.
+**Evidence:** 27 Python test modules cover migrations, auth, remediation, AI controls, AI asset/Blueprint/agent runtime governance, and Floci scenarios, with concurrency tests on SQLite and PostgreSQL. Eight mocked browser journeys cover the five IAM roles, Blueprints, and agents. Audit exports have SHA-256 verification.
 
 **Not claimed:** real-provider AI quality, real MCP server deployments, or live AWS/OIDC acceptance.
 
@@ -123,7 +123,8 @@ For a local OIDC-backed integration stack, copy `.env.example` to `.env`, set a 
 Use `.env.example` as the configuration inventory. Key groups are `DB_URL`; AWS/Floci account, region and credentials; `MOCK_IAM`/`SEEDED_IAM`; OIDC issuer/audience/JWKS/account-scope claim and role groups; frontend Auth.js settings; audit S3/local flags; and remediation environment, dry-run, allow/denylist and approval gates.
 
 - **AI explanation and Q&A:** `ENABLE_GENAI` and `ENABLE_REVIEW_QA` default off. Explanation traffic additionally needs provider key, pseudonym secret, `AI_PROVIDER_DATA_APPROVED`, region, and exact `AI_PROVIDER_APPROVAL_JSON`; do not enable it without the [AI data, quality, and operational gates](docs/ai-governance.md).
-- **Agent governance:** `BLUEPRINT_AUTHOR_GROUP`, `BLUEPRINT_APPROVER_GROUP` and `AGENT_ADMIN_GROUP` map OIDC groups to roles. `AGENT_CREDENTIAL_SIGNING_KEY` signs agent credentials and nothing else; without it, issuing returns `503`. `MCP_GATEWAY_UPSTREAM_TOKENS` holds per-server upstream tokens that agents never see. `MCP_ALLOWED_HOSTS` lists hosts discovery and the gateway may contact; `MCP_ALLOW_PRIVATE_NETWORK=true` is for local development only.
+- **Agent governance:** `BLUEPRINT_AUTHOR_GROUP`, `BLUEPRINT_APPROVER_GROUP` and `AGENT_ADMIN_GROUP` map OIDC groups to roles. `AGENT_CREDENTIAL_SIGNING_KEY` signs agent credentials and nothing else; without it, issuing returns `503`. `MCP_GATEWAY_UPSTREAM_TOKENS` maps account ID and exact HTTPS endpoint to the upstream token, which agents never see; the API refuses to start on any other format. `MCP_ALLOWED_HOSTS` lists hosts discovery and the gateway may contact; `MCP_ALLOW_PRIVATE_NETWORK=true` admits loopback servers, and only with `APP_ENV=development`; staging and production refuse to start with it.
+- **Reviewer assignment:** staging and production need `OIDC_REVIEWER_DIRECTORY_URL` and `OIDC_REVIEWER_DIRECTORY_TOKEN` for a [reviewer directory](docs/production-readiness.md#reviewer-directory); without them assignment returns `503`.
 
 Keep secrets outside Git.
 

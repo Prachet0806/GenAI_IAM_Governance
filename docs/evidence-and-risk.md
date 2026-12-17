@@ -1,6 +1,6 @@
 # Evidence and risk contract
 
-Status: the single-source receipt/manifest and `policy-risk-v7` triage paths are implemented locally (v7: a read action on a resource pattern with `*` or `?` anywhere, such as `arn:aws:s3:::bucket/*`, is `MEDIUM` `BROAD_READ_RESOURCE` with the patterns kept as `wildcard_resources`; v6 treated only an exact `*` as broad). Independent IAM review, PostgreSQL concurrency at the release revision, hosted CI, and live AWS acceptance remain open. This contract describes **observed grant paths and document triage**, not a principal's effective AWS permissions.
+Policy assessment `policy-risk-v8` marks documents with unprocessed Deny statements as partial and requires manual review. The recorded severity describes Allow patterns in the observed policy. Effective AWS access is outside this assessment. The previous rule treated resource patterns containing `*` or `?` as broad for read actions, and v8 retains that behavior.
 
 ## Collection and publication
 
@@ -43,7 +43,7 @@ New immutable assessment evidence records:
 | `evidence_completeness` | Collection/source/document coverage, interpretability, missing count, unsupported constructs, and reasons. |
 | `manual_review_required`, `reason_codes[]`, `statement_refs[]` | Independent review flag, all reasons, and exact statement/document/attachment references. |
 
-`evidence_completeness` distinguishes a complete scan with a missing document from a partial scan with a readable document. `unassessed_surfaces[]` names omitted IAM surfaces. Legacy `risk_level=HIGH/MEDIUM/LOW` remains a routing field; UNKNOWN or incomplete evidence routes safely to HIGH, while the structured fields explain why. Old HIGH rows have unknown confidence and must not be backfilled by inference.
+`evidence_completeness` distinguishes a complete scan with a missing document from a partial scan with a readable document. `unassessed_surfaces[]` names omitted IAM surfaces. Legacy `risk_level=HIGH/MEDIUM/LOW` remains a routing field; UNKNOWN or incomplete evidence routes safely to HIGH, while the structured fields explain why. Queues, campaign progress, the API, AI jobs and exports show the recorded `risk_severity` (including `CRITICAL` and `UNKNOWN`) and fall back to `risk_level` only for records without one. Old HIGH rows have unknown confidence and must not be backfilled by inference.
 
 | Pattern | Initial severity and confidence ceiling |
 | --- | --- |
@@ -55,6 +55,7 @@ New immutable assessment evidence records:
 | Specific same-account trust | `MEDIUM` for observed trust syntax. |
 | Missing/invalid document, unknown action, unsupported version/type, deny-only document without a supported concern | `UNKNOWN/INSUFFICIENT`, manual review. |
 | Known HIGH concern plus unsupported sibling/condition/negative construct | Keep `HIGH`, lower overall status/confidence and require manual review. |
+| Any supported concern plus a Deny statement | Keep the Allow severity; `PARTIAL/MEDIUM` and manual review, because Deny is not subtracted. |
 
 Evaluate each statement and retain all reasons; precedence changes display order only. A policy-level result may deduplicate by document hash and rule version, but each grant assessment binds its own snapshot, observation, grant, source, attachment, version, and hash. Reject binding mismatches before review or AI use. The severity table and allowed wording still require an independently labeled IAM scenario corpus.
 
