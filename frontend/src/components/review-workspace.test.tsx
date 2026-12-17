@@ -1,11 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "@/lib/api/client";
 import { ReviewWorkspace } from "./review-workspace";
 import type { ReviewDetail } from "@/lib/api/types";
 
 const { apiFetch } = vi.hoisted(() => ({ apiFetch: vi.fn() }));
-vi.mock("@/lib/api/client", () => ({ apiFetch }));
+vi.mock("@/lib/api/client", async (load) => ({
+  ...await load<typeof import("@/lib/api/client")>(), apiFetch,
+}));
 
 const review: ReviewDetail = {
   review_id: "review-1", status: "PENDING", user: "Jordan Lee", entitlement: "BillingReadOnly",
@@ -60,6 +63,26 @@ describe("ReviewWorkspace", () => {
     await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("reviews/review-1/decision", expect.objectContaining({
       method: "POST", body: JSON.stringify({ decision: "REVOKED", comment: "No longer required" }),
     })));
+  });
+
+  it("refreshes the review after a concurrent decision", async () => {
+    let changed = false;
+    apiFetch.mockImplementation((path: string) => {
+      if (path === "reviews/review-1/decision") {
+        changed = true;
+        return Promise.reject(new ApiError("A decision was already recorded.", 409, "CONFLICT", "request-example"));
+      }
+      if (path === "reviews/review-1") {
+        return Promise.resolve(changed ? { ...review, status: "APPROVED" } : review);
+      }
+      return Promise.resolve({ events: [] });
+    });
+    renderReview();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve grant path" }));
+    fireEvent.click(screen.getByRole("button", { name: "Record approval" }));
+    expect(await screen.findByText("A decision has already been recorded for this review.")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("request-example");
+    expect(screen.queryByRole("button", { name: "Approve grant path" })).not.toBeInTheDocument();
   });
 
   it("cancels a decision without sending it to the API", async () => {

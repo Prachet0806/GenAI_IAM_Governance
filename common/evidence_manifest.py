@@ -54,8 +54,8 @@ def source_manifest(conn, snapshot_id: str) -> dict | None:
                   go.evidence_status,go.missing_reason
            FROM grant_observations go
            JOIN grant_paths gp ON gp.grant_id=go.grant_id
-           WHERE go.snapshot_id=? ORDER BY go.observation_id""",
-        (snapshot_id,),
+           WHERE go.snapshot_id=? AND gp.account_id=? ORDER BY go.observation_id""",
+        (snapshot_id, account_id),
     )
     references = [
         {
@@ -87,22 +87,40 @@ def source_manifest(conn, snapshot_id: str) -> dict | None:
     return {"manifest": body, "sha256": canonical_hash(body)}
 
 
-def review_manifest(conn, review_id: str, *, source: dict | None = None) -> dict | None:
+def review_manifest(conn, review_id: str, *, source: dict | None = None,
+                    source_cache: dict | None = None) -> dict | None:
+    """Build a review manifest, optionally reusing database reads within one export."""
     binding = repo.review_evidence_binding(conn, review_id)
     if binding is None:
         return None
-    if source is None:
-        source = source_manifest(conn, binding["snapshot_id"])
-    if source is None:
-        return None
-    if source["manifest"]["snapshots"][0]["snapshot_id"] != binding["snapshot_id"]:
-        raise ValueError("Review and source manifests refer to different snapshots")
+    cache = {} if source_cache is None else source_cache
+    snapshot_id = binding["snapshot_id"]
+    if snapshot_id not in cache:
+        original = source_manifest(conn, snapshot_id)
+        if original is None:
+            return None
+        references = original["manifest"]["snapshots"][0]["evidence"]
+        cache[snapshot_id] = (original, {item["observation_id"]: item for item in references})
+    original, references = cache[snapshot_id]
+    if source is not None and source != original:
+        raise ValueError("Source manifest does not match the review's published snapshot")
+    manifest = original["manifest"]
+    reference = references.get(binding["observation_id"])
+    if (manifest["account_id"] != binding["account_id"] or manifest["source_scope"] != binding["source_scope"]
+            or reference is None
+            or reference["observed_at"] != _utc(binding["observed_at"])
+            or any(reference[key] != binding[key] for key in (
+                "grant_id", "policy_sha256", "policy_version", "source_id", "attachment_id", "evidence_status",
+            ))):
+        raise ValueError("Review evidence does not match its published source manifest")
     cur = conn.cursor()
     db.execute(
         cur,
         """SELECT gra.policy_assessment_id,gra.rule_version
-           FROM grant_risk_assessments gra WHERE gra.assessment_id=?""",
-        (binding["risk_assessment_id"],),
+           FROM grant_risk_assessments gra
+           JOIN policy_risk_assessments pra ON pra.assessment_id=gra.policy_assessment_id
+           WHERE gra.assessment_id=? AND gra.observation_id=? AND pra.snapshot_id=?""",
+        (binding["risk_assessment_id"], binding["observation_id"], binding["snapshot_id"]),
     )
     assessment = cur.fetchone()
     if assessment is None:
@@ -111,7 +129,7 @@ def review_manifest(conn, review_id: str, *, source: dict | None = None) -> dict
         "schema_version": SCHEMA_VERSION,
         "kind": "REVIEW",
         "review_id": review_id,
-        "source_manifest_sha256": source["sha256"],
+        "source_manifest_sha256": original["sha256"],
         "account_id": binding["account_id"],
         "source_scope": binding["source_scope"],
         "snapshot_id": binding["snapshot_id"],

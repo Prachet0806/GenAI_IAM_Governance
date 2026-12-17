@@ -61,7 +61,7 @@ def cmd_list(args) -> int:
         ]
         if args.status and status != args.status:
             continue
-        if args.risk and risk != args.risk:
+        if args.risk and risk not in ({"HIGH", "CRITICAL"} if args.risk == "HIGH" else {args.risk}):
             continue
         if args.user and args.user.lower() not in user.lower():
             continue
@@ -71,7 +71,7 @@ def cmd_list(args) -> int:
         table.add_column(col, overflow="fold")
     for r in filtered:
         review_id, _c, user, role, risk, status, comment, ai, _ca, _ra, _rem = r[:11]
-        style = "red" if risk == "HIGH" else ("yellow" if risk == "MEDIUM" else "green")
+        style = "red" if risk in {"HIGH", "CRITICAL"} else ("yellow" if risk == "MEDIUM" else "green")
         source = r[11] if len(r) > 11 else None
         table.add_row(
             review_id[:8],
@@ -304,7 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
     pl = sub.add_parser("list", help="List reviews")
     pl.add_argument("--status", choices=["PENDING", "APPROVED", "REVOKED"])
-    pl.add_argument("--risk", choices=["LOW", "MEDIUM", "HIGH"])
+    pl.add_argument("--risk", choices=["LOW", "MEDIUM", "HIGH", "CRITICAL"])
     pl.add_argument("--user")
     pl.set_defaults(func=cmd_list)
     pd = sub.add_parser("decide", help="Approve/revoke a review")

@@ -70,7 +70,7 @@ def provider_payload(context: dict) -> dict:
     level = context.get("risk_level")
     status = context.get("policy_evidence_status")
     version = context.get("risk_rule_version")
-    if level not in {"HIGH", "MEDIUM", "LOW"} or status not in {"COMPLETE", "MISSING", "PARTIAL"}:
+    if level not in {"CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"} or status not in {"COMPLETE", "MISSING", "PARTIAL"}:
         raise ApprovalRejected("Unknown risk or evidence status")
     if not isinstance(version, str) or not _ID.fullmatch(version):
         raise ApprovalRejected("Unknown rule version")

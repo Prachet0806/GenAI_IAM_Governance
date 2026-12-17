@@ -28,13 +28,13 @@ export function ReviewerQueue() {
   return <>
     <div className="page-heading"><div><div className="eyebrow">Reviewer workspace</div><h1>My review queue</h1><p className="subhead">Review each observed grant using its source evidence and recorded risk assessment.</p></div><div className="refresh-copy">Updates when you refresh</div></div>
     <section className="cards" aria-label="Queue summary">
-      {[["Assigned", summary.data?.assigned], ["Awaiting decision", summary.data?.pending], ["High risk", summary.data?.high_risk], ["Overdue", summary.data?.overdue]].map(([label, value]) => <div className="metric" key={String(label)}><div className="metric-label">{label}</div><div className="metric-value">{summary.isLoading ? "—" : value ?? 0}</div><div className="metric-note">Your assigned campaigns</div></div>)}
+      {[["Assigned", summary.data?.assigned], ["Awaiting decision", summary.data?.pending], ["High or critical risk", summary.data?.high_risk], ["Overdue", summary.data?.overdue]].map(([label, value]) => <div className="metric" key={String(label)}><div className="metric-label">{label}</div><div className="metric-value">{summary.isLoading ? "—" : value ?? 0}</div><div className="metric-note">Your assigned campaigns</div></div>)}
     </section>
     <section className="panel">
       <div className="panel-head"><div><h2>Assigned reviews</h2><div className="secondary">{queue.data ? `${queue.data.total} matching reviews` : "Your reviewer assignment"}</div></div><button className="button" onClick={() => { void queue.refetch(); void summary.refetch(); }}>Refresh</button></div>
       <form className="filters" onSubmit={applySearch}>
         <div className="field"><label htmlFor="status">Decision status</label><select id="status" className="select" value={status} onChange={(e) => { setStatus(e.target.value); setPage(0); }}><option value="PENDING">Awaiting decision</option><option value="ALL">All assigned</option><option value="APPROVED">Approved</option><option value="REVOKED">Revoked</option></select></div>
-        <div className="field"><label htmlFor="risk">Risk level</label><select id="risk" className="select" value={risk} onChange={(e) => { setRisk(e.target.value); setPage(0); }}><option value="">All levels</option><option value="HIGH">High</option><option value="MEDIUM">Medium</option><option value="LOW">Low</option><option value="UNKNOWN">Unknown</option></select></div>
+        <div className="field"><label htmlFor="risk">Risk level</label><select id="risk" className="select" value={risk} onChange={(e) => { setRisk(e.target.value); setPage(0); }}><option value="">All levels</option><option value="CRITICAL">Critical</option><option value="HIGH">High</option><option value="MEDIUM">Medium</option><option value="LOW">Low</option><option value="UNKNOWN">Unknown</option></select></div>
         <div className="field"><label htmlFor="sort-by">Sort reviews</label><select id="sort-by" className="select" value={sortBy} onChange={(e) => { setSortBy(e.target.value); setPage(0); }}><option value="due_date">Due date</option><option value="risk">Highest risk</option><option value="principal">Principal A to Z</option></select></div>
         <div className="field grow"><label htmlFor="search">Search principal or grant</label><input id="search" className="input" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} placeholder="Name, permission, source" /></div>
         <button className="button primary" type="submit">Search</button>
@@ -45,7 +45,7 @@ export function ReviewerQueue() {
       {queue.data && queue.data.reviews.length > 0 && <div className="table-wrap"><table><thead><tr><th>Principal / grant</th><th>Campaign</th><th>Risk</th><th>Status</th><th>Due</th><th><span className="sr-only">Review action</span></th></tr></thead><tbody>{queue.data.reviews.map((item) => <tr key={item.review_id}>
         <td><div className="principal">{item.principal}</div><div className="secondary">{item.grant_name}</div></td>
         <td><div>{item.name}</div><div className="secondary">{item.account_id || "Account not recorded"}</div></td>
-        <td><span className={`badge ${item.risk_level.toLowerCase()}`}>{pretty(item.risk_level)}</span></td>
+        <td><span className={`badge ${item.risk_level === "CRITICAL" ? "high" : item.risk_level.toLowerCase()}`}>{pretty(item.risk_level)}</span></td>
         <td><span className={`badge ${item.status.toLowerCase()}`}>{pretty(item.status)}</span></td>
         <td>{item.due_at ? new Date(item.due_at).toLocaleDateString() : "—"}{item.due_at && new Date(item.due_at) < new Date() && item.status === "PENDING" ? <div><span className="badge overdue">Overdue</span></div> : null}</td>
         <td><Link className="row-link" href={`/reviews/${encodeURIComponent(item.review_id)}`}>{item.status === "PENDING" ? "Review →" : "View →"}</Link></td>

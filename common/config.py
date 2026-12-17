@@ -46,7 +46,15 @@ GENAI_MODEL = os.getenv("GENAI_MODEL", "gemini-3.8-flash")
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 
 # Schema/versioning
-SCHEMA_VERSION = "2026-12-tool-attestations"
+SCHEMA_VERSION = "2026-12-gateway-attestation"
+
+
+def mcp_loopback_enabled() -> bool:
+    enabled = os.getenv("MCP_ALLOW_PRIVATE_NETWORK", "").strip().lower() == "true"
+    environment = os.getenv("APP_ENV", "").strip().lower()
+    if enabled and environment in {"staging", "production"}:
+        raise ValueError("MCP_ALLOW_PRIVATE_NETWORK must be disabled in staging and production")
+    return enabled and environment == "development"
 
 
 # --- Runtime getters (avoid import-time freezing for Lambda) ---

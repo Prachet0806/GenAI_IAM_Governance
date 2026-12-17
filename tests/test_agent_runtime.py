@@ -22,11 +22,7 @@ def _soon(days=1):
 
 
 def _publish(conn, p, tools=TOOLS):
-    content = _content(p, tools=tools)
-    for tool in content["tools"]:
-        if tool["asset_id"] == p["files-mcp/read_file"]["asset_id"]:
-            tool["parameters"] = {"path": {"pattern": r"/srv/share/[a-z0-9_/-]+"}}
-    blueprint = bp.create_blueprint(conn, ACCOUNT, "ops", "alice", "bob", content)
+    blueprint = bp.create_blueprint(conn, ACCOUNT, "ops", "alice", "bob", _content(p, tools=tools))
     bp.submit(conn, ACCOUNT, blueprint, 1, "bob")
     bp.approve(conn, ACCOUNT, blueprint, 1, "dana")
     return blueprint
@@ -68,7 +64,7 @@ def upstream(monkeypatch):
 
     monkeypatch.setattr(gateway.mcp, "http_rpc", http_rpc)
     monkeypatch.setenv("AGENT_CREDENTIAL_SIGNING_KEY", KEY)
-    monkeypatch.setenv("MCP_GATEWAY_UPSTREAM_TOKENS", '{"files-mcp": "upstream-secret"}')
+    monkeypatch.setenv("MCP_GATEWAY_UPSTREAM_TOKENS", '{"111111111111": {"https://files": "upstream-secret"}}')
     return calls
 
 
@@ -148,7 +144,11 @@ def test_gateway_decides_stores_and_forwards_only_allowed_calls(database, upstre
         "This request id was already decided"
     denied = _call(token, session, 4, "read_file", {"path": "/etc/passwd"})
     assert denied["error"]["data"]["decision"] == "DENY"
-    assert denied["error"]["data"]["reasons"] == ["path does not match the allowed pattern"]
+    assert denied["error"]["data"]["reasons"] == ["path is outside the tool's approved resources"]
+    assert _call(token, session, "4b", "read_file", {"path": "/srv/share/../../etc/passwd"})["error"]["data"][
+        "reasons"] == ["path is outside the tool's approved resources"]
+    assert _call(token, session, "4c", "read_file", {"path": 7})["error"]["data"]["reasons"] == [
+        "path breaks the tool's input schema (type)", "path is outside the tool's approved resources"]
     assert _call(token, session, 5, "write_file", {})["error"]["data"]["reasons"] == ["Tool is not in the Blueprint"]
     assert _call(token, session, 6, "read_file", {"path": "/srv/share/a"}, server="other-mcp")["error"]["data"][
         "decision"] == "DENY"
@@ -173,7 +173,8 @@ def test_gateway_decides_stores_and_forwards_only_allowed_calls(database, upstre
     with db.get_connection() as conn:
         rows = policy.activity(conn, ACCOUNT, principal)
         assert [(r["tool_name"], r["decision"], r["outcome"]) for r in reversed(rows)] == [
-            ("read_file", "ALLOW", "SUCCEEDED"), ("read_file", "DENY", None), ("write_file", "DENY", None),
+            ("read_file", "ALLOW", "SUCCEEDED"), ("read_file", "DENY", None), ("read_file", "DENY", None),
+            ("read_file", "DENY", None), ("write_file", "DENY", None),
             ("read_file", "DENY", None), ("read_file", "ALLOW", "UPSTREAM_UNAVAILABLE"),
             ("delete_record", "REQUIRE_APPROVAL", None), ("delete_record", "REQUIRE_APPROVAL", None),
             ("delete_record", "REQUIRE_APPROVAL", None), ("delete_record", "ALLOW", "SUCCEEDED"),
@@ -183,11 +184,12 @@ def test_gateway_decides_stores_and_forwards_only_allowed_calls(database, upstre
         assert [a["status"] for a in policy.list_approvals(conn, ACCOUNT, principal)].count("USED") == 1
 
         agents.suspend(conn, ACCOUNT, principal, "adam", "Incident")
-    assert _call(token, session, 13, "read_file", {"path": "/srv/share/a"})["error"]["data"]["reasons"] == [
-        "Agent principal is SUSPENDED"]
+    with pytest.raises(gateway.GatewayError) as refused:
+        _call(token, session, 13, "read_file", {"path": "/srv/share/a"})
+    assert refused.value.status == 401
     with pytest.raises(gateway.GatewayError) as stopped:
         gateway.handle(token, "files-mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, None, None)
-    assert stopped.value.status == 403
+    assert stopped.value.status == 401
 
 
 def test_changes_after_delegation_deny_without_any_write(database, upstream):
@@ -218,6 +220,8 @@ def test_changes_after_delegation_deny_without_any_write(database, upstream):
     with db.get_connection() as conn:  # ownership moves: delegations from the old owner stop
         grant = delegations.grant(conn, ACCOUNT, principal, blueprint, [read_tool], _soon(), "alice")
         token = delegations.issue_credential(conn, ACCOUNT, grant, "alice")["token"]
+    session = gateway.handle(token, "files-mcp", {"method": "initialize", "id": 0}, None, None)[1]["Mcp-Session-Id"]
+    with db.get_connection() as conn:
         manual = conn.cursor()
         db.execute(manual, "SELECT source_id FROM ai_asset_sources WHERE name='platform'")
         from common.ai_assets import registry as inventory
@@ -225,13 +229,14 @@ def test_changes_after_delegation_deny_without_any_write(database, upstream):
             {"kind": "AGENT", "external_id": "ops-agent", "name": "Ops",
              "owners": [{"type": "USER", "ref": "alice"}, {"type": "USER", "ref": "frank"}]},
             {"kind": "MODEL", "external_id": "gpt", "name": "GPT", "version": "1"},
-            {"kind": "RESOURCE", "external_id": "share", "name": "File share"}], [])
+            {"kind": "RESOURCE", "external_id": "share", "name": "File share",
+             "attributes": {"locator": "/srv/share/"}}], [])
         agents.propose_owner(conn, ACCOUNT, principal, "frank", "adam", "Team move")
         agents.accept_ownership(conn, ACCOUNT, principal, "frank")
-    session = gateway.handle(token, "files-mcp", {"method": "initialize", "id": 0}, None, None)[1]["Mcp-Session-Id"]
     # (The agent's pin also changes, since its inventory owners are part of its hash.)
-    assert "Delegation was granted by a previous owner" in _call(
-        token, session, 1, "read_file", {"path": "/srv/share/a"})["error"]["data"]["reasons"]
+    with pytest.raises(gateway.GatewayError) as refused:
+        _call(token, session, 1, "read_file", {"path": "/srv/share/a"})
+    assert refused.value.status == 401
 
 
 def test_runtime_records_are_immutable_and_isolated(database, upstream):
@@ -351,11 +356,13 @@ def test_api_delegation_gateway_and_activity(database, upstream, monkeypatch):
         "status"] == "REVOKED"
     denied = call("POST", gw, token, {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
                                       "params": {"name": "read_file", "arguments": {"path": "/srv/share/x"}}}, session)
-    assert denied.json()["error"]["data"]["reasons"] == ["Delegation is revoked"]
+    assert denied.status_code == 401
     assert call("POST", f"/agents/{principal}/credentials/{issued.json()['jti']}/revoke", owner).json()["revoked"]
     big = client.post(gw, content=b"{" + b" " * (2 * 1024 * 1024) + b"}",
                       headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     assert big.status_code == 413
+    with db.get_connection() as conn:
+        assert policy.activity(conn, ACCOUNT, principal)[0]["decision"] == "REQUIRE_APPROVAL"
     assert call("POST", gw, token, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"}, session).status_code == 401
 
 
@@ -417,5 +424,237 @@ def test_gateway_limits_approvals_load_and_failures(database, upstream, monkeypa
     assert "5" not in rows and len(approvals) == 2
     assert {a["tool_name"] for a in approvals} == {"files-mcp/delete_record"}
     assert (rows["6"]["outcome"], rows["6"]["error_code"]) == ("UPSTREAM_UNAVAILABLE", "McpError")
-    assert (rows["7"]["outcome"], rows["7"]["error_code"]) == ("UPSTREAM_UNAVAILABLE", "AttributeError")
+    assert (rows["7"]["outcome"], rows["7"]["error_code"]) == ("UPSTREAM_UNAVAILABLE", "ValueError")
     assert rows["1"]["claimed_parent_execution_id"] == first
+
+
+def _revoke_delegation(conn, w):
+    delegations.revoke(conn, ACCOUNT, w["grant"], "alice", "Incident")
+
+
+def _revoke_credential(conn, w):
+    delegations.revoke_credential(conn, ACCOUNT, w["jti"], "alice")
+
+
+def _suspend(conn, w):
+    agents.suspend(conn, ACCOUNT, w["principal"], "adam", "Incident")
+
+
+def _revoke_blueprint(conn, w):
+    bp.revoke(conn, ACCOUNT, w["blueprint"], 1, "security", "Incident")
+
+
+def _supersede_blueprint(conn, w):
+    bp.approve(conn, ACCOUNT, w["blueprint"], 2, "dana")
+
+
+WITHDRAWALS = [
+    (_revoke_delegation, "Delegation is revoked"), (_revoke_credential, "Agent credential is revoked"),
+    (_suspend, "Agent principal is SUSPENDED"), (_revoke_blueprint, "No published version"),
+    (_supersede_blueprint, "Delegated Blueprint version is no longer the published version"),
+]
+
+
+def _delegated(conn):
+    p, blueprint, principal = _world(conn)
+    bp.create_version(conn, ACCOUNT, blueprint, "bob", _content(p, tools=TOOLS[:1]))
+    bp.submit(conn, ACCOUNT, blueprint, 2, "bob")
+    grant = delegations.grant(conn, ACCOUNT, principal, blueprint, _tool_ids(p), _soon(3), "alice")
+    issued = delegations.issue_credential(conn, ACCOUNT, grant, "alice")
+    return {"blueprint": blueprint, "principal": principal, "grant": grant, "jti": issued["jti"], "token": issued["token"]}
+
+
+@pytest.mark.parametrize("withdraw,reason", WITHDRAWALS)
+def test_withdrawn_authority_stops_discovery_and_new_sessions(database, upstream, withdraw, reason):
+    with db.get_connection() as conn:
+        w = _delegated(conn)
+    start = {"method": "initialize", "id": 0}
+    listing = {"method": "tools/list", "id": 1}
+    session = gateway.handle(w["token"], "files-mcp", start, None, None)[1]["Mcp-Session-Id"]
+    assert gateway.handle(w["token"], "files-mcp", listing, session, None)[0]["result"]["tools"]
+    with db.get_connection() as conn:
+        withdraw(conn, w)
+    for body, sid in ((start, None), (listing, session)):
+        with pytest.raises(gateway.GatewayError) as refused:
+            gateway.handle(w["token"], "files-mcp", body, sid, None)
+        if withdraw in {_revoke_credential, _revoke_delegation, _suspend}:
+            assert refused.value.status == 401
+        else:
+            assert refused.value.status == 403 and reason in str(refused.value)
+
+
+@pytest.mark.parametrize("withdraw,reason", WITHDRAWALS)
+def test_withdrawal_racing_a_call_is_ordered(database, upstream, withdraw, reason):
+    """Either the decision commits first, or the withdrawal does and the decision sees it."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
+    with db.get_connection() as conn:
+        w = _delegated(conn)
+        ident = delegations.verify_credential(conn, w["token"])
+        session = policy.start_execution(conn, ident)
+
+    def decide(conn, rpc_id):
+        return policy.decide(conn, ident, session, rpc_id, "files-mcp", "read_file", {"path": "/srv/share/a"})
+
+    def in_own_transaction(work, *args):
+        with db.get_connection() as conn:
+            return work(conn, *args)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with db.get_connection() as conn:  # the decision is first: the withdrawal waits for its commit
+            assert decide(conn, 1)["decision"] == "ALLOW"
+            waiting = pool.submit(in_own_transaction, withdraw, w)
+            with pytest.raises(TimeoutError):
+                waiting.result(timeout=0.5)
+        waiting.result(timeout=20)
+    with db.get_connection() as conn:
+        assert reason in decide(conn, 2)["reasons"]
+
+
+@pytest.mark.parametrize("withdraw,reason", WITHDRAWALS)
+def test_call_racing_an_uncommitted_withdrawal_waits_and_is_denied(database, upstream, withdraw, reason):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
+    with db.get_connection() as conn:
+        w = _delegated(conn)
+    session = gateway.handle(w["token"], "files-mcp", {"method": "initialize", "id": 0}, None, None)[1]["Mcp-Session-Id"]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with db.get_connection() as conn:
+            withdraw(conn, w)
+            call = pool.submit(_call, w["token"], session, 1, "read_file", {"path": "/srv/share/a"})
+            with pytest.raises(TimeoutError):
+                call.result(timeout=0.5)
+        data = call.result(timeout=20)["error"]["data"]
+    assert data["decision"] == "DENY" and reason in data["reasons"]
+    assert not upstream
+
+
+def test_approvals_expire_before_and_after_the_owner_answers(database, upstream, monkeypatch):
+    # Exercise approval expiration independently of the shorter-lived credential.
+    monkeypatch.setattr(policy, "APPROVAL_LIFETIME", timedelta(seconds=30))
+    with db.get_connection() as conn:
+        w = _delegated(conn)
+        ident = delegations.verify_credential(conn, w["token"])
+        session = policy.start_execution(conn, ident)
+
+    def decide(rpc_id, record):
+        with db.get_connection() as conn:
+            return policy.decide(conn, ident, session, rpc_id, "files-mcp", "delete_record", {"id": record})
+
+    approved, unanswered = decide(1, 1)["approval_id"], decide(2, 2)["approval_id"]
+    with db.get_connection() as conn:
+        policy.decide_approval(conn, ACCOUNT, w["principal"], approved, "alice", True, None)
+    later = datetime.now(timezone.utc) + policy.APPROVAL_LIFETIME + timedelta(minutes=1)
+    monkeypatch.setattr(delegations, "_now", lambda: later)
+    with db.get_connection() as conn:
+        assert {a["status"] for a in policy.list_approvals(conn, ACCOUNT, w["principal"])} == {"EXPIRED"}
+        with pytest.raises(ValueError, match="has expired"):
+            policy.decide_approval(conn, ACCOUNT, w["principal"], unanswered, "alice", True, None)
+    monkeypatch.setattr(policy, "MAX_PENDING_APPROVALS", 1)  # expired requests free their place
+    again = decide(3, 1)
+    assert again["decision"] == "REQUIRE_APPROVAL" and again["approval_id"] != approved
+    with db.get_connection() as conn:
+        policy.decide_approval(conn, ACCOUNT, w["principal"], again["approval_id"], "alice", True, None)
+    assert decide(4, 1)["decision"] == "ALLOW"
+    with pytest.raises(Exception, match="final"):
+        with db.get_connection() as conn:
+            db.execute(conn.cursor(), "UPDATE agent_action_approvals SET expired_at=NULL WHERE approval_id=?", (approved,))
+
+
+def test_execution_is_credential_bound_and_handoff_is_single_use(database, upstream):
+    with db.get_connection() as conn:
+        world = _delegated(conn)
+        rotated = delegations.issue_credential(conn, ACCOUNT, world["grant"], "alice")["token"]
+    token = world["token"]
+    init = {"method": "initialize", "id": 0}
+    parent = gateway.handle(token, "files-mcp", init, None, None)[1]["Mcp-Session-Id"]
+    with pytest.raises(gateway.GatewayError) as error:
+        gateway.handle(rotated, "files-mcp", {"method": "tools/list", "id": 1}, parent, None)
+    assert error.value.status == 404
+    issue = {"id": 1, "method": "execution/createHandoff",
+             "params": {"childPrincipalId": world["principal"]}}
+    handoff = gateway.handle(token, "files-mcp", issue, parent, None)[0]["result"]["parentHandoff"]
+    child_init = {**init, "params": {"parentHandoff": handoff}}
+    child = gateway.handle(rotated, "files-mcp", child_init, None, None)[1]["Mcp-Session-Id"]
+    with pytest.raises(gateway.GatewayError, match="handoff"):
+        gateway.handle(rotated, "files-mcp", child_init, None, None)
+    claimed = gateway.handle(rotated, "files-mcp", init, None, parent)[1]["Mcp-Session-Id"]
+    for sid in (child, claimed):
+        assert "result" in _call(rotated, sid, 1, "read_file", {"path": "/srv/share/a"})
+    with db.get_connection() as conn:
+        rows = {row["execution_id"]: row for row in policy.activity(conn, ACCOUNT, world["principal"])}
+        assert rows[child]["verified_parent_execution_id"] == parent
+        assert rows[child]["claimed_parent_execution_id"] is None
+        assert rows[claimed]["claimed_parent_execution_id"] == parent
+        assert rows[claimed]["verified_parent_execution_id"] is None
+
+
+def test_gateway_forwards_only_the_observation_used_by_policy(database, upstream, monkeypatch):
+    seen = []
+    monkeypatch.setattr(gateway, "forward", lambda url, *_: seen.append(url) or {})
+    with db.get_connection() as conn:
+        world = _delegated(conn)
+    session = gateway.handle(world["token"], "files-mcp", {"method": "initialize", "id": 0}, None, None)[1]["Mcp-Session-Id"]
+    decide = policy.decide
+    # Make a new URL current immediately after the authorization reads. On PostgreSQL
+    # it commits on another connection, so a READ COMMITTED lookup would see it.
+    def decide_then_publish(conn, *args):
+        result = decide(conn, *args)
+        if db._is_sqlite_now():
+            _record_mcp(conn, "2026-12-10T00:00:00Z", url="https://replacement")
+        else:
+            with db.get_connection() as writer:
+                _record_mcp(writer, "2026-12-10T00:00:00Z", url="https://replacement")
+        return result
+
+    monkeypatch.setattr(policy, "decide", decide_then_publish)
+    assert "result" in _call(world["token"], session, 1, "read_file", {"path": "/srv/share/a"})
+    assert seen == ["https://files"]
+    monkeypatch.setattr(policy, "decide", decide)
+    assert _call(world["token"], session, 2, "read_file", {"path": "/srv/share/a"})["error"]["data"]["decision"] == "DENY"
+    assert seen == ["https://files"]
+
+
+def test_upstream_credentials_match_both_account_and_exact_endpoint(upstream, monkeypatch):
+    gateway._call_upstream("https://files", ACCOUNT, "read_file", {})
+    gateway._call_upstream("https://files", OTHER, "read_file", {})
+    gateway._call_upstream("https://files/replacement", ACCOUNT, "read_file", {})
+    assert [call["bearer"] for call in upstream] == ["upstream-secret", None, None]
+    monkeypatch.setenv("MCP_GATEWAY_UPSTREAM_TOKENS", '{"files-mcp": "legacy"}')
+    with pytest.raises(ValueError, match="map account IDs"):
+        gateway.upstream_tokens()
+
+
+def test_owner_return_does_not_restore_a_previous_delegation(database, upstream):
+    from common.ai_assets import registry as inventory
+
+    with db.get_connection() as conn:
+        world = _delegated(conn)
+        source = inventory.register_source(conn, ACCOUNT, "MANUAL", "platform", "admin")
+        inventory.record_observation(conn, ACCOUNT, source, "2026-12-10T00:00:00Z", [
+            {"kind": "AGENT", "external_id": "ops-agent", "name": "Ops",
+             "owners": [{"type": "USER", "ref": "alice"}, {"type": "USER", "ref": "frank"}]},
+        ], [])
+        for owner in ("frank", "alice"):
+            agents.propose_owner(conn, ACCOUNT, world["principal"], owner, "admin", "Team transfer")
+            agents.accept_ownership(conn, ACCOUNT, world["principal"], owner)
+        with pytest.raises(delegations.CredentialRejected):
+            delegations.verify_credential(conn, world["token"])
+        with pytest.raises(ValueError, match="previous ownership"):
+            delegations.issue_credential(conn, ACCOUNT, world["grant"], "alice")
+        assert delegations.list_delegations(conn, ACCOUNT, world["principal"])[0]["state"] == "OWNER_CHANGED"
+
+
+def test_call_rechecks_credential_expiry_at_decision(database, upstream, monkeypatch):
+    with db.get_connection() as conn:
+        world = _delegated(conn)
+        identity = delegations.verify_credential(conn, world["token"])
+        session = policy.start_execution(conn, identity)
+        cursor = conn.cursor()
+        db.execute(cursor, "SELECT expires_at FROM agent_credentials WHERE jti=?", (identity["jti"],))
+        expiry = delegations.parse_time(cursor.fetchone()[0])
+    monkeypatch.setattr(delegations, "_now", lambda: expiry + timedelta(seconds=1))
+    with db.get_connection() as conn:
+        outcome = policy.decide(conn, identity, session, 1, "files-mcp", "read_file", {"path": "/srv/share/a"})
+    assert outcome["decision"] == "DENY"
+    assert outcome["reasons"] == ["Agent credential has expired"]

@@ -35,6 +35,8 @@ from common.db import db
 @asynccontextmanager
 async def lifespan(_app):
     auth.validate_account_scope_configuration()
+    config.mcp_loopback_enabled()
+    gateway.upstream_tokens()
     yield
 
 
@@ -56,6 +58,10 @@ class ReviewQuestionRequest(BaseModel):
 
 class ReviewerAssignmentRequest(BaseModel):
     reviewer_sub: str = Field(min_length=1, max_length=256)
+
+
+class BulkReviewerAssignmentRequest(ReviewerAssignmentRequest):
+    review_ids: list[str] = Field(min_length=1, max_length=100)
 
 
 class CampaignStateRequest(BaseModel):
@@ -105,6 +111,8 @@ class ToolAttestationRequest(BaseModel):
     account_id: str = Field(min_length=12, max_length=12, pattern=r"^\d{12}$")
     capability: Literal["READ", "WRITE"]
     evidence: str = Field(min_length=1, max_length=4000)
+    override_reason: str | None = Field(default=None, max_length=4000)
+    disputed: bool = False
 
 
 class BlueprintActionRequest(BaseModel):
@@ -388,7 +396,7 @@ def reviewer_queue(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     status: Literal["ALL", "PENDING", "APPROVED", "REVOKED"] = "PENDING",
-    risk_level: Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"] | None = None,
+    risk_level: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL", "UNKNOWN"] | None = None,
     sort_by: Literal["due_date", "risk", "principal"] = "due_date",
     campaign_id: str | None = Query(default=None, max_length=128),
     account_id: str | None = Query(default=None, min_length=12, max_length=12),
@@ -920,6 +928,15 @@ def source_coverage(account_id: str, claims: dict = Depends(current_reviewer)):
         return {"sources": repo.list_source_coverage(conn, account_id)}
 
 
+def _verify_assignment(reviewer_sub: str, account_id: str):
+    try:
+        auth.require_verified_reviewer_assignment(reviewer_sub, account_id)
+    except auth.ReviewerDirectoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except auth.AuthorizationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+
+
 @app.post("/campaigns/{campaign_id}/reviewers", status_code=201)
 def assign_reviewer(
     campaign_id: str,
@@ -927,10 +944,8 @@ def assign_reviewer(
     claims: dict = Depends(current_reviewer),
 ):
     require_campaign_admin(claims)
-    try:
-        auth.require_verified_reviewer_assignment()
-    except auth.AuthorizationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if not auth.reviewer_assignment_available():
+        raise HTTPException(status_code=503, detail="Reviewer assignment requires identity-provider directory verification")
     reviewer_sub = _nonblank(request.reviewer_sub, "reviewer_sub")
     with db.get_connection() as conn:
         campaign_row = workflow.campaign(conn, campaign_id, lock=True)
@@ -939,6 +954,7 @@ def assign_reviewer(
         require_account_scope(claims, campaign_row["account_id"])
         if campaign_row["state"] == "CLOSED":
             raise HTTPException(status_code=409, detail="Campaign is closed")
+        _verify_assignment(reviewer_sub, campaign_row["account_id"])
         created = repo.assign_campaign_reviewer(
             conn, campaign_id, reviewer_sub, claims["sub"]
         )
@@ -1119,18 +1135,56 @@ def set_review_assignment(
     claims: dict = Depends(current_reviewer),
 ):
     require_campaign_admin(claims)
-    try:
-        auth.require_verified_reviewer_assignment()
-    except auth.AuthorizationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if not auth.reviewer_assignment_available():
+        raise HTTPException(status_code=503, detail="Reviewer assignment requires identity-provider directory verification")
     reviewer_sub = _nonblank(request.reviewer_sub, "reviewer_sub")
     with db.get_connection() as conn:
         item = require_review_scope(conn, claims, review_id)
         require_campaign_scope(conn, claims, item["campaign_id"], lock=True)
+        _verify_assignment(reviewer_sub, item["account_id"])
         result = _workflow_result(
             workflow.assign_review(conn, review_id, reviewer_sub, claims["sub"])
         )
     return {"review_id": review_id, "reviewer_sub": reviewer_sub, "result": result}
+
+
+@app.post("/campaigns/{campaign_id}/assignments")
+def set_bulk_review_assignment(
+    campaign_id: str, request: BulkReviewerAssignmentRequest, claims: dict = Depends(current_reviewer),
+):
+    require_campaign_admin(claims)
+    if not auth.reviewer_assignment_available():
+        raise HTTPException(status_code=503, detail="Reviewer assignment requires identity-provider directory verification")
+    reviewer_sub = _nonblank(request.reviewer_sub, "reviewer_sub")
+    ids = request.review_ids
+    if len(set(ids)) != len(ids) or any(not rid.strip() or len(rid) > 128 for rid in ids):
+        raise HTTPException(status_code=422, detail="Review IDs must be unique and contain 1–128 characters")
+    with db.get_connection() as conn:
+        if db._is_sqlite_now():
+            conn.execute("BEGIN IMMEDIATE")
+        campaign_row = require_campaign_scope(conn, claims, campaign_id, lock=True)
+        cur = conn.cursor()
+        suffix = "" if db._is_sqlite_now() else " FOR UPDATE"
+        db.execute(cur, f"""SELECT review_id FROM access_reviews WHERE campaign_id=?
+            AND review_id IN ({','.join('?' * len(ids))}) ORDER BY review_id{suffix}""", [campaign_id, *ids])
+        if {row[0] for row in cur.fetchall()} != set(ids):
+            raise HTTPException(status_code=404, detail="One or more reviews are outside this campaign")
+        _verify_assignment(reviewer_sub, campaign_row["account_id"])
+        operation_id = str(uuid.uuid4())
+        results = []
+        for review_id in sorted(ids):
+            result = _workflow_result(workflow.assign_review(
+                conn, review_id, reviewer_sub, claims["sub"], operation_id=operation_id,
+            ))
+            results.append({"review_id": review_id, "result": result})
+        repo.insert_audit_log(
+            conn, operation_id, datetime.now(timezone.utc), "INFO", "campaign_bulk_assignment", "success",
+            "Campaign review assignments recorded", entity_type="campaign", entity_id=campaign_id,
+            details={"operation_id": operation_id, "account_id": campaign_row["account_id"],
+                     "assigned_by": claims["sub"], "reviewer_sub": reviewer_sub, "outcomes": results},
+        )
+    return {"campaign_id": campaign_id, "reviewer_sub": reviewer_sub, "operation_id": operation_id,
+            "outcomes": results}
 
 
 @app.post("/reviews/{review_id}/deadline")
@@ -1932,6 +1986,11 @@ def list_ai_assets(
             if asset["kind"] == "TOOL":
                 asset["attestation"] = blueprints.attestation(
                     conn, account_id, asset["asset_id"], asset["content_sha256"])
+                review = asset["attestation"]
+                if review:
+                    attributes = asset["attributes"]
+                    review["valid_for_current_classification"] = blueprints.attestation_valid(
+                        review, {(attributes.get("classification_version"), attributes.get("capability"))})
         return {"account_id": account_id, "assets": assets}
 
 
@@ -1944,7 +2003,8 @@ def attest_ai_tool(asset_id: str, request: ToolAttestationRequest, claims: dict 
         try:
             attestation_id = blueprints.attest_tool(
                 conn, request.account_id, asset_id, request.capability,
-                _nonblank(request.evidence, "evidence"), claims["sub"])
+                _nonblank(request.evidence, "evidence"), claims["sub"],
+                override_reason=request.override_reason, disputed=request.disputed)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         return {"attestation_id": attestation_id}

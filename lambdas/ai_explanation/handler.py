@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
 
 from common import ai_artifacts, config, evidence, logger
 from common.ai import provider_controls
+from common import policy_assessment
 from common.db import db
 
 MAX_INPUT_BYTES = 48_000
@@ -92,10 +93,10 @@ def _enqueue_pending(limit: int):
         cur = conn.cursor()
         db.execute(
             cur,
-            """SELECT r.review_id FROM access_reviews r
+            f"""SELECT r.review_id FROM access_reviews r
                JOIN grant_risk_assessments gra ON gra.assessment_id=r.risk_assessment_id
                WHERE r.status='PENDING' AND r.snapshot_id IS NOT NULL
-                 AND gra.risk_level='HIGH'
+                 AND {policy_assessment.severity_sql()} IN ('HIGH','CRITICAL','UNKNOWN')
                  AND NOT EXISTS (
                     SELECT 1 FROM ai_jobs j WHERE j.review_id=r.review_id
                       AND j.prompt_version=? AND j.schema_version=?

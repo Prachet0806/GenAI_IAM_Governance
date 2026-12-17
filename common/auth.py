@@ -1,9 +1,12 @@
 """OIDC access-token validation for the reviewer API."""
 
+import json
 import os
 import re
 from functools import lru_cache
 from urllib.parse import urlparse
+
+import urllib3
 
 
 class AuthenticationError(Exception):
@@ -24,20 +27,88 @@ def validate_account_scope_configuration() -> None:
         )
 
 
-def require_verified_reviewer_assignment() -> None:
-    """Keep unverified subject entry out of shared environments until a directory is wired."""
-    if not reviewer_assignment_available():
-        raise AuthorizationError(
-            "Reviewer assignment requires identity-provider directory verification"
-        )
+class ReviewerDirectoryUnavailable(Exception):
+    pass
 
 
-def reviewer_assignment_available() -> bool:
+_directory_http = urllib3.PoolManager()
+
+
+def _reviewer_directory():
+    endpoint = os.getenv("OIDC_REVIEWER_DIRECTORY_URL", "").strip()
+    token = os.getenv("OIDC_REVIEWER_DIRECTORY_TOKEN", "").strip()
+    try:
+        parsed = urlparse(endpoint)
+        _ = parsed.port
+    except ValueError:
+        return None
+    if (parsed.scheme == "https" and parsed.hostname and parsed.username is None
+            and parsed.password is None and not parsed.query and not parsed.fragment
+            and token and os.getenv("OIDC_ISSUER", "").strip() and os.getenv("REVIEWER_GROUP", "").strip()
+            and os.getenv("OIDC_ACCOUNT_SCOPE_CLAIM", "").strip()):
+        return endpoint, token
+    return None
+
+
+def _local_assignment_enabled() -> bool:
     return (
         os.getenv("APP_ENV", "").strip().lower() == "development"
         and os.getenv("OIDC_ALLOW_UNVERIFIED_REVIEWER_ASSIGNMENTS", "")
         .strip().lower() == "true"
     )
+
+
+def reviewer_assignment_mode() -> str:
+    if _reviewer_directory():
+        return "directory"
+    if any(os.getenv(name, "").strip() for name in ("OIDC_REVIEWER_DIRECTORY_URL", "OIDC_REVIEWER_DIRECTORY_TOKEN")):
+        return "unavailable"
+    return "development" if _local_assignment_enabled() else "unavailable"
+
+
+def reviewer_assignment_available() -> bool:
+    return reviewer_assignment_mode() != "unavailable"
+
+
+def require_verified_reviewer_assignment(subject: str, account_id: str) -> None:
+    configuration = _reviewer_directory()
+    if not configuration:
+        if reviewer_assignment_mode() == "development":
+            return
+        raise ReviewerDirectoryUnavailable("Reviewer assignment requires identity-provider directory verification")
+    endpoint, token = configuration
+    response = None
+    try:
+        response = _directory_http.request(
+            "POST", endpoint, body=json.dumps({"sub": subject, "account_id": account_id}).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                     "Accept": "application/json"},
+            timeout=urllib3.Timeout(connect=2, read=3), retries=False, redirect=False, preload_content=False,
+        )
+        if response.status == 404:
+            raise AuthorizationError("Reviewer is not eligible for this account")
+        if response.status != 200:
+            raise ReviewerDirectoryUnavailable("Reviewer directory is unavailable")
+        raw = response.read(64 * 1024 + 1, decode_content=False)
+        if not raw or len(raw) > 64 * 1024:
+            raise ValueError("Directory record too large")
+        record = json.loads(raw)
+        if not isinstance(record, dict):
+            raise ValueError("Invalid directory record")
+    except (OSError, ValueError, urllib3.exceptions.HTTPError):
+        raise ReviewerDirectoryUnavailable("Reviewer directory is unavailable") from None
+    finally:
+        if response is not None:
+            response.close()
+            response.release_conn()
+    scopes = record.get(os.environ["OIDC_ACCOUNT_SCOPE_CLAIM"])
+    if isinstance(scopes, str):
+        scopes = [scopes]
+    if (record.get("sub") != subject or record.get("active") is not True
+            or record.get("iss") != os.environ["OIDC_ISSUER"].strip()
+            or not isinstance(scopes, list) or account_id not in scopes
+            or not has_group(record, os.environ["REVIEWER_GROUP"].strip())):
+        raise AuthorizationError("Reviewer is not eligible for this account")
 
 
 def validate_account_scope_claim(claims: dict) -> None:
@@ -187,6 +258,7 @@ def identity_summary(claims: dict) -> dict:
         "account_scopes": account_scopes,
         "scope_mode": scope_mode,
         "reviewer_assignment_available": reviewer_assignment_available(),
+        "reviewer_assignment_mode": reviewer_assignment_mode(),
     }
 
 

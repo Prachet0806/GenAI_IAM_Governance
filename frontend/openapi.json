@@ -121,6 +121,31 @@
         "title": "BlueprintCreateRequest",
         "type": "object"
       },
+      "BulkReviewerAssignmentRequest": {
+        "properties": {
+          "review_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Review Ids",
+            "type": "array"
+          },
+          "reviewer_sub": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Reviewer Sub",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reviewer_sub",
+          "review_ids"
+        ],
+        "title": "BulkReviewerAssignmentRequest",
+        "type": "object"
+      },
       "CampaignCreateRequest": {
         "properties": {
           "due_at": {
@@ -431,11 +456,28 @@
             "title": "Capability",
             "type": "string"
           },
+          "disputed": {
+            "default": false,
+            "title": "Disputed",
+            "type": "boolean"
+          },
           "evidence": {
             "maxLength": 4000,
             "minLength": 1,
             "title": "Evidence",
             "type": "string"
+          },
+          "override_reason": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Reason"
           }
         },
         "required": [
@@ -2491,6 +2533,58 @@
         "summary": "Get Campaign"
       }
     },
+    "/campaigns/{campaign_id}/assignments": {
+      "post": {
+        "operationId": "set_bulk_review_assignment_campaigns__campaign_id__assignments_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "campaign_id",
+            "required": true,
+            "schema": {
+              "title": "Campaign Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkReviewerAssignmentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Set Bulk Review Assignment"
+      }
+    },
     "/campaigns/{campaign_id}/deadline": {
       "post": {
         "operationId": "set_campaign_deadline_campaigns__campaign_id__deadline_post",
@@ -3557,6 +3651,7 @@
                     "LOW",
                     "MEDIUM",
                     "HIGH",
+                    "CRITICAL",
                     "UNKNOWN"
                   ],
                   "type": "string"

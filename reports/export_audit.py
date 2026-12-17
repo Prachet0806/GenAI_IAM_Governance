@@ -61,14 +61,12 @@ def export_audit_report(*, campaign_id: str | None = None,
             review_manifests = {}
             eligibility = {}
             invalidations = {}
+            source_cache = {}
             for row in rows:
+                pinned = evidence_manifest.review_manifest(conn, row[0], source_cache=source_cache)
                 if row[15] and row[15] not in source_manifests:
-                    source_manifests[row[15]] = evidence_manifest.source_manifest(
-                        conn, row[15]
-                    )
-                pinned = evidence_manifest.review_manifest(
-                    conn, row[0], source=source_manifests.get(row[15]),
-                )
+                    cached = source_cache.get(row[15])
+                    source_manifests[row[15]] = cached[0] if cached else evidence_manifest.source_manifest(conn, row[15])
                 if pinned:
                     review_manifests[row[0]] = pinned
                 if row[15] and row[15] not in invalidations:
@@ -170,6 +168,7 @@ def export_audit_report(*, campaign_id: str | None = None,
                     "Evidence Invalidations",
                     "Current Snapshot Eligible At Export",
                     "Eligibility Checked At",
+                    "Effective Access Evaluated",
                 ]
             )
             for row in rows:
@@ -182,6 +181,7 @@ def export_audit_report(*, campaign_id: str | None = None,
                     json.dumps(note["evidence_invalidations"], sort_keys=True),
                     note["current_snapshot_eligible_at_export"],
                     note["eligibility_checked_at"],
+                    False,
                 )
                 writer.writerow(tuple(_spreadsheet_safe(value) for value in (*row, *extra)))
 
@@ -193,6 +193,7 @@ def export_audit_report(*, campaign_id: str | None = None,
                 "user": r[2],
                 "role": r[3],
                 "risk_level": r[4],
+                "effective_access_evaluated": False,
                 "status": r[5],
                 "reviewer_comment": r[6],
                 "ai_summary": r[7],
@@ -269,6 +270,7 @@ def export_audit_report(*, campaign_id: str | None = None,
             "export_run_id": run_id,
             "generated_at": ts.isoformat(),
             "record_count": len(rows),
+            "effective_access_evaluated": False,
             "schema_version": config.SCHEMA_VERSION,
             "scope": {"campaign_id": campaign_id,
                       "account_scopes": account_scopes,

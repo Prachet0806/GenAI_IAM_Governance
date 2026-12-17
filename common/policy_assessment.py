@@ -101,6 +101,7 @@ def assess_document(raw, policy_type: str, account_id: str) -> dict:
     severity = "UNKNOWN"
     valid = 0
     unsupported = False
+    deny_present = False
     for index, statement in enumerate(document["Statement"]):
         if not isinstance(statement, dict):
             result["reason_codes"].append("MALFORMED_STATEMENT")
@@ -120,6 +121,7 @@ def assess_document(raw, policy_type: str, account_id: str) -> dict:
             unsupported = True
         if effect == "Deny":
             ref["reason_codes"].append("DENY_PRESENT_NOT_SUBTRACTED")
+            deny_present = True
             for key in ("Action", "NotAction", "Resource", "NotResource"):
                 if key in statement and _strings(statement[key]) is None:
                     ref["reason_codes"].append(f"MALFORMED_{key.upper()}")
@@ -223,23 +225,32 @@ def assess_document(raw, policy_type: str, account_id: str) -> dict:
         result["reason_codes"].append("LOW_CONCLUSION_BLOCKED_BY_UNCERTAINTY")
     if severity == "UNKNOWN" and valid and not unsupported:
         result["reason_codes"].append("NO_ANALYZABLE_ALLOW")
+    incomplete = unsupported or deny_present
     result["risk_severity"] = severity
     result["reason_codes"] = list(dict.fromkeys(result["reason_codes"]))
     result["assessment_status"] = (
-        "PARTIAL" if unsupported and valid
-        else "UNSUPPORTED" if unsupported
+        "PARTIAL" if incomplete and valid
+        else "UNSUPPORTED" if incomplete
         else "SUPPORTED" if severity != "UNKNOWN"
         else "UNASSESSED"
     )
     result["assessment_confidence"] = (
-        "MEDIUM" if unsupported and severity != "UNKNOWN"
-        else "HIGH" if not unsupported and severity != "UNKNOWN"
+        "MEDIUM" if incomplete and severity != "UNKNOWN"
+        else "HIGH" if not incomplete and severity != "UNKNOWN"
         else "INSUFFICIENT"
     )
     result["manual_review_required"] = (
-        unsupported or severity in ("UNKNOWN", "HIGH", "CRITICAL")
+        incomplete or severity in ("UNKNOWN", "HIGH", "CRITICAL")
     )
     return result
+
+
+def severity_sql(alias: str = "gra") -> str:
+    """Use the frozen canonical severity, falling back for pre-assessment records."""
+    from common.db import db
+
+    canonical = db.json_text(f"{alias}.evidence", "risk_severity")
+    return f"COALESCE({canonical}, {alias}.risk_level, 'UNKNOWN')"
 
 
 def legacy_risk(severity: str) -> str:

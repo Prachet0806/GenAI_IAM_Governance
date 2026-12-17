@@ -13,14 +13,14 @@ from tests.test_migrations import postgres_schema  # noqa: F401
 READ_SCHEMA = {"type": "object", "properties": {"path": {"type": "string"}}}
 
 
-def _record_mcp(conn, when, read_schema=READ_SCHEMA):
+def _record_mcp(conn, when, read_schema=READ_SCHEMA, *, url="https://files"):
     source = inventory.register_source(conn, ACCOUNT, "MCP", "files-mcp", "admin")
     discovered = {"protocol_version": "v", "server_info": {"version": "1"}, "tools": [
         {"name": "read_file", "inputSchema": read_schema},
         {"name": "delete_record", "inputSchema": {"type": "object"}},
     ]}
     return inventory.record_observation(conn, ACCOUNT, source, when,
-                                        *mcp.observation_assets("files-mcp", "https://files", discovered))
+                                        *mcp.observation_assets("files-mcp", url, discovered))
 
 
 def _seed(conn):
@@ -28,7 +28,7 @@ def _seed(conn):
     inventory.record_observation(conn, ACCOUNT, manual, "2026-12-01T00:00:00Z", [
         {"kind": "AGENT", "external_id": "ops-agent", "name": "Ops", "owners": [{"type": "USER", "ref": "alice"}]},
         {"kind": "MODEL", "external_id": "gpt", "name": "GPT", "version": "1"},
-        {"kind": "RESOURCE", "external_id": "share", "name": "File share"},
+        {"kind": "RESOURCE", "external_id": "share", "name": "File share", "attributes": {"locator": "/srv/share/"}},
     ], [])
     _record_mcp(conn, "2026-12-01T00:00:00Z")
     read_file = next(a for a in inventory.current_assets(conn, ACCOUNT) if a["external_id"] == "files-mcp/read_file")
@@ -45,7 +45,8 @@ def _content(p, tools=(("files-mcp/read_file", "ALLOW"),)):
     return {
         "agent": p["ops-agent"], "models": [p["gpt"]], "mcp_servers": [p["files-mcp"]],
         "resources": [p["share"]],
-        "tools": [{**p[ext], "mode": mode, "resources": [p["share"]["asset_id"]]} for ext, mode in tools],
+        "tools": [{**p[ext], "mode": mode, **({"resources": [p["share"]["asset_id"]], "parameters": {
+            "path": {"resource": True}}} if ext == "files-mcp/read_file" else {})} for ext, mode in tools],
     }
 
 
@@ -172,6 +173,7 @@ def test_parameter_rules_are_checked_against_schema_and_arguments(database):
         _seed(conn)
         p = _pins(conn)
         content = _content(p)
+        content["tools"][0]["resources"] = []
         content["tools"][0]["parameters"] = {"path": {"pattern": r"/srv/share/[a-z0-9_/-]+"}}
         blueprint = bp.create_blueprint(conn, ACCOUNT, "ops", "alice", "bob", content)
         bp.submit(conn, ACCOUNT, blueprint, 1, "bob")
@@ -197,6 +199,7 @@ def test_parameter_rules_are_checked_against_schema_and_arguments(database):
         ({"path": {"enum": []}}, "non-empty"),
         ({"path": {"enum": ["a"], "pattern": "a"}}, "exactly one"),
         ({"path": {"pattern": "("}}, "invalid"),
+        ({"path": {"resource": False}}, "must be true"),
         ({"path": {"pattern": "a" * 201}}, "1-200"),
     ):
         content = _content({k: {"asset_id": "a" * 64, "content_sha256": "b" * 64} for k in
@@ -301,7 +304,7 @@ def test_api_enforces_roles_scope_and_lifecycle(database, monkeypatch):
     tool = next(a for a in call("GET", f"/ai-assets?account_id={ACCOUNT}", auditor).json()["assets"]
                 if a["external_id"] == "files-mcp/delete_record")
     assert tool["attestation"] is None
-    attest = {"account_id": ACCOUNT, "capability": "WRITE", "evidence": "Checked"}
+    attest = {"account_id": ACCOUNT, "capability": "WRITE", "evidence": "Checked", "override_reason": "Observed a write"}
     assert call("POST", f"/ai-assets/{tool['asset_id']}/attestations", author, attest).status_code == 403
     assert call("POST", f"/ai-assets/{tool['asset_id']}/attestations", approver,
                 {**attest, "capability": "DESTRUCTIVE"}).status_code == 422
@@ -335,7 +338,7 @@ def test_allow_needs_a_human_attestation_of_the_current_contract(database):
         p = _pins(conn)
         assert bp.validate_against_inventory(conn, ACCOUNT, models.normalize_content(_content(p))["content"]) == [
             f"Tool {p['files-mcp/read_file']['asset_id']} has no human attestation of its current contract "
-            "and must REQUIRE_APPROVAL"]
+            "and classification policy and must REQUIRE_APPROVAL"]
         attested = bp.attest_tool(conn, ACCOUNT, p["files-mcp/read_file"]["asset_id"], "READ", "Re-checked", "dana")
         assert bp.validate_against_inventory(conn, ACCOUNT, models.normalize_content(_content(p))["content"]) == []
         record = bp.attestation(conn, ACCOUNT, p["files-mcp/read_file"]["asset_id"],
@@ -361,3 +364,114 @@ def test_parameter_patterns_cannot_backtrack_on_hostile_arguments():
     tool = {"parameters": models._parameter_rules({"q": {"pattern": "a+"}}, "t")}
     assert models.parameter_violations(tool, {"q": "a" * 4096}) == []
     assert models.parameter_violations(tool, {"q": "a" * 4097}) == ["q does not match the allowed pattern"]
+
+
+def test_resource_boundaries_must_be_bound_and_located(database):
+    with db.get_connection() as conn:
+        _seed(conn)
+        p = _pins(conn)
+        unbound = _content(p)
+        unbound["tools"][0]["parameters"] = {"path": {"pattern": ".*"}}
+        blueprint = bp.create_blueprint(conn, ACCOUNT, "unbound", "alice", "bob", unbound)
+        with pytest.raises(ValueError, match="no parameter is bound"):
+            bp.submit(conn, ACCOUNT, blueprint, 1, "bob")
+        nothing_listed = _content(p)
+        nothing_listed["tools"][0]["resources"] = []
+        with pytest.raises(ValueError, match="lists no resources"):
+            bp.create_blueprint(conn, ACCOUNT, "none", "alice", "bob", nothing_listed)
+        source = inventory.register_source(conn, ACCOUNT, "CONFIG", "shares", "admin")
+        inventory.record_observation(conn, ACCOUNT, source, "2026-12-01T00:00:00Z", [
+            {"kind": "RESOURCE", "external_id": "vague", "name": "No locator"}], [])
+        p = _pins(conn)
+        vague = _content({**p, "share": p["vague"]})
+        blueprint = bp.create_blueprint(conn, ACCOUNT, "vague", "alice", "bob", vague)
+        with pytest.raises(ValueError, match="no locator"):
+            bp.submit(conn, ACCOUNT, blueprint, 1, "bob")
+
+
+def test_resource_arguments_stay_inside_the_locators():
+    tool = {"parameters": {"path": {"resource": True}}}
+    locators = ["/srv/share/", "arn:aws:s3:::reports"]
+    for inside in ("/srv/share/a/b.txt", "/srv/share/", "/srv/share/..a", "arn:aws:s3:::reports"):
+        assert models.parameter_violations(tool, {"path": inside}, locators) == [], inside
+    for outside in ("/etc/passwd", "/srv/share", "/srv/share-2/a", "/srv/share/../x", "/srv/share/a/..", "/srv/share/./a",
+                    "/srv/share/%2e%2e/x", "/srv/share/..\\x", "/srv/share/a\x00", "arn:aws:s3:::reports-2", "", 7, None,
+                    ["/srv/share/a"]):
+        assert models.parameter_violations(tool, {"path": outside}, locators), outside
+    assert models.parameter_violations(tool, {}, locators) == ["path is required by the Blueprint"]
+    assert models.parameter_violations(tool, {"path": "/srv/share/a"}) != []
+
+
+def test_arguments_are_checked_against_the_whole_input_schema(monkeypatch):
+    import time
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: pytest.fail("schema fetched a remote $ref"))
+    schema = {"type": "object", "required": ["path"], "additionalProperties": False, "properties": {
+        "path": {"type": "string", "pattern": "^/"}, "options": {"$ref": "#/$defs/options"}},
+        "$defs": {"options": {"type": "object", "properties": {"limit": {"type": "integer", "maximum": 10}}}}}
+    assert models.schema_violations(schema, {"path": "/a", "options": {"limit": 3}}) == []
+    for arguments, reason in [
+        ({}, "arguments breaks the tool's input schema (required)"),
+        ({"path": 5}, "path breaks the tool's input schema (type)"),
+        ({"path": "secret-value"}, "path breaks the tool's input schema (pattern)"),  # the value is not repeated
+        ({"path": "/a", "extra": 1}, "arguments breaks the tool's input schema (additionalProperties)"),
+        ({"path": "/a", "options": {"limit": 99}}, "options.limit breaks the tool's input schema (maximum)"),
+    ]:
+        assert models.schema_violations(schema, arguments) == [reason]
+    refused = ["Tool input schema is missing or not supported"]
+    for bad in (None, {"type": "nonsense"}, {"$ref": "https://evil.example/s.json"}, {"$ref": "#"},
+                {"patternProperties": {"(a+)+$": {}}}, {"properties": {"q": {"pattern": "(?=a)a"}}}):
+        assert models.schema_violations(bad, {"q": "a"}) == refused, bad
+    started = time.perf_counter()
+    models.schema_violations({"properties": {"q": {"pattern": "(a+)+$"}}}, {"q": "a" * 60000 + "!"})
+    assert time.perf_counter() - started < 1
+
+
+def test_dispute_override_and_classifier_version_affect_allow(database, monkeypatch):
+    monkeypatch.setattr(bp, "_now", lambda: "2026-12-16T09:00:00.000000+00:00")
+    with db.get_connection() as conn:
+        _seed(conn)
+        pins = _pins(conn)
+        pin = pins["files-mcp/read_file"]
+        asset_id = pin["asset_id"]
+        content = models.normalize_content(_content(pins))["content"]
+        with pytest.raises(ValueError, match="requires a reason"):
+            bp.attest_tool(conn, ACCOUNT, asset_id, "WRITE", "Reviewed", "dana")
+        bp.attest_tool(conn, ACCOUNT, asset_id, "WRITE", "Reviewed", "dana", override_reason="Writes cache")
+        record = bp.attestation(conn, ACCOUNT, asset_id, pin["content_sha256"])
+        assert record["disposition"] == "OVERRIDDEN"
+        assert record["override_reason"] == "Writes cache"
+        assert "must pin" in bp.validate_against_inventory(conn, ACCOUNT, content)[0]
+        pinned_content = {**content, "tools": [{**tool, "attestation_id": record["attestation_id"]}
+                                             for tool in content["tools"]]}
+        blueprint = bp.create_blueprint(conn, ACCOUNT, "override", "alice", "bob", pinned_content)
+        bp.submit(conn, ACCOUNT, blueprint, 1, "bob")
+        with pytest.raises(ValueError, match="different approver"):
+            bp.approve(conn, ACCOUNT, blueprint, 1, "dana")
+        bp.approve(conn, ACCOUNT, blueprint, 1, "eli")
+        assert bp.check_effective(conn, ACCOUNT, blueprint)["effective"]
+        bp.attest_tool(conn, ACCOUNT, asset_id, "WRITE", "Different sandbox results", "eli",
+                       override_reason="Review the observed side effects", disputed=True)
+        assert not bp.check_effective(conn, ACCOUNT, blueprint)["effective"]
+        bp.attest_tool(conn, ACCOUNT, asset_id, "READ", "Confirmed in sandbox", "dana")
+        assert not bp.validate_against_inventory(conn, ACCOUNT, content)
+        monkeypatch.setattr(mcp, "CLASSIFICATION_VERSION", "next-policy")
+        assert bp.validate_against_inventory(conn, ACCOUNT, content)
+
+
+def test_schema_keyword_names_as_data_and_local_references():
+    arguments = {"patternProperties": "allowed", "$schema": "literal"}
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "patternProperties": {"$ref": "#/$defs/text"},
+            "$schema": {"const": "literal"},
+        },
+        "$defs": {"text": {"type": "string", "pattern": "^allowed$"}},
+        "examples": [{"$ref": "descriptive string"}],
+    }
+    assert models.schema_violations(schema, arguments) == []
+    assert models.schema_violations(schema, {**arguments, "patternProperties": "different"})
+    assert models.schema_violations({**schema, "$ref": "#/examples/0"}, arguments)

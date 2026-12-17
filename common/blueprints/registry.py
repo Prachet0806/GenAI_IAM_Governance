@@ -8,8 +8,9 @@ inventory, so a changed tool schema or description stops it matching without any
 
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from common.ai_assets import mcp
 from common.ai_assets import registry as inventory
 from common.blueprints import models
 from common.db import db
@@ -34,17 +35,28 @@ def _event(cur, account_id, blueprint_id, version, event, actor_sub, content_sha
 
 def validate_against_inventory(conn, account_id: str, content: dict) -> list[str]:
     """Problems that stop this normalized content from being submitted, published or used."""
+    return validated_inventory(conn, account_id, content)[0]
+
+
+def validated_inventory(conn, account_id: str, content: dict) -> tuple[list[str], dict, set]:
+    """Return validation problems and the exact observations inspected."""
     cur = conn.cursor()
     ids = sorted({pin["asset_id"] for _, pin in models.pins(content)})
     marks = ",".join("?" * len(ids))
-    db.execute(cur, f"""SELECT a.asset_id,a.kind,a.content_sha256,a.attributes FROM ai_assets a
-        {inventory.CURRENT.format(t='a')} AND a.asset_id IN ({marks})""", [account_id, *ids])
+    db.execute(cur, f"""SELECT a.asset_id,a.kind,a.content_sha256,a.attributes,a.external_id FROM ai_assets a
+        {inventory.CURRENT.format(t='a')} AND a.asset_id IN ({marks})
+        UNION ALL
+        SELECT r.from_asset_id,'PROVIDES_TOOL',r.to_asset_id,NULL,NULL FROM ai_asset_relationships r
+        {inventory.CURRENT.format(t='r')} AND r.relation='PROVIDES_TOOL'
+        AND r.from_asset_id IN ({marks}) AND r.to_asset_id IN ({marks})""",
+        [account_id, *ids, account_id, *ids, *ids])
     sightings: dict[str, list] = {}
-    for aid, kind, digest, attributes in cur.fetchall():
-        sightings.setdefault(aid, []).append((kind, digest, json.loads(attributes)))
-    db.execute(cur, f"""SELECT r.from_asset_id,r.to_asset_id FROM ai_asset_relationships r
-        {inventory.CURRENT.format(t='r')} AND r.relation='PROVIDES_TOOL'""", [account_id])
-    provided = set(map(tuple, cur.fetchall()))
+    provided = set()
+    for aid, kind, digest, attributes, external_id in cur.fetchall():
+        if kind == "PROVIDES_TOOL":
+            provided.add((aid, digest))
+        else:
+            sightings.setdefault(aid, []).append((kind, digest, {**json.loads(attributes), "_external_id": external_id}))
 
     problems = []
     for kind, pin in models.pins(content):
@@ -60,52 +72,103 @@ def validate_against_inventory(conn, account_id: str, content: dict) -> list[str
         if not any((server, tool["asset_id"]) in provided for server in servers):
             problems.append(f"Tool {tool['asset_id']} is not provided by an approved MCP server")
         seen = sightings.get(tool["asset_id"], [])
+        inputs = [attrs.get("input_schema") for _, _, attrs in seen]
         for name in tool.get("parameters", {}):
-            if any(name not in ((attrs.get("input_schema") or {}).get("properties") or {}) for _, _, attrs in seen):
+            if any(not isinstance(schema, dict) or not isinstance(schema.get("properties"), dict)
+                   or name not in schema["properties"] for schema in inputs):
                 problems.append(f"Tool {tool['asset_id']} has no input parameter {name!r}")
+        if tool["resources"] and not any("resource" in rule for rule in tool["parameters"].values()):
+            problems.append(f"Tool {tool['asset_id']} lists resources but no parameter is bound to them; set "
+                            '{"resource": true} on the argument that names the resource, or remove the resources')
+        for resource in tool["resources"]:
+            if any(not isinstance(attrs.get("locator"), str) or not attrs["locator"]
+                   for _, _, attrs in sightings.get(resource, [])):
+                problems.append(f"Resource {resource} has no locator attribute in the inventory")
         risks = {attrs.get("risk") for _, _, attrs in seen}
         if tool["mode"] == "ALLOW" and not (risks and risks <= models.ALLOWABLE_RISKS):
             problems.append(f"Tool {tool['asset_id']} is not low/medium risk and must REQUIRE_APPROVAL")
-        elif tool["mode"] == "ALLOW" and attestation(conn, account_id, tool["asset_id"], tool["content_sha256"]) is None:
-            problems.append(f"Tool {tool['asset_id']} has no human attestation of its current contract "
-                            "and must REQUIRE_APPROVAL")
-    return problems
+        elif tool["mode"] == "ALLOW":
+            review = attestation(conn, account_id, tool["asset_id"], tool["content_sha256"])
+            classifications = {(attrs.get("classification_version"), attrs.get("capability")) for _, _, attrs in seen}
+            if not attestation_valid(review, classifications):
+                problems.append(f"Tool {tool['asset_id']} has no human attestation of its current contract "
+                                "and classification policy and must REQUIRE_APPROVAL")
+            elif ((review["disposition"] == "OVERRIDDEN" or "attestation_id" in tool)
+                  and tool.get("attestation_id") != review["attestation_id"]):
+                problems.append(f"Tool {tool['asset_id']} must pin its current attestation for ALLOW")
+    return problems, sightings, provided
 
 
 # --- tool attestations ---
 
 _ATTESTATION_FIELDS = ("attestation_id", "tool_asset_id", "tool_content_sha256", "capability",
-                       "suggested_capability", "classification_version", "evidence", "attested_by", "attested_at")
+                       "suggested_capability", "classification_version", "evidence", "attested_by", "attested_at",
+                       "disposition", "override_reason")
 
 
 def attestation(conn, account_id: str, tool_asset_id: str, content_sha256: str) -> dict | None:
     """Latest attestation of this exact tool contract, or None."""
     cur = conn.cursor()
     db.execute(cur, f"""SELECT {','.join(_ATTESTATION_FIELDS)} FROM ai_tool_attestations
-        WHERE account_id=? AND tool_asset_id=? AND tool_content_sha256=? ORDER BY attested_at DESC""",
+        WHERE account_id=? AND tool_asset_id=? AND tool_content_sha256=? ORDER BY attested_at DESC, attestation_id DESC LIMIT 1""",
         (account_id, tool_asset_id, content_sha256))
     row = cur.fetchone()
-    return dict(zip(_ATTESTATION_FIELDS, row)) if row else None
+    if not row:
+        return None
+    result = dict(zip(_ATTESTATION_FIELDS, row))
+    if result["disposition"] is None:
+        result["disposition"] = ("CONFIRMED" if result["capability"] == result["suggested_capability"]
+                                 else "OVERRIDDEN")
+    return result
 
 
-def attest_tool(conn, account_id: str, tool_asset_id: str, capability: str, evidence: str, actor_sub: str) -> str:
+def attestation_valid(review: dict | None, classifications: set[tuple]) -> bool:
+    return bool(review and classifications == {(mcp.CLASSIFICATION_VERSION, review["suggested_capability"])}
+                and review["classification_version"] == mcp.CLASSIFICATION_VERSION
+                and review["disposition"] != "DISPUTED"
+                and (review["disposition"] != "OVERRIDDEN" or review["override_reason"]))
+
+
+def attest_tool(conn, account_id: str, tool_asset_id: str, capability: str, evidence: str, actor_sub: str,
+                *, override_reason: str | None = None, disputed: bool = False) -> str:
     """Record that a person checked what a current tool does; a contract change needs a new one."""
     if capability not in {"READ", "WRITE"}:
         raise ValueError("Capability must be READ or WRITE; other tools stay REQUIRE_APPROVAL")
     if not (evidence or "").strip():
         raise ValueError("Attestation needs evidence (what was checked)")
     cur = conn.cursor()
+    if db._is_sqlite_now():
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+    else:
+        db.execute(cur, "SELECT pg_advisory_xact_lock(hashtextextended(?,0))",
+                   (f"tool-attestation:{account_id}:{tool_asset_id}",))
     db.execute(cur, f"""SELECT a.kind,a.content_sha256,a.attributes FROM ai_assets a
         {inventory.CURRENT.format(t='a')} AND a.asset_id=?""", (account_id, tool_asset_id))
     seen = cur.fetchall()
     if not seen or {row[0] for row in seen} != {"TOOL"} or len({row[1] for row in seen}) != 1:
         raise ValueError("Tool is not in the current inventory with one consistent contract")
-    attributes = json.loads(seen[0][2])
+    classifications = {(attrs.get("capability"), attrs.get("classification_version"))
+                       for _, _, raw in seen for attrs in (json.loads(raw),)}
+    if len(classifications) != 1:
+        raise ValueError("Current tool classifications are inconsistent")
+    suggested, version = classifications.pop()
+    if version != mcp.CLASSIFICATION_VERSION:
+        raise ValueError("Rediscover the tool under the current classification policy before attesting")
+    reason = (override_reason or "").strip()
+    disposition = "DISPUTED" if disputed else "CONFIRMED" if capability == suggested else "OVERRIDDEN"
+    if disposition != "CONFIRMED" and not reason:
+        raise ValueError("A classification override or dispute requires a reason")
+    previous = attestation(conn, account_id, tool_asset_id, seen[0][1])
+    recorded_at = _now()
+    if previous and previous["attested_at"] >= recorded_at:
+        prior_time = datetime.fromisoformat(previous["attested_at"])
+        recorded_at = (prior_time + timedelta(microseconds=1)).isoformat(timespec="microseconds")
     attestation_id = str(uuid.uuid4())
     db.execute(cur, f"""INSERT INTO ai_tool_attestations (account_id,{','.join(_ATTESTATION_FIELDS)})
-        VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (account_id, attestation_id, tool_asset_id, seen[0][1], capability, attributes.get("capability"),
-         attributes.get("classification_version"), evidence.strip(), actor_sub, _now()))
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (account_id, attestation_id, tool_asset_id, seen[0][1], capability, suggested,
+         version, evidence.strip(), actor_sub, recorded_at, disposition, reason or None))
     return attestation_id
 
 
@@ -201,9 +264,14 @@ def _transition(conn, account_id, blueprint_id, version, from_statuses, to_statu
 
 
 def _require_valid(conn, account_id, loaded):
-    problems = validate_against_inventory(conn, account_id, loaded["content"])
+    problems, sightings, _ = validated_inventory(conn, account_id, loaded["content"])
     if problems:
         raise ValueError("Blueprint does not match the current inventory: " + "; ".join(problems))
+    for tool in loaded["content"]["tools"]:
+        try:
+            models.input_validator(sightings[tool["asset_id"]][0][2].get("input_schema"))
+        except ValueError as exc:
+            raise ValueError(f"Tool {tool['asset_id']}: {exc}") from None
 
 
 def submit(conn, account_id: str, blueprint_id: str, version: int, actor_sub: str):
@@ -231,6 +299,14 @@ def approve(conn, account_id: str, blueprint_id: str, version: int, approver_sub
     if approver_sub in {row[0] for row in cur.fetchall()}:
         raise ValueError("Anyone who wrote or submitted this version cannot approve it")
     _require_valid(conn, account_id, loaded)
+    for tool in loaded["content"]["tools"]:
+        if tool["mode"] != "ALLOW" or "attestation_id" not in tool:
+            continue
+        db.execute(cur, """SELECT attested_by,disposition FROM ai_tool_attestations
+            WHERE account_id=? AND tool_asset_id=? AND attestation_id=?""",
+            (account_id, tool["asset_id"], tool["attestation_id"]))
+        if cur.fetchone() == (approver_sub, "OVERRIDDEN"):
+            raise ValueError("A different approver must review a classification override")
     current = published_version(conn, account_id, blueprint_id)
     if current is not None:
         _transition(conn, account_id, blueprint_id, current, {"PUBLISHED"}, "DEPRECATED",
@@ -291,15 +367,18 @@ def published_version(conn, account_id: str, blueprint_id: str) -> int | None:
     return row[0] if row else None
 
 
-def check_effective(conn, account_id: str, blueprint_id: str) -> dict:
+def check_effective(conn, account_id: str, blueprint_id: str, *, include_inventory=False) -> dict:
     """Whether the published version still matches the inventory it was approved against."""
     version = published_version(conn, account_id, blueprint_id)
     if version is None:
         return {"version": None, "effective": False, "problems": ["No published version"]}
     loaded = load_version(conn, account_id, blueprint_id, version)
-    problems = validate_against_inventory(conn, account_id, loaded["content"])
-    return {"version": version, "content_sha256": loaded["content_sha256"],
-            "effective": not problems, "problems": problems}
+    problems, sightings, provided = validated_inventory(conn, account_id, loaded["content"])
+    result = {"version": version, "content_sha256": loaded["content_sha256"],
+              "effective": not problems, "problems": problems}
+    if include_inventory:
+        result.update(sightings=sightings, provided=provided)
+    return result
 
 
 def compare_versions(conn, account_id: str, blueprint_id: str, before: int, after: int) -> dict:

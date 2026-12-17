@@ -23,8 +23,8 @@ const hash = (c: string) => c.repeat(64);
 const bpAssets = [
   { asset_id: hash("a"), kind: "AGENT", external_id: "ops-agent", content_sha256: hash("1"), attributes: {}, source_name: "platform" },
   { asset_id: hash("b"), kind: "MCP_SERVER", external_id: "files-mcp", content_sha256: hash("2"), attributes: {}, source_name: "files-mcp" },
-  { asset_id: hash("c"), kind: "TOOL", external_id: "files-mcp/read_file", content_sha256: hash("3"), attributes: { risk: "LOW" }, source_name: "files-mcp", attestation: { capability: "READ", attested_by: "dana" } },
-  { asset_id: hash("e"), kind: "TOOL", external_id: "files-mcp/list_files", content_sha256: hash("5"), attributes: { risk: "LOW" }, source_name: "files-mcp", attestation: null },
+  { asset_id: hash("c"), kind: "TOOL", external_id: "files-mcp/read_file", content_sha256: hash("3"), attributes: { risk: "LOW", capability: "READ" }, source_name: "files-mcp", attestation: { capability: "READ", disposition: "CONFIRMED", attested_by: "dana", valid_for_current_classification: true } },
+  { asset_id: hash("e"), kind: "TOOL", external_id: "files-mcp/list_files", content_sha256: hash("5"), attributes: { risk: "LOW", capability: "READ" }, source_name: "files-mcp", attestation: null },
   { asset_id: hash("d"), kind: "TOOL", external_id: "files-mcp/delete_record", content_sha256: hash("4"), attributes: { risk: "CRITICAL" }, source_name: "files-mcp" },
 ];
 const bpContent = { agent: { asset_id: hash("a"), content_sha256: hash("1") }, models: [], mcp_servers: [{ asset_id: hash("b"), content_sha256: hash("2") }], resources: [], tools: [{ asset_id: hash("c"), content_sha256: hash("3"), mode: "ALLOW", resources: [], parameters: { path: { pattern: "/srv/.*" } } }] };
@@ -55,7 +55,7 @@ async function authenticate(page: Page, role: keyof typeof roleGroups) {
     const method = request.method();
     const json = (data: unknown, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) });
 
-    if (path === "me") return json({ subject: `e2e|${role}`, display_name: `Test ${role}`, email: `${role}@example.test`, roles: roleGroups[role], permissions: role === "blueprint_author" ? ["ai_assets:read", "blueprints:read", "blueprints:write"] : role === "blueprint_approver" ? ["ai_assets:read", "blueprints:approve", "blueprints:read"] : role === "agent_admin" ? ["agents:manage", "agents:read", "ai_assets:read"] : [], account_scopes: ["123456789012"], scope_mode: "claim", reviewer_assignment_available: true, agent_ownerships: role === "staff" ? 1 : 0 });
+    if (path === "me") return json({ subject: `e2e|${role}`, display_name: `Test ${role}`, email: `${role}@example.test`, roles: roleGroups[role], permissions: role === "blueprint_author" ? ["ai_assets:read", "blueprints:read", "blueprints:write"] : role === "blueprint_approver" ? ["ai_assets:read", "blueprints:approve", "blueprints:read"] : role === "agent_admin" ? ["agents:manage", "agents:read", "ai_assets:read"] : [], account_scopes: ["123456789012"], scope_mode: "claim", reviewer_assignment_available: true, reviewer_assignment_mode: "directory", agent_ownerships: role === "staff" ? 1 : 0 });
     if (path === "ai-assets") return json({ account_id: "123456789012", assets: bpAssets });
     if (path === "blueprints" && method === "GET") return json({ blueprints: [{ blueprint_id: "BP-1", account_id: "123456789012", name: "ops", owner_sub: "alice", latest_version: 1, published_version: null }] });
     if (path === "blueprints" && method === "POST") { const body = request.postDataJSON(); return body.content.tools.length === 1 && body.content.tools[0].mode === "ALLOW" ? json({ blueprint_id: "BP-1", version: 1 }, 201) : json({ error: { message: "unexpected content" } }, 422); }
@@ -89,7 +89,12 @@ async function authenticate(page: Page, role: keyof typeof roleGroups) {
     if (path === "campaigns/CAMP-NEW/reviewers") return json({ reviewers: [{ reviewer_sub: "e2e|reviewer", assigned_at: "2026-11-02T10:00:00Z", assigned: 1, pending: 1, completed: 0 }] });
     if (path === "campaigns/CAMP-NEW/reviews") return json({ reviews: [{ review_id: "REV-1", status: "PENDING", assigned_reviewer_sub: "e2e|reviewer", due_at: null, exception_state: "NONE", principal: "Jordan Lee", grant_name: "BillingReadOnly", risk_level: "HIGH", account_id: "123456789012" }], limit: 25, offset: 0, total: 1, has_more: false });
     if (path === "campaigns/CAMP-NEW/events") return json({ events: [], limit: 25, offset: 0, total: 0, has_more: false });
-    if (path === "reviews/REV-1/assignment" && method === "POST") return json({ status: "assigned" });
+    if (/^campaigns\/[^/]+\/assignments$/.test(path) && method === "POST") {
+      const body = request.postDataJSON();
+      return json({ operation_id: "assignment-1", outcomes: body.review_ids.map((review_id: string) => ({
+        review_id, result: "assigned",
+      })) });
+    }
     if (path === "snapshots") return json({ snapshots: [{ snapshot_id: "SNAP-0", account_id: "123456789012", source_scope: "IAM_USER_POLICY", published_at: "2026-10-01T00:00:00Z", eligible_for_campaign: false, is_current_publication: false }, { snapshot_id: "SNAP-1", account_id: "123456789012", source_scope: "IAM_USER_POLICY", published_at: "2026-11-01T00:15:00Z", eligible_for_campaign: true, is_current_publication: true }], limit: 25, offset: 0, total: 2, has_more: false });
     if (path === "discovery-attempts") return json({ attempts: [{ attempt_id: "FAILED-1", account_id: "123456789012", source_scope: "IAM_USER_POLICY", started_at: "2026-11-02T00:00:00Z", collection: "FAILED", publication: "NOT_PUBLISHED", grant_count: null, coverage: null, errors: 1, details: { reason: "throttled" } }, { attempt_id: "SNAP-1", account_id: "123456789012", source_scope: "IAM_USER_POLICY", started_at: "2026-11-01T00:00:00Z", collected_at: "2026-11-01T00:10:00Z", collection: "SUCCEEDED", publication: "CURRENT_PUBLISHED", grant_count: 1, missing_document_count: 0, coverage: { complete_for_declared_scope: true } }], limit: 25, offset: 0, total: 2, has_more: false });
     if (path === "snapshots/SNAP-0/compare/SNAP-1") return json({ before: { published_at: "2026-10-01T00:00:00Z", manifest_sha256: "before-hash" }, after: { published_at: "2026-11-01T00:15:00Z", manifest_sha256: "after-hash" }, counts: { added: 0, removed: 0, changed: 1, unchanged: 0 }, changes: [{ kind: "CHANGED", grant_id: "GRANT-1", changed_fields: ["policy_sha256"], before: { principal_name: "Jordan Lee", grant_type: "GROUP_MANAGED", source_name: "FinanceReviewers", policy_name: "BillingReadOnly", policy_version: "v0", policy_sha256: "old-hash", observed_at: "2026-10-01T00:00:00Z" }, after: { principal_name: "Jordan Lee", grant_type: "GROUP_MANAGED", source_name: "FinanceReviewers", policy_name: "BillingReadOnly", policy_version: "v1", policy_sha256: "aabbccdd", observed_at: "2026-11-01T00:00:00Z" } }], limit: 25, offset: 0, total: 1, has_more: false });
@@ -149,9 +154,9 @@ test("campaign administrator checks a snapshot and creates a campaign", async ({
   await page.getByRole("checkbox", { name: "Select review REV-1" }).check();
   await page.getByLabel("Assign selected pending reviews to").fill("e2e|reviewer2");
   await page.getByRole("button", { name: "Assign selected (1)" }).click();
-  await expect(page.getByRole("dialog")).toContainText("Each review is updated separately");
+  await expect(page.getByRole("dialog")).toContainText("in one operation");
   await page.getByRole("button", { name: "Confirm change" }).click();
-  await expect(page.getByRole("status")).toContainText("1 review assigned");
+  await expect(page.getByRole("status")).toContainText("1 review processed");
 });
 
 test("remediation approver inspects blockers and records independent approval", async ({ page }) => {
@@ -226,7 +231,8 @@ test("blueprint author drafts from inventory and approver publishes", async ({ p
   await expect(page.getByRole("heading", { name: "Tool attestations" })).toBeVisible();
   await expectAccessible(page);
   await page.getByLabel("Evidence for files-mcp/list_files").fill("Read the server source; it only lists files.");
-  await page.getByRole("button", { name: "Attest read-only" }).click();
+  await page.getByRole("listitem").filter({ hasText: "files-mcp/list_files" })
+    .getByRole("button", { name: "Attest read-only" }).click();
   await expect(page.getByRole("status")).toContainText("Attested files-mcp/list_files as READ");
   await page.goto("/blueprints/BP-1");
   await expect(page.getByText("files-mcp/read_file")).toBeVisible();

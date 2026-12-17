@@ -4,6 +4,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 
+from common import policy_assessment
 from common.db import db
 
 
@@ -71,7 +72,7 @@ def _queue_filter_sql(
     due_before: str | None,
     account_scopes: list[str] | None,
 ):
-    risk_sql = "CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE gra.risk_level END"
+    risk_sql = f"CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END"
     clauses = [
         "cr.reviewer_sub=?",
         "(r.assigned_reviewer_sub IS NULL OR r.assigned_reviewer_sub=?)",
@@ -127,11 +128,11 @@ def queue(
         due_before=due_before,
         account_scopes=account_scopes,
     )
-    risk_sql = "CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE gra.risk_level END"
+    risk_sql = f"CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END"
     principal_sql = "LOWER(COALESCE(go.principal_name,u.user_name))"
     order_by = {
         "due_date": "CASE WHEN r.due_at IS NULL THEN 1 ELSE 0 END,r.due_at",
-        "risk": f"CASE {risk_sql} WHEN 'HIGH' THEN 0 WHEN 'MEDIUM' THEN 1 WHEN 'LOW' THEN 2 ELSE 3 END,CASE WHEN r.due_at IS NULL THEN 1 ELSE 0 END,r.due_at",
+        "risk": f"CASE {risk_sql} WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 3 ELSE 4 END,CASE WHEN r.due_at IS NULL THEN 1 ELSE 0 END,r.due_at",
         "principal": f"{principal_sql},CASE WHEN r.due_at IS NULL THEN 1 ELSE 0 END,r.due_at",
     }[sort_by]
     db.execute(
@@ -207,30 +208,27 @@ def queue_summary(conn, reviewer_sub: str, *, account_scopes: list[str] | None =
         elif "*" not in account_scopes:
             clauses.append("c.account_id IN (" + ",".join("?" for _ in account_scopes) + ")")
             values.extend(account_scopes)
-    risk_sql = "CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE gra.risk_level END"
+    risk_sql = f"CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END"
     db.execute(
         cur,
-        f"""SELECT r.status,{risk_sql},r.due_at FROM access_reviews r
+        f"""SELECT r.status,COUNT(*),
+            COUNT(CASE WHEN {risk_sql} IN ('HIGH','CRITICAL') THEN 1 END),
+            COUNT(CASE WHEN r.status='PENDING' AND r.due_at<? THEN 1 END)
+            FROM access_reviews r
             JOIN campaigns c ON c.campaign_id=r.campaign_id
             JOIN campaign_reviewers cr ON cr.campaign_id=r.campaign_id
             JOIN roles rol ON rol.role_id=r.role_id
             LEFT JOIN grant_risk_assessments gra
               ON gra.assessment_id=r.risk_assessment_id
-            WHERE {' AND '.join(clauses)}""",
-        values,
+            WHERE {' AND '.join(clauses)} GROUP BY r.status""",
+        [_stamp(), *values],
     )
-    rows = cur.fetchall()
-    now = _stamp()
-    result = {
-        "assigned": len(rows), "pending": 0, "approved": 0, "revoked": 0,
-        "high_risk": 0, "overdue": 0,
-    }
-    for status, risk_level, due_at in rows:
-        result[status.lower()] = result.get(status.lower(), 0) + 1
-        if risk_level == "HIGH":
-            result["high_risk"] += 1
-        if status == "PENDING" and due_at is not None and str(due_at) < now:
-            result["overdue"] += 1
+    result = {"assigned": 0, "pending": 0, "approved": 0, "revoked": 0, "high_risk": 0, "overdue": 0}
+    for status, total, high_risk, overdue in cur.fetchall():
+        result["assigned"] += total
+        result[status.lower()] = total
+        result["high_risk"] += high_risk
+        result["overdue"] += overdue
     return result
 
 
@@ -301,7 +299,7 @@ def events(conn, campaign_id: str, *, limit: int = 100, offset: int = 0):
     return combined[offset:offset + limit]
 
 
-def assign_review(conn, review_id: str, reviewer_sub: str, actor_sub: str):
+def assign_review(conn, review_id: str, reviewer_sub: str, actor_sub: str, *, operation_id: str | None = None):
     review = review_workflow(conn, review_id)
     if not review:
         return "not_found"
@@ -334,6 +332,7 @@ def assign_review(conn, review_id: str, reviewer_sub: str, actor_sub: str):
         conn, campaign_id,
         "REVIEW_REASSIGNED" if previous else "REVIEW_ASSIGNED",
         actor_sub, review_id=review_id, previous=previous, new=reviewer_sub,
+        details={"operation_id": operation_id} if operation_id else None,
     )
     return "assigned"
 

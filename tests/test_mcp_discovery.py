@@ -1,6 +1,7 @@
 """M2 MCP discovery: protocol client, classification, schema-change tracking."""
 
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -201,6 +202,40 @@ def test_destination_checks_stop_ssrf(monkeypatch):
         mcp.http_rpc("https://mcp.example.com/mcp", "secret")
 
 
+def test_dual_stack_dns_answers_are_accepted(monkeypatch):
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "mcp.example.com")
+    _resolves_to(monkeypatch, "2606:2800:220:1::1", "93.184.216.34")
+    assert mcp.resolve_destination("https://mcp.example.com/mcp")[1] == "93.184.216.34"
+    _resolves_to(monkeypatch, "fd00::1", "93.184.216.34")
+    with pytest.raises(ValueError, match="private, loopback"):
+        mcp.resolve_destination("https://mcp.example.com/mcp")
+
+
+def test_private_network_exception_is_loopback_in_development_only(local_dev, monkeypatch):
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "mcp.example.com,localhost,10.0.0.5")
+    for address in ("10.0.0.5", "169.254.169.254", "127.0.0.1"):
+        _resolves_to(monkeypatch, address)
+        with pytest.raises(ValueError, match="private, loopback"):
+            mcp.resolve_destination("https://mcp.example.com/mcp")
+    with pytest.raises(ValueError, match="private, loopback"):
+        mcp.resolve_destination("https://10.0.0.5/mcp")
+    _resolves_to(monkeypatch, "10.0.0.5")  # localhost must really be this machine
+    with pytest.raises(ValueError, match="private, loopback"):
+        mcp.resolve_destination("http://localhost/mcp")
+    _resolves_to(monkeypatch, "127.0.0.1", "::1")
+    assert mcp.resolve_destination("http://localhost/mcp")[1] == "127.0.0.1"
+    for environment in ("production", "staging"):
+        monkeypatch.setenv("APP_ENV", environment)
+        for scheme in ("http", "https"):
+            with pytest.raises(ValueError, match="MCP_ALLOW_PRIVATE_NETWORK"):
+                mcp.resolve_destination(f"{scheme}://localhost/mcp")
+    monkeypatch.delenv("APP_ENV")
+    with pytest.raises(ValueError, match="https"):
+        mcp.resolve_destination("http://localhost/mcp")
+    with pytest.raises(ValueError, match="private, loopback"):
+        mcp.resolve_destination("https://localhost/mcp")
+
+
 def test_dns_answer_change_cannot_move_an_operation(local_dev, fake_server, monkeypatch):
     port = int(fake_server.rsplit(":", 1)[1].split("/")[0])
     monkeypatch.setenv("MCP_ALLOWED_HOSTS", "localhost")
@@ -228,6 +263,7 @@ def test_refuses_redirects(local_dev):
             pass
 
         def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
             self.send_response(302)
             self.send_header("Location", "https://elsewhere.example/mcp")
             self.end_headers()
@@ -240,3 +276,24 @@ def test_refuses_redirects(local_dev):
             rpc("initialize")
     finally:
         server.shutdown()
+
+
+def test_connection_falls_back_before_sending_any_rpc(local_dev, fake_server, monkeypatch):
+    port = int(fake_server.rsplit(":", 1)[1].split("/")[0])
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "localhost")
+    _resolves_to(monkeypatch, "127.0.0.1", "::1")
+    connect = socket.create_connection
+    used = []
+
+    def connection(address, timeout):
+        host, port = address
+        used.append(host)
+        if host == "127.0.0.1":
+            raise ConnectionRefusedError("simulated unavailable first address")
+        # The fixture listens on IPv4; simulate an established IPv6 connection.
+        return connect(("127.0.0.1", port), timeout)
+
+    monkeypatch.setattr(socket, "create_connection", connection)
+    mcp.list_tools(mcp.http_rpc(f"http://localhost:{port}/mcp"))
+    assert used[0] == "127.0.0.1"
+    assert all(host == "::1" for host in used[1:])

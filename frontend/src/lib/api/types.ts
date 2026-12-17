@@ -27,7 +27,7 @@ export type ReviewQueueItem = {
   grant_name: string;
   grant_type: string | null;
   source_name: string | null;
-  risk_level: "LOW" | "MEDIUM" | "HIGH" | "UNKNOWN";
+  risk_level: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | "UNKNOWN";
 };
 
 export type ReviewQueueResponse = {

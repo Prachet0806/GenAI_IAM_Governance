@@ -28,7 +28,7 @@ def abstain(bundle: dict) -> dict:
     claim = _claim(bundle, "AUTHORIZATION_NOT_EVALUATED")
     return {
         "status": "ABSTAINED", "intent": "UNSUPPORTED", "answer": UNSUPPORTED,
-        "limitations": LIMITATION, "claims": [claim],
+        "limitations": LIMITATION, "effective_access_evaluated": False, "claims": [claim],
         "evidence": {
             "retrieved": [bundle["binding"]["snapshot_id"], bundle["binding"]["observation_id"], claim["evidence_id"]],
             "considered": [claim["evidence_id"]], "cited": [claim["evidence_id"]],

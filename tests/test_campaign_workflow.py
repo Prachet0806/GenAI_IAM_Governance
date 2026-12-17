@@ -17,14 +17,16 @@ from common import auth, repo, workflow
 from common.db import db
 from reports.export_audit import export_audit_report
 from scripts import migrate
+from tests.test_migrations import postgres_schema  # noqa: F401
 
 
-def _setup(tmp_path, monkeypatch):
+def _setup(tmp_path, monkeypatch, *, postgres=False):
     path = tmp_path / "workflow.db"
-    monkeypatch.setenv("DB_URL", f"sqlite:///{path}")
+    if not postgres:
+        monkeypatch.setenv("DB_URL", f"sqlite:///{path}")
     monkeypatch.setenv("REVIEWER_GROUP", "reviewers")
     monkeypatch.setenv("CAMPAIGN_ADMIN_GROUP", "campaign-admins")
-    migrate.apply_sqlite()
+    (migrate.apply_postgres if postgres else migrate.apply_sqlite)()
     with db.get_connection() as conn:
         repo.insert_user(conn, "U1", "alice", "arn:aws:iam::123:user/alice", "2026-01-01T00:00:00+00:00")
         for index in (1, 2):
@@ -372,3 +374,81 @@ def test_empty_export_is_a_conflict_not_an_outage(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     response = _request(client, "POST", "/exports", "admin", {})
     assert response.status_code == 409, response.text
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+def test_bulk_assignment_is_atomic_and_correlates_events(tmp_path, monkeypatch, request, backend):
+    if backend == "postgres":
+        request.getfixturevalue("postgres_schema")
+    client, _ = _setup(tmp_path, monkeypatch, postgres=backend == "postgres")
+    with db.get_connection() as conn:
+        repo.insert_role(conn, "R3", "Policy3", "HIGH")
+        repo.create_review(conn, "Z-FINAL", "C1", "U1", "R3", "2026-01-01T00:00:00+00:00")
+        db.execute(conn.cursor(), "UPDATE access_reviews SET status='APPROVED' WHERE review_id='Z-FINAL'")
+    path = "/campaigns/C1/assignments"
+    body = {"reviewer_sub": "bob", "review_ids": ["REV1", "Z-FINAL"]}
+    assert _request(client, "POST", path, "admin", body).status_code == 409
+    assert _request(client, "POST", path, "admin", {**body, "review_ids": ["REV1", "REV2"]}).status_code == 404
+    with db.get_connection() as conn:
+        assert workflow.review_workflow(conn, "REV1")["assigned_reviewer_sub"] is None
+        assert not workflow.events(conn, "C1")
+    body["review_ids"] = ["REV1"]
+    response = _request(client, "POST", path, "admin", body)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["outcomes"] == [{"review_id": "REV1", "result": "assigned"}]
+    with db.get_connection() as conn:
+        events = workflow.events(conn, "C1")
+        assert [event["event_type"] for event in events] == ["REVIEW_ASSIGNED"]
+        assert events[0]["details"]["operation_id"] == result["operation_id"]
+        cursor = conn.cursor()
+        db.execute(cursor, "SELECT id,details FROM audit_logs WHERE action='campaign_bulk_assignment'")
+        logs = cursor.fetchall()
+        assert [record[0] for record in logs] == [result["operation_id"]]
+        details = logs[0][1]
+        if isinstance(details, str):
+            details = json.loads(details)
+        assert details["outcomes"] == result["outcomes"]
+
+
+def test_shared_reviewer_directory_checks_identity_membership_and_scope(tmp_path, monkeypatch):
+    client, _ = _setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("APP_ENV", "staging")
+    account = "123456789012"
+    monkeypatch.setenv("OIDC_ACCOUNT_SCOPE_CLAIM", "accounts")
+    monkeypatch.setenv("OIDC_ISSUER", "https://idp.example")
+    monkeypatch.setenv("OIDC_REVIEWER_DIRECTORY_URL", "https://directory.example/reviewers")
+    monkeypatch.setenv("OIDC_REVIEWER_DIRECTORY_TOKEN", "test-service-token")
+    monkeypatch.setattr(auth, "verify_access_token", lambda token: {
+        "sub": token, "groups": ["campaign-admins"], "accounts": [account],
+    })
+    with db.get_connection() as conn:
+        db.execute(conn.cursor(), "UPDATE campaigns SET account_id=? WHERE campaign_id='C1'", (account,))
+    entry = {"sub": "dave", "iss": "https://idp.example", "active": True, "groups": ["reviewers"],
+             "accounts": [account]}
+
+    def lookup(method, url, **kwargs):
+        from io import BytesIO
+
+        import urllib3
+        assert method == "POST" and url == "https://directory.example/reviewers"
+        assert json.loads(kwargs["body"]) == {"sub": "dave", "account_id": account}
+        assert kwargs["redirect"] is False
+        return urllib3.response.HTTPResponse(body=BytesIO(json.dumps(entry).encode()), status=200, preload_content=False)
+
+    monkeypatch.setattr(auth._directory_http, "request", lookup)
+    path = "/campaigns/C1/reviewers"
+    for field, value in (("sub", "other"), ("iss", "https://other.example"), ("active", False),
+                         ("groups", ["users"]), ("accounts", ["999999999999"])):
+        prior = entry[field]
+        entry[field] = value
+        assert _request(client, "POST", path, "admin", {"reviewer_sub": "dave"}).status_code == 403
+        entry[field] = prior
+    assert _request(client, "POST", path, "admin", {"reviewer_sub": "dave"}).status_code == 201
+
+
+def test_misconfigured_directory_does_not_fall_back_to_manual_entry(monkeypatch):
+    monkeypatch.setenv("OIDC_REVIEWER_DIRECTORY_URL", "https://[invalid")
+    assert auth.reviewer_assignment_mode() == "unavailable"
+    with pytest.raises(auth.ReviewerDirectoryUnavailable):
+        auth.require_verified_reviewer_assignment("reviewer", "123456789012")

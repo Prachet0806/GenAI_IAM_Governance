@@ -555,6 +555,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/campaigns/{campaign_id}/assignments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Set Bulk Review Assignment */
+        post: operations["set_bulk_review_assignment_campaigns__campaign_id__assignments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/campaigns/{campaign_id}/deadline": {
         parameters: {
             query?: never;
@@ -1240,6 +1257,13 @@ export interface components {
             /** Owner Sub */
             owner_sub: string;
         };
+        /** BulkReviewerAssignmentRequest */
+        BulkReviewerAssignmentRequest: {
+            /** Review Ids */
+            review_ids: string[];
+            /** Reviewer Sub */
+            reviewer_sub: string;
+        };
         /** CampaignCreateRequest */
         CampaignCreateRequest: {
             /** Due At */
@@ -1361,8 +1385,15 @@ export interface components {
              * @enum {string}
              */
             capability: "READ" | "WRITE";
+            /**
+             * Disputed
+             * @default false
+             */
+            disputed: boolean;
             /** Evidence */
             evidence: string;
+            /** Override Reason */
+            override_reason?: string | null;
         };
         /** ValidationError */
         ValidationError: {
@@ -2569,6 +2600,41 @@ export interface operations {
             };
         };
     };
+    set_bulk_review_assignment_campaigns__campaign_id__assignments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                campaign_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkReviewerAssignmentRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     set_campaign_deadline_campaigns__campaign_id__deadline_post: {
         parameters: {
             query?: never;
@@ -3217,7 +3283,7 @@ export interface operations {
                 limit?: number;
                 offset?: number;
                 status?: "ALL" | "PENDING" | "APPROVED" | "REVOKED";
-                risk_level?: ("LOW" | "MEDIUM" | "HIGH" | "UNKNOWN") | null;
+                risk_level?: ("LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | "UNKNOWN") | null;
                 sort_by?: "due_date" | "risk" | "principal";
                 campaign_id?: string | null;
                 account_id?: string | null;

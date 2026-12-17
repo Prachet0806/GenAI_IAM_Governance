@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 
 from common import config, evidence, evidence_manifest, repo, snapshot_history, workflow
+from common import policy_assessment
 from common.db import db
 
 
@@ -75,24 +76,25 @@ def campaign_reviewers(conn, campaign_id: str):
 
 def campaign_progress(conn, campaign_id: str):
     cur = conn.cursor()
-    db.execute(cur, """SELECT r.status,
-        CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE gra.risk_level END,
-        r.due_at,r.exception_state FROM access_reviews r
-        JOIN roles rol ON rol.role_id=r.role_id
-        LEFT JOIN grant_risk_assessments gra ON gra.assessment_id=r.risk_assessment_id
-        WHERE r.campaign_id=?""", (campaign_id,))
-    rows = cur.fetchall()
     now = datetime.now(timezone.utc).isoformat()
-    result = {"total": len(rows), "pending": 0, "approved": 0, "revoked": 0,
-              "high_risk": 0, "medium_risk": 0, "low_risk": 0,
+    db.execute(cur, f"""SELECT status, severity, COUNT(*) AS total,
+        COUNT(CASE WHEN status='PENDING' AND due_at<? THEN 1 END) AS overdue,
+        COUNT(CASE WHEN exception_state='OPEN' THEN 1 END) AS exceptions
+        FROM (SELECT r.status,
+            CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END AS severity,
+            r.due_at,r.exception_state FROM access_reviews r
+            JOIN roles rol ON rol.role_id=r.role_id
+            LEFT JOIN grant_risk_assessments gra ON gra.assessment_id=r.risk_assessment_id
+            WHERE r.campaign_id=?) AS scoped GROUP BY status,severity""", (now, campaign_id))
+    result = {"total": 0, "pending": 0, "approved": 0, "revoked": 0,
+              "critical_risk": 0, "high_risk": 0, "medium_risk": 0, "low_risk": 0,
               "unknown_risk": 0, "overdue": 0, "open_exceptions": 0}
-    for status, risk, due, exception in rows:
-        result[status.lower()] += 1
-        result[f"{(risk or 'UNKNOWN').lower()}_risk"] += 1
-        if status == "PENDING" and due and str(due) < now:
-            result["overdue"] += 1
-        if exception == "OPEN":
-            result["open_exceptions"] += 1
+    for status, risk, total, overdue, exceptions in cur.fetchall():
+        result["total"] += total
+        result[status.lower()] += total
+        result[f"{(risk or 'UNKNOWN').lower()}_risk"] += total
+        result["overdue"] += overdue
+        result["open_exceptions"] += exceptions
     result["completed"] = result["approved"] + result["revoked"]
     result["completion_percent"] = round(100 * result["completed"] / result["total"], 1) if result["total"] else 0
     result["reviewers"] = campaign_reviewers(conn, campaign_id)
@@ -110,7 +112,7 @@ def campaign_reviews(conn, campaign_id: str, *, limit=100, offset=0, status=None
     query = f"""SELECT r.review_id,r.status,r.assigned_reviewer_sub,r.due_at,
         r.exception_state,r.user_id,r.role_id,
         COALESCE(go.principal_name,u.user_name),COALESCE(go.policy_name,rol.role_name),
-        CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE gra.risk_level END,
+        CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END,
         r.snapshot_id,ps.account_id
         FROM access_reviews r JOIN users u ON u.user_id=r.user_id
         JOIN roles rol ON rol.role_id=r.role_id
@@ -256,7 +258,7 @@ def audit_review_evidence(
                    go.observed_at,go.evidence_status,go.missing_reason,
                    go.policy_version,go.policy_sha256,ps.published_at,ps.coverage,
                    CASE WHEN r.observation_id IS NULL THEN rol.risk_level
-                        ELSE gra.risk_level END,
+                        ELSE {policy_assessment.severity_sql()} END,
                    CASE WHEN r.observation_id IS NULL THEN ra.rule_version
                         ELSE pra.rule_version END
             FROM access_reviews r JOIN campaigns c ON c.campaign_id=r.campaign_id
@@ -317,11 +319,11 @@ def audit_review_evidence(
 
 def remediation_eligibility(conn, review_id: str, approver_sub: str):
     cur = conn.cursor()
-    db.execute(cur, """SELECT r.status,r.reviewer_sub,r.snapshot_id,r.grant_id,
+    db.execute(cur, f"""SELECT r.status,r.reviewer_sub,r.snapshot_id,r.grant_id,
         r.observation_id,r.risk_assessment_id,r.campaign_id,
         CASE WHEN r.observation_id IS NULL THEN u.user_name ELSE go.principal_name END,
         CASE WHEN r.observation_id IS NULL THEN rol.role_name ELSE go.policy_name END,
-        CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE gra.risk_level END,
+        CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END,
         c.account_id,c.source_scope,c.name,r.reviewer_comment
         FROM access_reviews r JOIN campaigns c ON c.campaign_id=r.campaign_id
         JOIN users u ON u.user_id=r.user_id JOIN roles rol ON rol.role_id=r.role_id

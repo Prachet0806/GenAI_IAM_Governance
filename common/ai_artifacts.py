@@ -46,7 +46,7 @@ def _redact(value, sensitive: list[str]):
 def build_context(conn, review_id: str, *, pseudonym_key: str | None = None):
     row = repo.fetch_review_ai_context(conn, review_id)
     binding = repo.review_evidence_binding(conn, review_id)
-    if not row or not binding or row[1] != "PENDING" or row[6] != "HIGH":
+    if not row or not binding or row[1] != "PENDING" or row[6] not in {"HIGH", "CRITICAL", "UNKNOWN"}:
         return None
     subject_ref = (
         hmac.new(pseudonym_key.encode("utf-8"), str(row[2]).encode("utf-8"), hashlib.sha256).hexdigest()[:20]
@@ -279,10 +279,15 @@ def validate_output(value, allowed_ids: list[str]):
 
 
 def fallback_output(context: dict):
+    severity = context.get("risk_level")
+    if severity in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+        summary = f"The observed policy has {severity.lower()} severity under the cited policy-pattern rules."
+    else:
+        summary = "The cited policy-pattern assessment could not determine a severity."
     return validate_output({
-        "summary": "Rule-based assessment flagged this grant path as high risk; inspect the cited assessment.",
+        "summary": summary,
         "citations": [context["risk_assessment_id"]],
-        "limitations": "Deterministic fallback; model explanation unavailable.",
+        "limitations": "Rule-based fallback. Effective access was not evaluated.",
     }, context["allowed_evidence_ids"])
 
 
@@ -410,6 +415,11 @@ def _resolved_citations(binding: dict, ids: list[str]):
 
 
 def projection(conn, review_id: str):
+    """Attach the authorization scope to every explanation status and source."""
+    return {**_projection(conn, review_id), "effective_access_evaluated": False}
+
+
+def _projection(conn, review_id: str):
     cur = conn.cursor()
     db.execute(
         cur,

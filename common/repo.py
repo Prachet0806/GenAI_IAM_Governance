@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from common import config, evidence
+from common import policy_assessment
 from common.db import db
 
 REMEDIATION_ACTIONS = {
@@ -17,6 +18,10 @@ REMEDIATION_EVENT_SEQUENCE = {
     "ALREADY_ABSENT": 2, "ACTION_REQUESTED": 2,
     "ACTION_VERIFIED": 3, "RECONCILIATION_REQUIRED": 3, "ABORTED": 3,
 }
+
+
+class RemediationLeaseLost(RuntimeError):
+    """A worker can no longer write results for this lease."""
 
 
 # Users / roles / user_roles
@@ -674,8 +679,8 @@ def list_assessed_grants(conn, snapshot_id: str, rule_version: str):
     cur = conn.cursor()
     db.execute(
         cur,
-        """SELECT gp.principal_id,gp.policy_id,go.grant_id,go.observation_id,
-        gra.assessment_id,gra.risk_level
+        f"""SELECT gp.principal_id,gp.policy_id,go.grant_id,go.observation_id,
+        gra.assessment_id,{policy_assessment.severity_sql()}
         FROM grant_observations go
         JOIN grant_paths gp ON gp.grant_id=go.grant_id
         JOIN grant_risk_assessments gra ON gra.observation_id=go.observation_id
@@ -753,7 +758,7 @@ def review_evidence_binding(conn, review_id: str):
         go.source_name,go.observed_at,cr.collected_at
         FROM access_reviews r
         JOIN grant_paths gp ON gp.grant_id=r.grant_id
-        JOIN published_snapshots ps ON ps.snapshot_id=r.snapshot_id
+        JOIN published_snapshots ps ON ps.snapshot_id=r.snapshot_id AND ps.account_id=gp.account_id
         LEFT JOIN collection_receipts cr ON cr.run_id=r.snapshot_id
         JOIN grant_observations go ON go.observation_id=r.observation_id
             AND go.grant_id=r.grant_id AND go.snapshot_id=r.snapshot_id
@@ -764,7 +769,7 @@ def review_evidence_binding(conn, review_id: str):
             AND pra.policy_id=gp.policy_id
             AND pra.policy_sha256=go.policy_sha256
         JOIN campaigns c ON c.campaign_id=r.campaign_id
-            AND c.snapshot_id=r.snapshot_id
+            AND c.snapshot_id=r.snapshot_id AND c.account_id=gp.account_id
         WHERE r.review_id=? AND r.user_id=gp.principal_id
           AND r.role_id=gp.policy_id""",
         (review_id,),
@@ -1128,7 +1133,7 @@ def record_remediation_action_event(
          fencing_token, evidence.canonical_json(evidence_data), now,
          review_id, claim_token, fencing_token, now))
     if cur.rowcount != 1:
-        raise RuntimeError("Remediation action event requires the current worker lease")
+        raise RemediationLeaseLost("Remediation action event requires the current worker lease")
     return event_id
 
 
@@ -1512,17 +1517,17 @@ def list_high_risk_reviews_missing_ai(
     cur = conn.cursor()
     db.execute(
         cur,
-        """
+        f"""
         SELECT r.review_id, r.user_id, r.role_id,
         CASE WHEN r.grant_id IS NULL THEN u.user_name ELSE go.principal_name END,
         CASE WHEN r.grant_id IS NULL THEN rol.role_name ELSE go.policy_name END,
-        CASE WHEN r.grant_id IS NULL THEN rol.risk_level ELSE gra.risk_level END
+        CASE WHEN r.grant_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END
         FROM access_reviews r
         JOIN users u ON r.user_id = u.user_id
         JOIN roles rol ON r.role_id = rol.role_id
         LEFT JOIN grant_observations go ON go.observation_id=r.observation_id
         LEFT JOIN grant_risk_assessments gra ON gra.assessment_id=r.risk_assessment_id
-        WHERE gra.risk_level='HIGH' AND r.status='PENDING'
+        WHERE {policy_assessment.severity_sql()} IN ('HIGH','CRITICAL','UNKNOWN') AND r.status='PENDING'
           AND r.snapshot_id IS NOT NULL
           AND NOT EXISTS (
               SELECT 1 FROM ai_artifacts a WHERE a.review_id=r.review_id
@@ -1539,11 +1544,11 @@ def fetch_review_context(
     cur = conn.cursor()
     db.execute(
         cur,
-        """
+        f"""
         SELECT r.review_id, r.user_id, r.role_id,
         CASE WHEN r.observation_id IS NULL THEN u.user_name ELSE go.principal_name END,
         CASE WHEN r.observation_id IS NULL THEN rol.role_name ELSE go.policy_name END,
-        CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE gra.risk_level END
+        CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END
         FROM access_reviews r
         JOIN users u ON r.user_id = u.user_id
         JOIN roles rol ON r.role_id = rol.role_id
@@ -1560,10 +1565,10 @@ def fetch_review_ai_context(conn, review_id: str):
     cur = conn.cursor()
     db.execute(
         cur,
-        """SELECT r.review_id,r.status,r.user_id,r.role_id,
+        f"""SELECT r.review_id,r.status,r.user_id,r.role_id,
         CASE WHEN r.observation_id IS NULL THEN u.user_name ELSE go.principal_name END,
         CASE WHEN r.observation_id IS NULL THEN rol.role_name ELSE go.policy_name END,
-        CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE gra.risk_level END,
+        CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END,
         CASE WHEN r.observation_id IS NULL THEN rol.policy_document ELSE go.policy_document END,
         CASE WHEN r.observation_id IS NULL THEN ra.reason ELSE pra.reason END,
         CASE WHEN r.observation_id IS NULL THEN ra.evidence ELSE pra.evidence END,
@@ -1768,7 +1773,7 @@ def fetch_reviews_for_export(conn, *, campaign_id: str | None = None,
             r.campaign_id,
             CASE WHEN r.observation_id IS NULL THEN u.user_name ELSE go.principal_name END,
             CASE WHEN r.observation_id IS NULL THEN rol.role_name ELSE go.policy_name END,
-            CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE gra.risk_level END,
+            CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END,
             r.status,
             r.reviewer_comment,
             NULL AS ai_summary,

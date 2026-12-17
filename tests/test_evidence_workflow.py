@@ -929,3 +929,47 @@ def test_demo_origin_cannot_satisfy_live_approval(sqlite_evidence_db, monkeypatc
             review_service.RemediationApprovalRequest(decision="APPROVED", reason="Independent approval"),
         )
     assert exc.value.status_code == 409
+
+
+def test_review_manifest_rejects_substituted_or_incomplete_evidence(sqlite_evidence_db):
+    from copy import deepcopy
+
+    snapshot, _ = _publish(policies=_policies()[:1])
+    evaluate_risk(None, None)
+    campaign = generate_campaign({"account_id": ACCOUNT_A}, None)
+    with db.get_connection() as conn:
+        review = conn.execute("SELECT review_id FROM access_reviews WHERE campaign_id=?",
+                              (campaign["campaign_id"],)).fetchone()[0]
+        source = evidence_manifest.source_manifest(conn, snapshot)
+        pinned = evidence_manifest.review_manifest(conn, review, source=source)
+
+        for field in ("snapshot_id", "grant_id", "policy_version", "policy_sha256", "rule_version"):
+            changed = {**pinned["manifest"], field: "changed"}
+            assert evidence_manifest.canonical_hash(changed) != pinned["sha256"]
+
+        for field, value in (("grant_id", "changed"), ("policy_sha256", "changed"),
+                             ("policy_version", "changed"), ("observed_at", "2026-01-01T00:00:00Z"),
+                             ("source_id", "changed"), ("attachment_id", "changed"), ("evidence_status", "MISSING")):
+            changed = deepcopy(source["manifest"])
+            changed["snapshots"][0]["evidence"][0][field] = value
+            digest = evidence_manifest.canonical_hash(changed)
+            assert digest != source["sha256"]
+            with pytest.raises(ValueError, match="published snapshot"):
+                evidence_manifest.review_manifest(conn, review, source={"manifest": changed, "sha256": digest})
+
+        for field, value in (("snapshot_id", "substitute"), ("coverage", {}), ("evidence", [])):
+            changed = deepcopy(source["manifest"])
+            changed["snapshots"][0][field] = value
+            digest = evidence_manifest.canonical_hash(changed)
+            assert digest != source["sha256"]
+            with pytest.raises(ValueError, match="published snapshot"):
+                evidence_manifest.review_manifest(conn, review, source={"manifest": changed, "sha256": digest})
+
+        changed = {**source["manifest"], "account_id": ACCOUNT_B}
+        with pytest.raises(ValueError, match="published snapshot"):
+            evidence_manifest.review_manifest(conn, review, source={
+                "manifest": changed, "sha256": evidence_manifest.canonical_hash(changed),
+            })
+    other_snapshot, _ = _publish(policies=_policies(WRITE_POLICY)[:1])
+    with db.get_connection() as conn, pytest.raises(ValueError, match="published snapshot"):
+        evidence_manifest.review_manifest(conn, review, source=evidence_manifest.source_manifest(conn, other_snapshot))

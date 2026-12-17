@@ -2,10 +2,10 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ApiError, apiFetch } from "@/lib/api/client";
-import { ConfirmDialog, displayDate, EmptyState, MetricCard, Pagination, pretty, StatusBadge } from "./workspace-ui";
+import { apiFetch, toApiError } from "@/lib/api/client";
+import { ApiErrorNotice, ConfirmDialog, displayDate, EmptyState, MetricCard, Pagination, pretty, StatusBadge } from "./workspace-ui";
 
 type Row = Record<string, unknown>;
 type List = { [key: string]: unknown; total?: number; limit?: number; offset?: number; has_more?: boolean; next_offset?: number | null };
@@ -19,10 +19,32 @@ function useData<T>(key: string, path: string, enabled = true) {
 
 function ErrorBox({ error }: { error: unknown }) {
   if (!error) return null;
-  const message = error instanceof ApiError && error.status === 403
-    ? "Your account does not have access to this workspace or data."
-    : error instanceof Error ? error.message : "The request could not be completed.";
-  return <div className="error" role="alert">{message}{error instanceof ApiError && error.status === 401 && <> <Link className="row-link" href="/login">Sign in again</Link></>}</div>;
+  return <ApiErrorNotice error={error} />;
+}
+
+function ActionNotice({ message, pending }: { message: string | Error; pending: boolean }) {
+  if (pending) return <div role="status" className="loading">Saving changes…</div>;
+  if (message instanceof Error) return <ApiErrorNotice error={message} />;
+  return message ? <div className="notice" role="status">{message}</div> : null;
+}
+
+function useWorkspaceMutation() {
+  const running = useRef(false);
+  const [saving, setSaving] = useState(false);
+
+  async function save<T>(operation: () => Promise<T>) {
+    if (running.current) return;
+    running.current = true;
+    setSaving(true);
+    try {
+      return await operation();
+    } finally {
+      running.current = false;
+      setSaving(false);
+    }
+  }
+
+  return { save, saving };
 }
 
 function Heading({ eyebrow, heading, subtitle, action }: { eyebrow: string; heading: string; subtitle: string; action?: React.ReactNode }) {
@@ -46,7 +68,8 @@ function Timeline({ rows, empty, linkReviews = false, auditLinks = false }: { ro
 export function CampaignWorkspace({ campaignId }: { campaignId?: string }) {
   const router = useRouter();
   const qc = useQueryClient();
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState<string | Error>("");
+  const { save, saving } = useWorkspaceMutation();
   const [snapshot, setSnapshot] = useState("");
   const [readiness, setReadiness] = useState<Row | null>(null);
   const [name, setName] = useState("");
@@ -76,6 +99,7 @@ export function CampaignWorkspace({ campaignId }: { campaignId?: string }) {
   const campaign = useData<Row>("campaign", `campaigns/${campaignId ?? ""}`, Boolean(campaignId));
   const identity = useData<Row>("assignment-capability", "me", Boolean(campaignId));
   const assignmentAvailable = Boolean(identity.data?.reviewer_assignment_available);
+  const assignmentMode = identity.data?.reviewer_assignment_mode;
   const progress = useData<Row>("progress", `campaigns/${campaignId}/progress`, Boolean(campaignId));
   const assignments = useData<List>("campaign-reviewers", `campaigns/${campaignId}/reviewers`, Boolean(campaignId));
   const reviews = useData<List>("campaign-reviews", `campaigns/${campaignId}/reviews?limit=${PAGE_SIZE}&offset=${reviewOffset}${reviewStatus ? `&status=${reviewStatus}` : ""}`, Boolean(campaignId));
@@ -85,7 +109,7 @@ export function CampaignWorkspace({ campaignId }: { campaignId?: string }) {
   const readinessCoverage = readiness?.coverage as Row | undefined;
   const attemptRows = (attempts.data?.attempts as Row[] | undefined) ?? [];
   const comparisonRows = (comparison.data?.changes as Row[] | undefined) ?? [];
-  const run = async (path: string, method: string, body?: Row) => {
+  const run = (path: string, method: string, body?: Row) => save(async () => {
     setMessage("");
     try {
       const result = await apiFetch<Row>(path, { method, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -93,15 +117,20 @@ export function CampaignWorkspace({ campaignId }: { campaignId?: string }) {
       await qc.invalidateQueries();
       return result;
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "The request failed. Please try again.");
+      const failure = toApiError(error);
+      setMessage(failure);
+      setConfirm(null);
+      if (failure.status === 409 || failure.status === 412) await qc.invalidateQueries();
       return null;
     }
-  };
+  });
   const checkSnapshot = async (id: string) => {
     setSnapshot(id); setReadiness(null); setMessage("");
     if (!id) return;
     try { setReadiness(await apiFetch<Row>(`snapshots/${encodeURIComponent(id)}/readiness`)); }
-    catch (error) { setMessage(error instanceof Error ? error.message : "Readiness could not be checked."); }
+    catch (error) { const failure = toApiError(error);
+      setMessage(failure);
+      if (failure.status === 409 || failure.status === 412) await qc.invalidateQueries(); }
   };
 
   if (!campaignId) return <>
@@ -151,8 +180,8 @@ export function CampaignWorkspace({ campaignId }: { campaignId?: string }) {
         {readiness && <div className={`notice ${readiness.eligible_for_campaign ? "" : "warning"}`}><strong>{readiness.eligible_for_campaign ? "Evidence is ready" : "Campaign creation is blocked"}</strong><dl className="evidence-list compact-evidence">{field("AWS account", readiness.account_id)}{field("Source scope", pretty(readiness.source_scope))}{field("Reviewable grant paths", readiness.reviewable_grants)}{field("Published snapshot", readiness.published_snapshot_id, true)}{field("Published at", displayDate(readiness.published_at))}{field("Observed from", displayDate((readiness.observation_window as Row | undefined)?.start))}{field("Observed through", displayDate((readiness.observation_window as Row | undefined)?.end))}{field("Source manifest SHA-256", readiness.source_manifest_sha256, true)}{field("Latest collection", pretty((readiness.latest_attempt_outcome as Row | undefined)?.collection))}{field("Latest publication", pretty((readiness.latest_attempt_outcome as Row | undefined)?.publication))}</dl>{Array.isArray(readinessCoverage?.unassessed_surfaces) && <p className="secondary">Not evaluated by this source: {(readinessCoverage.unassessed_surfaces as string[]).map(pretty).join(", ")}.</p>}{Array.isArray(readiness.blockers) && <ul>{(readiness.blockers as Row[]).map((blocker, index) => <li key={`${text(blocker.code)}-${index}`}>{text(blocker.message)}</li>)}</ul>}</div>}
         <div className="form-grid"><div className="field"><label htmlFor="campaign-name">Campaign name</label><input id="campaign-name" className="input" minLength={3} maxLength={120} value={name} onChange={(e) => setName(e.target.value)} placeholder="Quarterly access certification" /></div><div className="field"><label htmlFor="campaign-due">Deadline <span className="optional">Optional</span></label><input id="campaign-due" type="datetime-local" className="input" value={due} onChange={(e) => setDue(e.target.value)} /></div></div>
         {Boolean(readiness?.eligible_for_campaign) && <div className="campaign-preview"><span>Campaign preview</span><strong>{text(readiness?.reviewable_grants)} reviews</strong><span>{text(readiness?.account_id)} · {pretty(readiness?.source_scope)}</span></div>}
-        <button className="button primary align-start" disabled={!readiness?.eligible_for_campaign || name.trim().length < 3} onClick={async () => { try { const result = await run("campaigns", "POST", { name: name.trim(), snapshot_id: snapshot, ...(due ? { due_at: new Date(due).toISOString() } : {}) }); if (result?.campaign_id) router.push(`/campaigns/${encodeURIComponent(String(result.campaign_id))}`); } catch { /* message is rendered below */ } }}>Create campaign</button>
-        {message && <div className="notice" role="status">{message}</div>}
+        <button className="button primary align-start" disabled={saving || !readiness?.eligible_for_campaign || name.trim().length < 3} onClick={async () => { try { const result = await run("campaigns", "POST", { name: name.trim(), snapshot_id: snapshot, ...(due ? { due_at: new Date(due).toISOString() } : {}) }); if (result?.campaign_id) router.push(`/campaigns/${encodeURIComponent(String(result.campaign_id))}`); } catch { /* message is rendered below */ } }}>Create campaign</button>
+        <ActionNotice message={message} pending={saving}/>
       </div>
     </section>
   </>;
@@ -168,18 +197,28 @@ export function CampaignWorkspace({ campaignId }: { campaignId?: string }) {
     <ErrorBox error={campaign.error ?? progress.error ?? reviews.error} />
     <section className="campaign-progress panel"><div className="campaign-progress-top"><div><span>Campaign completion</span><strong>{text(progress.data?.completion_percent ?? 0)}%</strong></div><StatusBadge value={campaign.data?.state} /></div><ProgressBar value={progress.data?.completion_percent} /><div className="campaign-progress-meta"><span>{completed} of {total} decisions recorded</span><span>{text(progress.data?.pending ?? 0)} awaiting · {text(progress.data?.overdue ?? 0)} overdue</span></div></section>
     <section className="cards" aria-label="Campaign status"><MetricCard label="Pending" value={text(progress.data?.pending ?? "—")} note="Awaiting a reviewer decision"/><MetricCard label="Overdue" value={text(progress.data?.overdue ?? "—")} note="Pending past the deadline"/><MetricCard label="High risk" value={text(progress.data?.high_risk ?? "—")} note="Prioritize careful evidence review"/><MetricCard label="Open exceptions" value={text(progress.data?.open_exceptions ?? "—")} note="Block review decisions"/></section>
-    {message && <div className="notice" role="status">{message}</div>}
+    <ActionNotice message={message} pending={saving}/>
     <section className="panel"><SectionTitle title="Campaign controls" detail="Changes are recorded in campaign history."/><div className="panel-body"><div className="form-grid"><div className="field"><label htmlFor="lifecycle-state">Lifecycle state</label><select id="lifecycle-state" className="select" value={text(campaign.data?.state)} onChange={(e) => setConfirm({ title: `${pretty(e.target.value)} this campaign?`, summary: e.target.value === "CLOSED" ? "Closing stops further review decisions for this campaign." : `The campaign will move to ${pretty(e.target.value)}.`, action: async () => { await run(`campaigns/${campaignId}/state`, "POST", { state: e.target.value }); setConfirm(null); } })}><option>OPEN</option><option>PAUSED</option><option>CLOSED</option></select></div><div className="field"><label htmlFor="campaign-owner">Campaign owner subject</label><input id="campaign-owner" className="input" defaultValue={text(campaign.data?.owner_sub)} placeholder="OIDC subject" /></div><div className="field"><label htmlFor="campaign-deadline">Campaign deadline</label><input id="campaign-deadline" className="input" type="datetime-local" defaultValue={typeof campaign.data?.due_at === "string" ? new Date(String(campaign.data.due_at)).toISOString().slice(0, 16) : ""}/></div></div><div className="decision-actions"><button className="button" onClick={() => { const input = document.getElementById("campaign-owner") as HTMLInputElement; if (input.value.trim()) void run(`campaigns/${campaignId}/owner`, "POST", { owner_sub: input.value.trim() }); }}>Save owner</button><button className="button" onClick={() => { const input = document.getElementById("campaign-deadline") as HTMLInputElement; if (input.value) void run(`campaigns/${campaignId}/deadline`, "POST", { due_at: new Date(input.value).toISOString() }); }}>Save deadline</button></div></div></section>
     <div className="detail-grid campaign-detail-grid"><section className="panel"><SectionTitle title="Review coverage" detail="Assignments and decisions by reviewer"/>
       <div className="table-wrap"><table><thead><tr><th>Reviewer identity</th><th>Assigned</th><th>Pending</th><th>Completed</th><th>Coverage</th></tr></thead><tbody>{reviewerRows.map((row) => { const count = Number(row.assigned ?? 0); const done = Number(row.completed ?? 0); return <tr key={text(row.reviewer_sub)}><td><span className="mono">{text(row.reviewer_sub)}</span><div className="secondary">Assigned {displayDate(row.assigned_at, false)}</div></td><td>{count}</td><td>{text(row.pending ?? 0)}</td><td>{done}</td><td><div className="progress-cell"><ProgressBar value={count ? done / count * 100 : 0}/><span>{count ? Math.round(done / count * 100) : 0}%</span></div></td></tr>; })}</tbody></table>{reviewerRows.length === 0 && <EmptyState title="No reviewers allocated" detail="Assign a reviewer to distribute campaign review work."/>}</div>
-      <div className="panel-body stack"><div className="notice warning">{assignmentAvailable ? "Reviewer subjects are entered manually and are not checked against an identity-provider directory. Verify the OIDC subject and reviewer-group membership before assigning." : "Reviewer assignment is unavailable here until identity-provider directory verification is configured. This action is enabled only in opted-in local development."}</div><div className="form-grid"><div className="field"><label htmlFor="reviewer-subject">Reviewer OIDC subject</label><input id="reviewer-subject" className="input" value={reviewer} onChange={(e) => setReviewer(e.target.value)} /></div><button className="button" disabled={!assignmentAvailable || !reviewer.trim()} onClick={() => setConfirm({ title: "Assign this reviewer?", summary: `The OIDC subject ${reviewer.trim()} will be eligible for campaign review work.`, action: async () => { if (!await run(`campaigns/${campaignId}/reviewers`, "POST", { reviewer_sub: reviewer.trim() })) return; setReviewer(""); setConfirm(null); } })}>Assign reviewer</button></div><div className="form-grid"><div className="field"><label htmlFor="review-to-reassign">Review ID</label><input id="review-to-reassign" className="input" value={reviewAssign} onChange={(e) => setReviewAssign(e.target.value)} /></div><div className="field"><label htmlFor="new-reviewer-subject">New reviewer OIDC subject</label><input id="new-reviewer-subject" className="input" value={reviewerSub} onChange={(e) => setReviewerSub(e.target.value)} /></div><button className="button" disabled={!assignmentAvailable || !reviewAssign.trim() || !reviewerSub.trim()} onClick={() => setConfirm({ title: "Reassign this review?", summary: `Review ${reviewAssign.trim()} will be assigned to ${reviewerSub.trim()}.`, action: async () => { if (!await run(`reviews/${encodeURIComponent(reviewAssign.trim())}/assignment`, "POST", { reviewer_sub: reviewerSub.trim() })) return; setReviewAssign(""); setReviewerSub(""); setConfirm(null); } })}>Reassign review</button></div><div className="form-grid"><div className="field"><label htmlFor="remove-reviewer">Remove reviewer from campaign</label><select id="remove-reviewer" className="select" value={removeReviewer} onChange={(e) => setRemoveReviewer(e.target.value)}><option value="">Select reviewer</option>{reviewerRows.map((row) => <option key={text(row.reviewer_sub)} value={text(row.reviewer_sub)}>{text(row.reviewer_sub)}</option>)}</select></div><button className="button danger" disabled={!removeReviewer} onClick={() => setConfirm({ title: "Remove this reviewer?", summary: `The reviewer ${removeReviewer} will be removed from campaign eligibility. Existing review history is retained.`, action: async () => { await run(`campaigns/${campaignId}/reviewers?reviewer_sub=${encodeURIComponent(removeReviewer)}`, "DELETE"); setRemoveReviewer(""); setConfirm(null); } })}>Remove reviewer</button></div></div>
+      <div className="panel-body stack"><div className="notice warning">{assignmentMode === "directory" ? "Assignments require active reviewer membership for this AWS account." : assignmentMode === "development" ? "Local development is allowing manual reviewer assignment." : "Reviewer assignment requires a configured directory."}</div><div className="form-grid"><div className="field"><label htmlFor="reviewer-subject">Reviewer OIDC subject</label><input id="reviewer-subject" className="input" value={reviewer} onChange={(e) => setReviewer(e.target.value)} /></div><button className="button" disabled={!assignmentAvailable || !reviewer.trim()} onClick={() => setConfirm({ title: "Assign this reviewer?", summary: `The OIDC subject ${reviewer.trim()} will be eligible for campaign review work.`, action: async () => { if (!await run(`campaigns/${campaignId}/reviewers`, "POST", { reviewer_sub: reviewer.trim() })) return; setReviewer(""); setConfirm(null); } })}>Assign reviewer</button></div><div className="form-grid"><div className="field"><label htmlFor="review-to-reassign">Review ID</label><input id="review-to-reassign" className="input" value={reviewAssign} onChange={(e) => setReviewAssign(e.target.value)} /></div><div className="field"><label htmlFor="new-reviewer-subject">New reviewer OIDC subject</label><input id="new-reviewer-subject" className="input" value={reviewerSub} onChange={(e) => setReviewerSub(e.target.value)} /></div><button className="button" disabled={!assignmentAvailable || !reviewAssign.trim() || !reviewerSub.trim()} onClick={() => setConfirm({ title: "Reassign this review?", summary: `Review ${reviewAssign.trim()} will be assigned to ${reviewerSub.trim()}.`, action: async () => { if (!await run(`campaigns/${encodeURIComponent(campaignId)}/assignments`, "POST", { review_ids: [reviewAssign.trim()], reviewer_sub: reviewerSub.trim() })) return; setReviewAssign(""); setReviewerSub(""); setConfirm(null); } })}>Reassign review</button></div><div className="form-grid"><div className="field"><label htmlFor="remove-reviewer">Remove reviewer from campaign</label><select id="remove-reviewer" className="select" value={removeReviewer} onChange={(e) => setRemoveReviewer(e.target.value)}><option value="">Select reviewer</option>{reviewerRows.map((row) => <option key={text(row.reviewer_sub)} value={text(row.reviewer_sub)}>{text(row.reviewer_sub)}</option>)}</select></div><button className="button danger" disabled={!removeReviewer} onClick={() => setConfirm({ title: "Remove this reviewer?", summary: `The reviewer ${removeReviewer} will be removed from campaign eligibility. Existing review history is retained.`, action: async () => { if (await run(`campaigns/${campaignId}/reviewers?reviewer_sub=${encodeURIComponent(removeReviewer)}`, "DELETE")) setRemoveReviewer(""); setConfirm(null); } })}>Remove reviewer</button></div></div>
       <div className="panel-divider"><SectionTitle title="Review records" detail="Filter by decision state, resolve exceptions, or reassign selected pending reviews."/></div><div className="filters"><div className="field"><label htmlFor="review-status">Decision state</label><select id="review-status" className="select" value={reviewStatus} onChange={(e) => { setReviewStatus(e.target.value); setReviewOffset(0); setSelectedReviews([]); }}><option value="">All reviews</option><option value="PENDING">Pending</option><option value="APPROVED">Approved</option><option value="REVOKED">Revoked</option></select></div></div>
-      <div className="filters bulk-assignment"><div className="field grow"><label htmlFor="bulk-reviewer">Assign selected pending reviews to</label><input id="bulk-reviewer" className="input" value={bulkReviewer} onChange={(e) => setBulkReviewer(e.target.value)} placeholder="Reviewer OIDC subject"/></div><button className="button" disabled={!assignmentAvailable || !selectedReviews.length || !bulkReviewer.trim()} onClick={() => setConfirm({ title: `Assign ${selectedReviews.length} selected reviews?`, summary: `Selected pending reviews will be assigned to ${bulkReviewer.trim()}. Each review is updated separately, so some assignments may succeed if another request fails.`, action: async () => { const outcomes = await Promise.allSettled(selectedReviews.map((id) => apiFetch(`reviews/${encodeURIComponent(id)}/assignment`, { method: "POST", body: JSON.stringify({ reviewer_sub: bulkReviewer.trim() }) }))); const succeeded = outcomes.filter((outcome) => outcome.status === "fulfilled").length; const failed = outcomes.length - succeeded; setMessage(`${succeeded} review${succeeded === 1 ? "" : "s"} assigned${failed ? `; ${failed} failed and need review` : ""}.`); if (!failed) { setSelectedReviews([]); setBulkReviewer(""); } await qc.invalidateQueries(); setConfirm(null); } })}>Assign selected ({selectedReviews.length})</button></div>
-      <div className="table-wrap"><table><thead><tr><th><label className="selection-label"><input type="checkbox" aria-label="Select all pending reviews on this page" checked={reviewRows.filter((row) => row.status === "PENDING").length > 0 && reviewRows.filter((row) => row.status === "PENDING").every((row) => selectedReviews.includes(String(row.review_id)))} onChange={(event) => setSelectedReviews(event.target.checked ? reviewRows.filter((row) => row.status === "PENDING").map((row) => String(row.review_id)) : [])}/><span>Assign</span></label></th><th>Principal and grant</th><th>Risk</th><th>Decision</th><th>Reviewer</th><th>Deadline</th><th>Exception</th><th>Review</th></tr></thead><tbody>{reviewRows.map((row) => <tr key={text(row.review_id)}><td><input type="checkbox" aria-label={`Select review ${text(row.review_id)}`} disabled={row.status !== "PENDING"} checked={selectedReviews.includes(String(row.review_id))} onChange={(event) => setSelectedReviews((current) => event.target.checked ? [...new Set([...current, String(row.review_id)])] : current.filter((id) => id !== String(row.review_id)))}/></td><td><div className="principal">{text(row.principal)}</div><div className="secondary">{text(row.grant_name)} · {text(row.account_id)}</div></td><td><StatusBadge value={row.risk_level}/></td><td><StatusBadge value={row.status}/></td><td className="mono">{text(row.assigned_reviewer_sub)}</td><td>{displayDate(row.due_at, false)}</td><td><StatusBadge value={row.exception_state}/>{row.exception_state === "OPEN" && <div className="exception-action"><input aria-label={`Exception reason for ${text(row.review_id)}`} className="input" value={exceptionReason} onChange={(e) => setExceptionReason(e.target.value)} placeholder="Resolution reason"/><button className="button" disabled={!exceptionReason.trim()} onClick={() => setConfirm({ title: "Resolve this exception?", summary: `The reason will be attached to review ${text(row.review_id)} and retained in its history.`, action: async () => { await run(`reviews/${encodeURIComponent(String(row.review_id))}/exception/resolve`, "POST", { reason: exceptionReason.trim() }); setExceptionReason(""); setConfirm(null); } })}>Resolve</button></div>}</td><td><Link className="row-link" href={`/reviews/${encodeURIComponent(String(row.review_id))}`}>Open review</Link></td></tr>)}</tbody></table>{reviewRows.length === 0 && <EmptyState title="No reviews match this state"/>}</div>
+      <div className="filters bulk-assignment"><div className="field grow"><label htmlFor="bulk-reviewer">Assign selected pending reviews to</label><input id="bulk-reviewer" className="input" value={bulkReviewer} onChange={(e) => setBulkReviewer(e.target.value)} placeholder="Reviewer OIDC subject"/></div><button className="button" disabled={saving || !assignmentAvailable || !selectedReviews.length || !bulkReviewer.trim()} onClick={() => setConfirm({ title: `Assign ${selectedReviews.length} selected review${selectedReviews.length === 1 ? "" : "s"}?`, summary: `Assign all selected reviews to ${bulkReviewer.trim()} in one operation.`, action: async () => {
+        const result = await run(`campaigns/${encodeURIComponent(campaignId)}/assignments`, "POST", {
+          review_ids: selectedReviews, reviewer_sub: bulkReviewer.trim(),
+        });
+        if (result) {
+          setMessage(`${selectedReviews.length} review${selectedReviews.length === 1 ? "" : "s"} processed.`);
+          setSelectedReviews([]);
+          setBulkReviewer("");
+        }
+        setConfirm(null);
+      } })}>Assign selected ({selectedReviews.length})</button></div>
+      <div className="table-wrap"><table><thead><tr><th><label className="selection-label"><input type="checkbox" aria-label="Select all pending reviews on this page" checked={reviewRows.filter((row) => row.status === "PENDING").length > 0 && reviewRows.filter((row) => row.status === "PENDING").every((row) => selectedReviews.includes(String(row.review_id)))} onChange={(event) => setSelectedReviews(event.target.checked ? reviewRows.filter((row) => row.status === "PENDING").map((row) => String(row.review_id)) : [])}/><span>Assign</span></label></th><th>Principal and grant</th><th>Risk</th><th>Decision</th><th>Reviewer</th><th>Deadline</th><th>Exception</th><th>Review</th></tr></thead><tbody>{reviewRows.map((row) => <tr key={text(row.review_id)}><td><input type="checkbox" aria-label={`Select review ${text(row.review_id)}`} disabled={row.status !== "PENDING"} checked={selectedReviews.includes(String(row.review_id))} onChange={(event) => setSelectedReviews((current) => event.target.checked ? [...new Set([...current, String(row.review_id)])] : current.filter((id) => id !== String(row.review_id)))}/></td><td><div className="principal">{text(row.principal)}</div><div className="secondary">{text(row.grant_name)} · {text(row.account_id)}</div></td><td><StatusBadge value={row.risk_level}/></td><td><StatusBadge value={row.status}/></td><td className="mono">{text(row.assigned_reviewer_sub)}</td><td>{displayDate(row.due_at, false)}</td><td><StatusBadge value={row.exception_state}/>{row.exception_state === "OPEN" && <div className="exception-action"><input aria-label={`Exception reason for ${text(row.review_id)}`} className="input" value={exceptionReason} onChange={(e) => setExceptionReason(e.target.value)} placeholder="Resolution reason"/><button className="button" disabled={!exceptionReason.trim()} onClick={() => setConfirm({ title: "Resolve this exception?", summary: `The reason will be attached to review ${text(row.review_id)} and retained in its history.`, action: async () => { if (await run(`reviews/${encodeURIComponent(String(row.review_id))}/exception/resolve`, "POST", { reason: exceptionReason.trim() })) setExceptionReason(""); setConfirm(null); } })}>Resolve</button></div>}</td><td><Link className="row-link" href={`/reviews/${encodeURIComponent(String(row.review_id))}`}>Open review</Link></td></tr>)}</tbody></table>{reviewRows.length === 0 && <EmptyState title="No reviews match this state"/>}</div>
       {reviews.data && <Pagination offset={Number(reviews.data.offset ?? reviewOffset)} limit={Number(reviews.data.limit ?? PAGE_SIZE)} total={Number(reviews.data.total ?? 0)} hasMore={Boolean(reviews.data.has_more)} busy={reviews.isFetching} onPage={(nextOffset) => { setReviewOffset(nextOffset); setSelectedReviews([]); }}/>}</section>
       <div className="stack"><section className="panel"><SectionTitle title="Campaign activity" detail="Lifecycle and assignment history"/><div className="panel-body"><Timeline rows={eventRows} empty="No campaign events recorded yet." linkReviews/></div>{events.data && <Pagination offset={eventOffset} limit={Number(events.data.limit ?? PAGE_SIZE)} total={Number(events.data.total ?? 0)} hasMore={Boolean(events.data.has_more)} busy={events.isFetching} onPage={setEventOffset}/>}</section>
-        <section className="panel"><SectionTitle title="Risk distribution" detail="Risk levels across the frozen review set"/><div className="panel-body risk-distribution">{[["High", progress.data?.high_risk, "high"], ["Medium", progress.data?.medium_risk, "medium"], ["Low", progress.data?.low_risk, "low"], ["Unknown", progress.data?.unknown_risk, "unknown"]].map(([label, value, tone]) => <div className="risk-row" key={String(label)}><span className={`risk-swatch ${String(tone)}`}/><span>{text(label)}</span><strong>{text(value ?? "—")}</strong></div>)}</div></section></div></div>
-    {confirm && <ConfirmDialog title={confirm.title} summary={<p>{confirm.summary}</p>} confirmLabel="Confirm change" onCancel={() => setConfirm(null)} onConfirm={() => void confirm.action()}/>}
+        <section className="panel"><SectionTitle title="Risk distribution" detail="Risk levels across the frozen review set"/><div className="panel-body risk-distribution">{[["Critical", progress.data?.critical_risk, "high"], ["High", progress.data?.high_risk, "high"], ["Medium", progress.data?.medium_risk, "medium"], ["Low", progress.data?.low_risk, "low"], ["Unknown", progress.data?.unknown_risk, "unknown"]].map(([label, value, tone]) => <div className="risk-row" key={String(label)}><span className={`risk-swatch ${String(tone)}`}/><span>{text(label)}</span><strong>{text(value ?? "—")}</strong></div>)}</div></section></div></div>
+    {confirm && <ConfirmDialog title={confirm.title} summary={<p>{confirm.summary}</p>} confirmLabel="Confirm change" onCancel={() => setConfirm(null)} onConfirm={() => confirm.action()}/>}
   </>;
 }
 
@@ -187,19 +226,22 @@ export function RemediationWorkspace({ reviewId }: { reviewId?: string }) {
   const qc = useQueryClient();
   const [offset, setOffset] = useState(0);
   const [reason, setReason] = useState("");
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState<string | Error>("");
+  const { save, saving } = useWorkspaceMutation();
   const [decision, setDecision] = useState<"APPROVED" | "DECLINED">("APPROVED");
   const [confirmOpen, setConfirmOpen] = useState(false);
   const queue = useData<List>("approvals", `approvals?limit=${PAGE_SIZE}&offset=${offset}`, !reviewId);
   const detail = useData<Row>("approval-detail", `approvals/${reviewId ?? ""}`, Boolean(reviewId));
   const items = (queue.data?.items as Row[] | undefined) ?? [];
-  const submit = async () => {
+  const submit = () => save(async () => {
     try {
       await apiFetch(`approvals/${encodeURIComponent(reviewId!)}/decision`, { method: "POST", body: JSON.stringify({ decision, reason: reason.trim() }) });
       setConfirmOpen(false); setMessage(`Independent ${decision.toLowerCase()} decision recorded. This is not proof of AWS execution.`);
       await qc.invalidateQueries();
-    } catch (error) { setConfirmOpen(false); setMessage(error instanceof Error ? error.message : "Decision failed. Please retry."); }
-  };
+    } catch (error) { setConfirmOpen(false); const failure = toApiError(error);
+      setMessage(failure);
+      if (failure.status === 409 || failure.status === 412) await qc.invalidateQueries(); }
+  });
   if (!reviewId) return <>
     <Heading eyebrow="Independent control" heading="Remediation approvals" subtitle="Check exact grant evidence and eligibility blockers before recording an independent approval."/>
     <ErrorBox error={queue.error}/><section className="panel"><SectionTitle title="Approval inbox" detail="Each request follows an authenticated reviewer revoke decision." count={queue.data?.total ?? 0}/>
@@ -217,7 +259,7 @@ export function RemediationWorkspace({ reviewId }: { reviewId?: string }) {
     <div className="breadcrumb-link"><Link className="row-link" href="/remediation">← Approval inbox</Link></div>
     <Heading eyebrow="Independent remediation approval" heading={text(rem?.grant_name ?? reviewId)} subtitle={`${text(rem?.principal)} · ${text(rem?.account_id)} · ${pretty(rem?.source_scope)}`}/>
     <ErrorBox error={detail.error}/>
-    {message && <div className="notice" role="status">{message}</div>}
+    <ActionNotice message={message} pending={saving}/>
     <div className="notice warning"><strong>Approval is authorization, not execution evidence.</strong> A revoke applies to this observed grant path. It does not prove the principal has lost all effective access.</div>
     <section className="cards"><MetricCard label="Workflow" value={<StatusBadge value={rem?.execution_state ?? "AWAITING_APPROVAL"}/>} note="Current recorded remediation state"/><MetricCard label="Eligibility" value={<StatusBadge value={rem?.eligible ? "ELIGIBLE" : "BLOCKED"}/>} note={`${blockers.length} current blockers`}/><MetricCard label="Requested AWS action" value={pretty(rem?.action_type)} note={pretty(rem?.grant_type)}/><MetricCard label="Risk" value={<StatusBadge value={rem?.risk_level}/>} note="From pinned review evidence"/></section>
     <div className="detail-grid"><div className="stack">
@@ -231,7 +273,7 @@ export function RemediationWorkspace({ reviewId }: { reviewId?: string }) {
       <button className="button primary full-width form-space" disabled={!reason.trim() || (decision === "APPROVED" ? blockers.length > 0 : declineBlocked)} onClick={() => setConfirmOpen(true)}>Review {decision.toLowerCase()} decision</button>
       {decision === "APPROVED" && blockers.length > 0 && <p className="secondary">Approval is disabled while preflight blockers remain.</p>}{decision === "DECLINED" && declineBlocked && <p className="secondary">Decline is unavailable because a required identity or evidence condition is not met.</p>}
     </div></section></div>
-    {confirmOpen && <ConfirmDialog title={`Record ${decision.toLowerCase()}?`} summary={<><p>{decision === "APPROVED" ? "This records independent authorization for the controlled remediation workflow." : "This records an independent decline and its audited reason."}</p><dl className="evidence-list compact-evidence">{field("Principal", rem?.principal)}{field("AWS account", rem?.account_id)}{field("Exact grant", rem?.grant_name)}{field("Requested action", pretty(rem?.action_type))}</dl><p className="decision-disclaimer">Recording approval does not confirm that remediation ran or succeeded.</p></>} confirmLabel="Record decision" busy={false} onCancel={() => setConfirmOpen(false)} onConfirm={() => void submit()}/>}
+    {confirmOpen && <ConfirmDialog title={`Record ${decision.toLowerCase()}?`} summary={<><p>{decision === "APPROVED" ? "This records independent authorization for the controlled remediation workflow." : "This records an independent decline and its audited reason."}</p><dl className="evidence-list compact-evidence">{field("Principal", rem?.principal)}{field("AWS account", rem?.account_id)}{field("Exact grant", rem?.grant_name)}{field("Requested action", pretty(rem?.action_type))}</dl><p className="decision-disclaimer">Recording approval does not confirm that remediation ran or succeeded.</p></>} confirmLabel="Record decision" busy={false} onCancel={() => setConfirmOpen(false)} onConfirm={() => submit()}/>}
   </>;
 }
 
@@ -247,22 +289,27 @@ export function AuditWorkspace() {
   const [until, setUntil] = useState("");
   const [offset, setOffset] = useState(0);
   const [exportOffset, setExportOffset] = useState(0);
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState<string | Error>("");
+  const { save, saving } = useWorkspaceMutation();
   const query = useMemo(() => new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(offset), ...(campaignId ? { campaign_id: campaignId } : {}), ...(accountId ? { account_id: accountId } : {}), ...(principal ? { principal } : {}), ...(actorSub ? { actor_sub: actorSub } : {}), ...(decision ? { decision } : {}), ...(eventType ? { event_type: eventType } : {}), ...(since ? { since: new Date(since).toISOString() } : {}), ...(until ? { until: new Date(until).toISOString() } : {}) }).toString(), [campaignId, accountId, principal, actorSub, decision, eventType, since, until, offset]);
   const events = useData<List>("audit-events", `audit/events?${query}`);
   const exports = useData<List>("exports", `exports?limit=${PAGE_SIZE}&offset=${exportOffset}`);
   const campaigns = useData<List>("audit-campaigns", `campaigns?limit=100&offset=0`);
   const rows = (events.data?.events as Row[] | undefined) ?? [];
   const exportRows = (exports.data?.exports as Row[] | undefined) ?? [];
-  const createExport = async () => {
+  const createExport = () => save(async () => {
     try {
       const result = await apiFetch<Row>("exports", { method: "POST", body: JSON.stringify({ ...(campaignId ? { campaign_id: campaignId } : {}), ...(accountId ? { account_id: accountId } : {}) }) });
       setMessage(`Export created with ${text(result.record_count)} records.`); await qc.invalidateQueries();
-    } catch (error) { setMessage(error instanceof Error ? error.message : "Export request failed."); }
-  };
+    } catch (error) { const failure = toApiError(error);
+      setMessage(failure);
+      if (failure.status === 409 || failure.status === 412) await qc.invalidateQueries(); }
+  });
   const verify = async (id: string) => {
     try { const result = await apiFetch<Row>(`exports/${encodeURIComponent(id)}/verify`); setMessage(result.valid ? "Manifest and artifacts verified." : "Manifest or artifact verification failed."); }
-    catch (error) { setMessage(error instanceof Error ? error.message : "Verification failed."); }
+    catch (error) { const failure = toApiError(error);
+      setMessage(failure);
+      if (failure.status === 409 || failure.status === 412) await qc.invalidateQueries(); }
   };
   const filtersChanged = (setter: (value: string) => void) => (value: string) => { setter(value); setOffset(0); };
   return <>
@@ -273,8 +320,8 @@ export function AuditWorkspace() {
       <ErrorBox error={events.error}/>
       {events.isLoading ? <div className="loading" role="status">Loading audit events…</div> : rows.length === 0 ? <EmptyState title="No events match these filters" detail="Adjust the time range, campaign, account, principal, actor, or decision."/> : <div className="panel-body"><Timeline rows={rows} empty="No events match these filters." auditLinks/></div>}
       {events.data && <Pagination offset={offset} limit={Number(events.data.limit ?? PAGE_SIZE)} total={Number(events.data.total ?? 0)} hasMore={Boolean(events.data.has_more)} busy={events.isFetching} onPage={setOffset}/>}</section>
-    <section className="panel export-panel"><div className="panel-head"><div><h2>Verifiable exports</h2><div className="secondary">Download artifacts and verify their manifest before use</div></div><button className="button primary" onClick={() => void createExport()}>Generate export</button></div>
-      {message && <div className="notice" role="status">{message}</div>}<ErrorBox error={exports.error}/>
+    <section className="panel export-panel"><div className="panel-head"><div><h2>Verifiable exports</h2><div className="secondary">Download artifacts and verify their manifest before use</div></div><button className="button primary" disabled={saving} onClick={() => void createExport()}>Generate export</button></div>
+      <ActionNotice message={message} pending={saving}/><ErrorBox error={exports.error}/>
       <div className="table-wrap"><table><thead><tr><th>Created</th><th>Scope</th><th>Records</th><th>Manifest SHA-256</th><th>Integrity</th><th>Artifacts</th></tr></thead><tbody>{exportRows.map((row) => <tr key={text(row.export_id)}><td>{displayDate(row.created_at)}</td><td>{row.campaign_id ? `Campaign ${text(row.campaign_id)}` : "Account scope"}</td><td>{text(row.record_count)}</td><td className="mono hash-cell">{text(row.manifest_sha256)}</td><td><button className="button" onClick={() => void verify(String(row.export_id))}>Verify artifacts</button></td><td><a className="button" href={`/api/backend/exports/${encodeURIComponent(String(row.export_id))}/download?artifact=csv`}>CSV</a> <a className="button" href={`/api/backend/exports/${encodeURIComponent(String(row.export_id))}/download?artifact=json`}>JSON</a> {Boolean(row.evidence_sha256) && <a className="button" href={`/api/backend/exports/${encodeURIComponent(String(row.export_id))}/download?artifact=evidence`}>Evidence</a>} <a className="button" href={`/api/backend/exports/${encodeURIComponent(String(row.export_id))}/download?artifact=manifest`}>Manifest</a></td></tr>)}</tbody></table>{exportRows.length === 0 && <EmptyState title="No exports generated" detail="Generate a scoped evidence export to create a verifiable manifest."/>}</div>
       {exports.data && <Pagination offset={exportOffset} limit={Number(exports.data.limit ?? PAGE_SIZE)} total={Number(exports.data.total ?? 0)} hasMore={Boolean(exports.data.has_more)} busy={exports.isFetching} onPage={setExportOffset}/>}</section>
   </>;
@@ -284,7 +331,8 @@ export function OperationsWorkspace() {
   const qc = useQueryClient();
   const [reviewId, setReviewId] = useState("");
   const [reason, setReason] = useState("");
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState<string | Error>("");
+  const { save, saving } = useWorkspaceMutation();
   const [jobOffset, setJobOffset] = useState(0);
   const [auditOffset, setAuditOffset] = useState(0);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -294,10 +342,12 @@ export function OperationsWorkspace() {
   const audit = useData<List>("ops-audit", `operations/audit?limit=${PAGE_SIZE}&offset=${auditOffset}`);
   const jobRows = (jobs.data?.jobs as Row[] | undefined) ?? [];
   const eventRows = (audit.data?.events as Row[] | undefined) ?? [];
-  const requestRecheck = async () => {
+  const requestRecheck = () => save(async () => {
     try { const result = await apiFetch<Row>(`reviews/${encodeURIComponent(reviewId.trim())}/remediation/reconciliation`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }); setMessage(`Exact-path recheck requested. Request ${text(result.request_id)}. This does not change access.`); setReason(""); setConfirmOpen(false); await qc.invalidateQueries(); }
-    catch (error) { setConfirmOpen(false); setMessage(error instanceof Error ? error.message : "The request failed."); }
-  };
+    catch (error) { setConfirmOpen(false); const failure = toApiError(error);
+      setMessage(failure);
+      if (failure.status === 409 || failure.status === 412) await qc.invalidateQueries(); }
+  });
     const aws = (integrations.data?.aws as Row | undefined) ?? {};
     const oidc = (integrations.data?.oidc as Row | undefined) ?? {};
     const genai = (integrations.data?.genai as Row | undefined) ?? {};
@@ -309,14 +359,14 @@ export function OperationsWorkspace() {
     <section className="cards" aria-label="Service health"><MetricCard label="API service" value={<StatusBadge value={health.data?.api ?? "UNKNOWN"}/>} note="Application process health"/><MetricCard label="Database" value={<StatusBadge value={health.data?.database ?? "UNKNOWN"}/>} note="Database connectivity check"/><MetricCard label="Service status" value={<StatusBadge value={health.data?.status ?? "UNKNOWN"}/>} note="Service checks only"/><MetricCard label="AWS connectivity" value={<StatusBadge value={aws.connectivity ?? "NOT_CHECKED"}/>} note="A configured integration is not a live connection test"/></section>
     <div className="notice warning"><strong>Worker heartbeat is unavailable.</strong> Recent job rows show recorded work and do not prove a worker is currently healthy. Service health also does not prove AWS connectivity.</div>
     <section className="detail-grid"><section className="panel"><SectionTitle title="Integration readiness" detail="Configuration presence and safety gates; secrets are not displayed"/><div className="panel-body"><dl className="evidence-list">{field("IAM source mode", pretty(aws.source_mode))}{field("AWS region configured", aws.region_configured ? "Yes" : "No")}{field("AWS credential source", aws.credential_source_configured ? "Configured" : "Not configured")}{field("AWS live connectivity", pretty(aws.connectivity))}{field("Seeded discovery", aws.mock_mode ? "Enabled" : "Disabled")}{field("OIDC configuration", oidc.configured ? "Configured" : "Incomplete")}{field("GenAI explanations", genai.enabled ? "Enabled" : "Disabled")}{field("Provider approval", genai.provider_approval_current ? `Current (${text(genai.provider_region)})` : "Unavailable")}{field("Audit object storage", auditStorage.s3_bucket_configured ? "Configured" : "Not configured")}{field("KMS encryption key", auditStorage.kms_key_configured ? "Configured" : "Not configured")}{field("Remediation", remediation.enabled ? (remediation.dry_run ? "Enabled in dry-run mode" : "Enabled") : "Disabled")}{field("Live remediation gate", remediation.live_gate_configured ? "Configured" : "Not configured")}</dl><p className="decision-disclaimer">Readiness reflects application configuration. Verify connectivity and credentials in your deployment environment.</p></div></section>
-      <section className="panel"><SectionTitle title="Request exact-path reconciliation" detail="Read-only verification of the grant bound to a review"/><div className="panel-body"><p className="subhead">A worker will recheck the exact AWS grant path. This does not revoke access or bypass approval.</p><div className="field form-space"><label htmlFor="recheck-review">Review ID</label><input id="recheck-review" className="input" value={reviewId} onChange={(e) => setReviewId(e.target.value)}/></div><div className="field form-space"><label htmlFor="recheck-reason">Reason</label><textarea id="recheck-reason" className="textarea" maxLength={4000} value={reason} onChange={(e) => setReason(e.target.value)} /></div><button className="button primary form-space" disabled={!reviewId.trim() || !reason.trim()} onClick={() => setConfirmOpen(true)}>Review recheck request</button>{message && <div className="notice" role="status">{message}</div>}</div></section></section>
+      <section className="panel"><SectionTitle title="Request exact-path reconciliation" detail="Read-only verification of the grant bound to a review"/><div className="panel-body"><p className="subhead">A worker will recheck the exact AWS grant path. This does not revoke access or bypass approval.</p><div className="field form-space"><label htmlFor="recheck-review">Review ID</label><input id="recheck-review" className="input" value={reviewId} onChange={(e) => setReviewId(e.target.value)}/></div><div className="field form-space"><label htmlFor="recheck-reason">Reason</label><textarea id="recheck-reason" className="textarea" maxLength={4000} value={reason} onChange={(e) => setReason(e.target.value)} /></div><button className="button primary form-space" disabled={!reviewId.trim() || !reason.trim()} onClick={() => setConfirmOpen(true)}>Review recheck request</button><ActionNotice message={message} pending={saving}/></div></section></section>
     <section className="panel operations-panel"><SectionTitle title="Discovery, AI, and remediation activity" detail="Recorded jobs in the authorized account scope" count={jobs.data?.total ?? 0}/><ErrorBox error={jobs.error}/><div className="table-wrap"><table><thead><tr><th>Activity</th><th>Started</th><th>Account</th><th>State</th><th>Outcome</th><th>Review reference</th></tr></thead><tbody>{jobRows.map((row) => <tr key={text(row.job_id)}><td><div className="principal">{pretty(row.job_type)}</div><div className="secondary mono">{text(row.job_id)}</div></td><td>{displayDate(row.started_at)}</td><td>{text(row.account_id)}</td><td><StatusBadge value={row.status}/></td><td>{row.errors ? `${text(row.errors)} errors` : text(row.error_code ?? row.source ?? "No error recorded")}</td><td className="mono">{text(row.review_id ?? "—")}</td></tr>)}</tbody></table>{jobRows.length === 0 && <EmptyState title="No processing activity recorded"/>}</div>{jobs.data && <Pagination offset={jobOffset} limit={Number(jobs.data.limit ?? PAGE_SIZE)} total={Number(jobs.data.total ?? 0)} hasMore={Boolean(jobs.data.has_more)} busy={jobs.isFetching} onPage={setJobOffset}/>}</section>
     <section className="panel operations-panel"><SectionTitle title="Operational events" detail="Sensitive event details are intentionally redacted" count={eventRows.length}/><ErrorBox error={audit.error}/><div className="table-wrap"><table><thead><tr><th>Recorded</th><th>Event</th><th>Entity</th><th>Outcome</th><th>Evidence detail</th></tr></thead><tbody>{eventRows.map((row) => <tr key={text(row.event_id)}><td>{displayDate(row.created_at)}</td><td>{pretty(row.action)}</td><td>{pretty(row.entity_type)}</td><td><StatusBadge value={row.status}/></td><td>{row.details_redacted ? "Details redacted" : "No detail available"}</td></tr>)}</tbody></table>{eventRows.length === 0 && <EmptyState title="No scoped operational events"/>}</div>{audit.data && <Pagination offset={auditOffset} limit={Number(audit.data.limit ?? PAGE_SIZE)} total={Number(audit.data.total ?? eventRows.length)} hasMore={audit.data.next_offset != null} busy={audit.isFetching} onPage={setAuditOffset}/>}</section>
-    {confirmOpen && <ConfirmDialog title="Request a grant-path recheck?" summary={<><p>This asks the worker to inspect the existing evidence binding. It does not perform a destructive action.</p><dl className="evidence-list compact-evidence">{field("Review", reviewId.trim(), true)}{field("Reason", reason.trim())}</dl></>} confirmLabel="Request recheck" onCancel={() => setConfirmOpen(false)} onConfirm={() => void requestRecheck()}/>}
+    {confirmOpen && <ConfirmDialog title="Request a grant-path recheck?" summary={<><p>This asks the worker to inspect the existing evidence binding. It does not perform a destructive action.</p><dl className="evidence-list compact-evidence">{field("Review", reviewId.trim(), true)}{field("Reason", reason.trim())}</dl></>} confirmLabel="Request recheck" onCancel={() => setConfirmOpen(false)} onConfirm={() => requestRecheck()}/>}
   </>;
 }
 
-type Pin = { asset_id: string; content_sha256: string; mode?: string; resources?: string[]; parameters?: Record<string, unknown> };
+type Pin = { asset_id: string; content_sha256: string; mode?: string; resources?: string[]; parameters?: Record<string, unknown>; attestation_id?: string };
 type BlueprintContent = { agent: Pin; models: Pin[]; mcp_servers: Pin[]; tools: Pin[]; resources: Pin[] };
 const BLUEPRINT_SECTIONS = ["agent", "models", "mcp_servers", "tools", "resources"] as const;
 const pinOf = (asset: Row): Pin => ({ asset_id: String(asset.asset_id), content_sha256: String(asset.content_sha256) });
@@ -340,7 +390,13 @@ function BlueprintBuilder({ assets, onChange }: { assets: Row[]; onChange: (cont
     const resources = chosen("RESOURCE").map(pinOf);
     onChange({
       agent: pinOf(agentAsset), models: chosen("MODEL").map(pinOf), mcp_servers: chosen("MCP_SERVER").map(pinOf), resources,
-      tools: chosen("TOOL").map((asset) => ({ ...pinOf(asset), mode: nextModes[String(asset.asset_id)] ?? "REQUIRE_APPROVAL", resources: resources.map((r) => r.asset_id), parameters: {} })),
+      tools: chosen("TOOL").map((asset) => {
+        const mode = nextModes[String(asset.asset_id)] ?? "REQUIRE_APPROVAL";
+        const review = asset.attestation as Row | undefined;
+        return { ...pinOf(asset), mode, resources: resources.map((r) => r.asset_id), parameters: {},
+          ...(mode === "ALLOW" && review?.disposition === "OVERRIDDEN" && typeof review.attestation_id === "string"
+            ? { attestation_id: review.attestation_id } : {}) };
+      }),
     });
   };
   const toggle = (id: string, value: boolean) => { const next = { ...picked, [id]: value }; setPicked(next); build(agent, next, modes); };
@@ -348,13 +404,14 @@ function BlueprintBuilder({ assets, onChange }: { assets: Row[]; onChange: (cont
   const section = (kind: string, label: string) => <fieldset className="field form-space" key={kind}><legend>{label}</legend>{byKind(kind).length === 0 ? <span className="secondary">None in the current inventory</span> : byKind(kind).map((asset) => {
     const id = String(asset.asset_id);
     const risk = assetRisk(asset);
-    const allowable = (risk === "LOW" || risk === "MEDIUM") && Boolean(asset.attestation);
+    const review = asset.attestation as Row | undefined;
+    const allowable = (risk === "LOW" || risk === "MEDIUM") && review?.valid_for_current_classification === true;
     return <div key={`${id}-${text(asset.source_name)}`} className="secondary"><label><input type="checkbox" checked={Boolean(picked[id])} onChange={(e) => toggle(id, e.target.checked)} aria-label={`Include ${text(asset.external_id)}`}/> {text(asset.external_id)}</label>{kind === "TOOL" && <> <StatusBadge value={risk}/> <select className="select" aria-label={`Mode for ${text(asset.external_id)}`} value={modes[id] ?? "REQUIRE_APPROVAL"} disabled={!picked[id]} onChange={(e) => setMode(id, e.target.value)}><option value="REQUIRE_APPROVAL">Require approval per call</option>{allowable && <option value="ALLOW">Allow</option>}</select></>}</div>;
   })}</fieldset>;
   return <div>
     <div className="field form-space"><label htmlFor="bp-agent">Agent</label><select className="select" id="bp-agent" value={agent} onChange={(e) => { setAgent(e.target.value); build(e.target.value, picked, modes); }}><option value="">Choose an agent</option>{byKind("AGENT").map((asset) => <option key={text(asset.asset_id)} value={text(asset.asset_id)}>{text(asset.external_id)}</option>)}</select></div>
     {section("MODEL", "Approved models")}{section("MCP_SERVER", "Approved MCP servers")}{section("TOOL", "Approved tools")}{section("RESOURCE", "Resource boundary")}
-    <p className="secondary">Only low or medium risk tools that a Blueprint approver has attested can be allowed without per-call approval. Add per-parameter rules in the JSON below, for example {"{\"path\": {\"pattern\": \"/srv/share/.*\"}}"}.</p>
+    <p className="secondary">Only low or medium risk tools that a Blueprint approver has attested can be allowed without per-call approval. Add per-parameter rules in the JSON below, for example {"{\"path\": {\"pattern\": \"/srv/share/.*\"}}"}. A tool that lists resources must bind them to an argument with {"{\"path\": {\"resource\": true}}"}; remove its resources if it uses none.</p>
   </div>;
 }
 
@@ -368,7 +425,8 @@ export function BlueprintWorkspace({ blueprintId }: { blueprintId?: string }) {
   const [name, setName] = useState("");
   const [owner, setOwner] = useState("");
   const [contentText, setContentText] = useState("");
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState<string | Error>("");
+  const { save, saving } = useWorkspaceMutation();
   const [selected, setSelected] = useState<number | null>(null);
   const [reason, setReason] = useState("");
   const [pending, setPending] = useState<string | null>(null);
@@ -386,10 +444,12 @@ export function BlueprintWorkspace({ blueprintId }: { blueprintId?: string }) {
   const version = useData<Row>("blueprint-version", `blueprints/${encodeURIComponent(blueprintId ?? "")}/versions/${versionNumber}`, Boolean(blueprintId) && versionNumber > 0);
   const comparison = useData<Row>("blueprint-compare", `blueprints/${encodeURIComponent(blueprintId ?? "")}/compare/${compareFrom}/${compareTo}`, Boolean(blueprintId && compareFrom && compareTo && compareFrom !== compareTo));
   const parsed = () => { try { return JSON.parse(contentText) as unknown; } catch { throw new Error("Blueprint content is not valid JSON."); } };
-  const run = async (fn: () => Promise<unknown>, done: string) => {
+  const run = (fn: () => Promise<unknown>, done: string) => save(async () => {
     try { await fn(); setMessage(done); setPending(null); setReason(""); await qc.invalidateQueries(); }
-    catch (error) { setPending(null); setMessage(error instanceof Error ? error.message : "The request failed."); }
-  };
+    catch (error) { setPending(null); const failure = toApiError(error);
+      setMessage(failure);
+      if (failure.status === 409 || failure.status === 412) await qc.invalidateQueries(); }
+  });
 
   if (!blueprintId) {
     const rows = (list.data?.blueprints as Row[] | undefined) ?? [];
@@ -399,7 +459,7 @@ export function BlueprintWorkspace({ blueprintId }: { blueprintId?: string }) {
     }, "Draft Blueprint created.");
     return <>
       <Heading eyebrow="AI design governance" heading="AI Blueprints" subtitle="Approved agent configurations pinned to the exact models, MCP servers, tools and resources in the current inventory."/>
-      <ErrorBox error={list.error}/>{message && <div className="notice" role="status">{message}</div>}
+      <ErrorBox error={list.error}/><ActionNotice message={message} pending={saving}/>
       <section className="panel"><SectionTitle title="Blueprints" detail="A published version is only effective while every pin still matches the inventory" count={rows.length}/>
         {list.isLoading ? <div className="loading" role="status">Loading Blueprints…</div> : rows.length === 0 ? <EmptyState title="No Blueprints in your scope"/> : <div className="table-wrap" tabIndex={0} role="region" aria-label="Blueprints table"><table><thead><tr><th>Blueprint</th><th>Account</th><th>Owner</th><th>Latest version</th><th>Published version</th><th></th></tr></thead><tbody>{rows.map((row) => <tr key={text(row.blueprint_id)}><td className="principal">{text(row.name)}</td><td>{text(row.account_id)}</td><td>{text(row.owner_sub)}</td><td>{text(row.latest_version)}</td><td>{row.published_version ? text(row.published_version) : <StatusBadge value="NONE"/>}</td><td><Link className="row-link" href={`/blueprints/${encodeURIComponent(String(row.blueprint_id))}`}>Open Blueprint</Link></td></tr>)}</tbody></table></div>}
       </section>
@@ -433,7 +493,7 @@ export function BlueprintWorkspace({ blueprintId }: { blueprintId?: string }) {
   return <>
     <div className="breadcrumb-link"><Link className="row-link" href="/blueprints">← AI Blueprints</Link></div>
     <Heading eyebrow="AI Blueprint" heading={text(detail.data?.name ?? blueprintId)} subtitle={`${text(detail.data?.account_id)} · Owner ${text(detail.data?.owner_sub)}`}/>
-    <ErrorBox error={detail.error ?? version.error}/>{message && <div className="notice" role="status">{message}</div>}
+    <ErrorBox error={detail.error ?? version.error}/><ActionNotice message={message} pending={saving}/>
     <section className="cards"><MetricCard label="Published version" value={text(effective?.version ?? "None")} note="Only one version is published at a time"/><MetricCard label="Effective now" value={<StatusBadge value={effective?.effective ? "APPROVED" : "BLOCKED"}/>} note="Every pin must match the current inventory"/><MetricCard label="Latest version" value={text(detail.data?.latest_version)} note={`${versions.length} versions recorded`}/></section>
     {effective && !effective.effective && <div className="notice warning"><strong>The published configuration is not usable as approved.</strong><ul>{((effective.problems as string[] | undefined) ?? []).map((problem) => <li key={problem}>{problem}</li>)}</ul></div>}
     <div className="detail-grid"><div className="stack">
@@ -455,7 +515,7 @@ export function BlueprintWorkspace({ blueprintId }: { blueprintId?: string }) {
           ? <button className="button primary form-space" disabled={!contentText.trim()} onClick={() => void run(() => apiFetch(`${base}/${versionNumber}/content`, { method: "POST", body: JSON.stringify({ content: parsed() }) }), "Draft saved.")}>Save draft</button>
           : <button className="button primary form-space" disabled={!contentText.trim()} onClick={() => void run(async () => { const result = await apiFetch<Row>(base, { method: "POST", body: JSON.stringify({ content: parsed() }) }); setSelected(Number(result.version)); }, "New draft version created.")}>Create new draft version</button>}</>}
     </div></section></div>
-    {current && <ConfirmDialog title={`${current.label}?`} danger={current.danger} summary={<><p>{current.action === "approve" ? "Publishing makes this version the approved configuration and deprecates the previous published version." : current.action === "revoke" ? "A revoked version can never be used again." : "This lifecycle change is recorded with your identity."}</p><dl className="evidence-list compact-evidence">{field("Blueprint", detail.data?.name)}{field("Version", versionNumber)}{field("Reason", reason.trim() || "None")}</dl></>} confirmLabel={current.label} onCancel={() => setPending(null)} onConfirm={() => void run(() => apiFetch(`${base}/${versionNumber}/${current.action}`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), `${current.label} recorded.`)}/>}
+    {current && <ConfirmDialog title={`${current.label}?`} danger={current.danger} summary={<><p>{current.action === "approve" ? "Publishing makes this version the approved configuration and deprecates the previous published version." : current.action === "revoke" ? "A revoked version can never be used again." : "This lifecycle change is recorded with your identity."}</p><dl className="evidence-list compact-evidence">{field("Blueprint", detail.data?.name)}{field("Version", versionNumber)}{field("Reason", reason.trim() || "None")}</dl></>} busy={saving} confirmLabel={current.label} onCancel={() => setPending(null)} onConfirm={() => run(() => apiFetch(`${base}/${versionNumber}/${current.action}`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), `${current.label} recorded.`)}/>}
   </>;
 }
 
@@ -470,7 +530,8 @@ export function AgentWorkspace({ principalId }: { principalId?: string }) {
   const [agentAsset, setAgentAsset] = useState("");
   const [owner, setOwner] = useState("");
   const [reason, setReason] = useState("");
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState<string | Error>("");
+  const { save, saving } = useWorkspaceMutation();
   const [pending, setPending] = useState<string | null>(null);
   const list = useData<Row>("agents", "agents", !principalId);
   const detail = useData<Row>("agent", `agents/${encodeURIComponent(principalId ?? "")}`, Boolean(principalId));
@@ -478,10 +539,12 @@ export function AgentWorkspace({ principalId }: { principalId?: string }) {
   const inventory = useData<Row>("ai-assets", `ai-assets?account_id=${inventoryAccount}`, canManage && /^\d{12}$/.test(inventoryAccount));
   const agentAssets = ((inventory.data?.assets as Row[] | undefined) ?? []).filter((asset) => asset.kind === "AGENT");
   const agentName = (id: unknown) => text(agentAssets.find((asset) => asset.asset_id === id)?.external_id ?? id);
-  const run = async (fn: () => Promise<unknown>, done: string) => {
+  const run = (fn: () => Promise<unknown>, done: string) => save(async () => {
     try { await fn(); setMessage(done); setPending(null); setReason(""); setOwner(""); await qc.invalidateQueries(); }
-    catch (error) { setPending(null); setMessage(error instanceof Error ? error.message : "The request failed."); }
-  };
+    catch (error) { setPending(null); const failure = toApiError(error);
+      setMessage(failure);
+      if (failure.status === 409 || failure.status === 412) await qc.invalidateQueries(); }
+  });
 
   if (!principalId) {
     const rows = (list.data?.agents as Row[] | undefined) ?? [];
@@ -491,7 +554,7 @@ export function AgentWorkspace({ principalId }: { principalId?: string }) {
     }, "Agent registered; waiting for the owner to accept.");
     return <>
       <Heading eyebrow="AI identity governance" heading="AI agents" subtitle="Each agent has its own principal and an accountable owner who accepted it. A principal grants no access by itself."/>
-      <ErrorBox error={list.error}/>{message && <div className="notice" role="status">{message}</div>}
+      <ErrorBox error={list.error}/><ActionNotice message={message} pending={saving}/>
       <section className="panel"><SectionTitle title={canManage ? "Agent principals" : "Agents you own or may accept"} count={rows.length}/>
         {list.isLoading ? <div className="loading" role="status">Loading agents…</div> : rows.length === 0 ? <EmptyState title="No agents in this view"/> : <div className="table-wrap" tabIndex={0} role="region" aria-label="Agents table"><table><thead><tr><th>Principal</th><th>Account</th><th>Owner</th><th>Pending owner</th><th>Status</th><th></th></tr></thead><tbody>{rows.map((row) => <tr key={text(row.principal_id)}><td className="mono">{text(row.principal_id)}</td><td>{text(row.account_id)}</td><td>{text(row.owner_sub)}</td><td>{row.pending_owner_sub ? text(row.pending_owner_sub) : "—"}</td><td><StatusBadge value={row.status}/></td><td><Link className="row-link" href={`/agents/${encodeURIComponent(String(row.principal_id))}`}>Open agent</Link></td></tr>)}</tbody></table></div>}
       </section>
@@ -521,7 +584,7 @@ export function AgentWorkspace({ principalId }: { principalId?: string }) {
   return <>
     <div className="breadcrumb-link"><Link className="row-link" href="/agents">← AI agents</Link></div>
     <Heading eyebrow="Agent principal" heading={agentName(detail.data?.agent_asset_id)} subtitle={`${text(principalId)} · ${text(detail.data?.account_id)}`}/>
-    <ErrorBox error={detail.error}/>{message && <div className="notice" role="status">{message}</div>}
+    <ErrorBox error={detail.error}/><ActionNotice message={message} pending={saving}/>
     <section className="cards"><MetricCard label="Status" value={<StatusBadge value={status}/>} note="Decommissioned principals are never reused"/><MetricCard label="Effective now" value={<StatusBadge value={effective?.effective ? "APPROVED" : "BLOCKED"}/>} note="Active, in the inventory, and owned by a listed owner"/><MetricCard label="Owner" value={text(detail.data?.owner_sub)} note={detail.data?.pending_owner_sub ? `Waiting for ${text(detail.data?.pending_owner_sub)} to accept` : "Accepted while signed in"}/></section>
     {effective && !effective.effective && <div className="notice warning"><strong>This agent cannot act right now.</strong><ul>{((effective.problems as string[] | undefined) ?? []).map((problem) => <li key={problem}>{problem}</li>)}</ul></div>}
     <div className="detail-grid"><div className="stack">
@@ -538,7 +601,7 @@ export function AgentWorkspace({ principalId }: { principalId?: string }) {
       {!canAccept && !(canManage && status !== "DECOMMISSIONED") && <p className="secondary">No action is available to you for this agent.</p>}
     </div></section></div>
     {detail.data && <AgentRuntime principalId={principalId} isOwner={Boolean(subject) && detail.data.owner_sub === subject} canManage={canManage}/>}
-    {current && <ConfirmDialog title={`${current.label}?`} danger={current.danger} summary={<><p>{current.action === "decommission" ? "A decommissioned principal can never be used again; registering the agent later creates a new principal." : "This change is recorded with your identity."}</p><dl className="evidence-list compact-evidence">{field("Principal", principalId)}{field("Reason", reason.trim())}</dl></>} confirmLabel={current.label} onCancel={() => setPending(null)} onConfirm={() => void run(() => apiFetch(`${base}/${current.action}`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), `${current.label} recorded.`)}/>}
+    {current && <ConfirmDialog title={`${current.label}?`} danger={current.danger} summary={<><p>{current.action === "decommission" ? "A decommissioned principal can never be used again; registering the agent later creates a new principal." : "This change is recorded with your identity."}</p><dl className="evidence-list compact-evidence">{field("Principal", principalId)}{field("Reason", reason.trim())}</dl></>} busy={saving} confirmLabel={current.label} onCancel={() => setPending(null)} onConfirm={() => run(() => apiFetch(`${base}/${current.action}`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), `${current.label} recorded.`)}/>}
   </>;
 }
 
@@ -556,11 +619,15 @@ function AgentRuntime({ principalId, isOwner, canManage }: { principalId: string
   const [days, setDays] = useState("7");
   const [reason, setReason] = useState("");
   const [token, setToken] = useState<Row | null>(null);
-  const [message, setMessage] = useState("");
-  const run = async (fn: () => Promise<unknown>, done: string) => {
+  const [confirmation, setConfirmation] = useState<{ label: string; effect: string; action: () => Promise<unknown> } | null>(null);
+  const [message, setMessage] = useState<string | Error>("");
+  const { save, saving } = useWorkspaceMutation();
+  const run = (fn: () => Promise<unknown>, done: string) => save(async () => {
     try { await fn(); setMessage(done); setReason(""); await qc.invalidateQueries(); }
-    catch (error) { setMessage(error instanceof Error ? error.message : "The request failed."); }
-  };
+    catch (error) { const failure = toApiError(error);
+      setMessage(failure);
+      if (failure.status === 409 || failure.status === 412) await qc.invalidateQueries(); }
+  });
   const blueprintsOffered = (offered.data?.blueprints as Row[] | undefined) ?? [];
   const chosen = blueprintsOffered.find((item) => item.blueprint_id === blueprintId);
   const delegations = (delegationsData.data?.delegations as Row[] | undefined) ?? [];
@@ -571,15 +638,29 @@ function AgentRuntime({ principalId, isOwner, canManage }: { principalId: string
   const issue = (delegationId: unknown) => run(async () => setToken(await apiFetch<Row>(`${base}/delegations/${encodeURIComponent(String(delegationId))}/credentials`, { method: "POST", body: JSON.stringify({ ttl_seconds: 900 }) })), "Credential issued. Copy it now; it is not shown again.");
 
   return <>
-    {message && <div className="notice" role="status">{message}</div>}
+    {confirmation && <ConfirmDialog title={`${confirmation.label}?`} summary={confirmation.effect}
+      confirmLabel={confirmation.label} danger busy={saving} onCancel={() => setConfirmation(null)}
+      onConfirm={async () => {
+        await run(confirmation.action, "The change was recorded.");
+        setConfirmation(null);
+      }}/>}
+    <ActionNotice message={message} pending={saving}/>
     {token && <section className="panel"><SectionTitle title="New agent credential" detail={`Expires ${displayDate(token.expires_at)}. Give it to the agent runtime; it is shown only once.`}/><div className="panel-body"><label htmlFor="agent-token">Credential</label><textarea id="agent-token" className="textarea mono" readOnly value={text(token.token)}/><button className="button form-space" onClick={() => setToken(null)}>Hide credential</button></div></section>}
     <section className="panel"><SectionTitle title="Delegations" detail="Tools of one published Blueprint the owner lets this agent use, until expiry" count={delegations.length}/><div className="panel-body">
       <ErrorBox error={delegationsData.error}/>
       {delegations.length === 0 ? <EmptyState title="No delegations"/> : <div className="table-wrap" tabIndex={0} role="region" aria-label="Delegations table"><table><thead><tr><th>Blueprint</th><th>Version</th><th>Tools</th><th>Expires</th><th>State</th><th>Credentials</th><th></th></tr></thead><tbody>{delegations.map((row) => {
         const active = row.state === "ACTIVE";
         const live = ((row.credentials as Row[] | undefined) ?? []).filter((c) => !c.revoked_at && new Date(String(c.expires_at)) > new Date());
-        return <tr key={text(row.delegation_id)}><td className="mono">{text(row.blueprint_id)}</td><td>{text(row.blueprint_version)}</td><td>{((row.tools as string[] | undefined) ?? []).length}</td><td>{displayDate(row.expires_at)}</td><td><StatusBadge value={row.state}/></td><td>{live.length} live{live.map((c) => (isOwner || canManage) && <button key={text(c.jti)} className="button form-space" onClick={() => void run(() => apiFetch(`${base}/credentials/${encodeURIComponent(String(c.jti))}/revoke`, { method: "POST" }), "Credential revoked.")}>Revoke credential {text(c.jti).slice(0, 8)}</button>)}</td>
-          <td>{active && isOwner && <button className="button primary" onClick={() => void issue(row.delegation_id)}>Issue credential</button>}{active && (isOwner || canManage) && <button className="button danger form-space" disabled={!reason.trim()} onClick={() => void run(() => apiFetch(`${base}/delegations/${encodeURIComponent(String(row.delegation_id))}/revoke`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), "Delegation revoked.")}>Revoke delegation</button>}</td></tr>;
+        return <tr key={text(row.delegation_id)}><td className="mono">{text(row.blueprint_id)}</td><td>{text(row.blueprint_version)}</td><td>{((row.tools as string[] | undefined) ?? []).length}</td><td>{displayDate(row.expires_at)}</td><td><StatusBadge value={row.state}/></td><td>{live.length} live{live.map((c) => (isOwner || canManage) && <button key={text(c.jti)} className="button form-space" disabled={saving} onClick={() => setConfirmation({
+          label: "Revoke credential", effect: "Sessions using this credential will lose access.",
+          action: () => apiFetch(`${base}/credentials/${encodeURIComponent(String(c.jti))}/revoke`, { method: "POST" }),
+        })}>Revoke credential {text(c.jti).slice(0, 8)}</button>)}</td>
+          <td>{active && isOwner && <button className="button primary" onClick={() => void issue(row.delegation_id)}>Issue credential</button>}{active && (isOwner || canManage) && <button className="button danger form-space" disabled={!reason.trim()} onClick={() => setConfirmation({
+          label: "Revoke delegation", effect: "All credentials issued for this delegation will lose gateway access.",
+          action: () => apiFetch(`${base}/delegations/${encodeURIComponent(String(row.delegation_id))}/revoke`, {
+            method: "POST", body: JSON.stringify({ reason: reason.trim() }),
+          }),
+        })}>Revoke delegation</button>}</td></tr>;
       })}</tbody></table></div>}
       {(isOwner || canManage) && <div className="field form-space"><label htmlFor="runtime-reason">Reason <span className="optional">Needed to revoke or deny</span></label><textarea id="runtime-reason" className="textarea" maxLength={4000} value={reason} onChange={(e) => setReason(e.target.value)}/></div>}
       {isOwner && <><h3>Delegate tools</h3>
@@ -594,12 +675,17 @@ function AgentRuntime({ principalId, isOwner, canManage }: { principalId: string
     <section className="panel"><SectionTitle title="Approvals" detail="Calls to approval-required tools wait for the owner; an approval covers one exact call. An agent may have 20 waiting." count={pendingApprovals.length}/><div className="panel-body">
       <ErrorBox error={approvalsData.error}/>
       {approvals.length === 0 ? <EmptyState title="No approval requests"/> : <ul className="stack">{approvals.map((item) => <li key={text(item.approval_id)} className="evidence-item"><div><StatusBadge value={item.status}/> <strong>{text(item.tool_name)}</strong> requested {displayDate(item.requested_at)}</div><pre className="policy">{JSON.stringify(item.arguments, null, 2)}</pre>
-        {item.status === "PENDING" && isOwner && <div className="form-space"><button className="button primary" onClick={() => void run(() => apiFetch(`${base}/approvals/${encodeURIComponent(String(item.approval_id))}/approve`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), "Call approved; the agent may make it once.")}>Approve this call</button> <button className="button danger" disabled={!reason.trim()} onClick={() => void run(() => apiFetch(`${base}/approvals/${encodeURIComponent(String(item.approval_id))}/deny`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), "Call denied.")}>Deny this call</button></div>}
+        {item.status === "PENDING" && isOwner && <div className="form-space"><button className="button primary" onClick={() => void run(() => apiFetch(`${base}/approvals/${encodeURIComponent(String(item.approval_id))}/approve`, { method: "POST", body: JSON.stringify({ reason: reason.trim() }) }), "Call approved; the agent may make it once.")}>Approve this call</button> <button className="button danger" disabled={!reason.trim()} onClick={() => setConfirmation({
+          label: "Deny this call", effect: "This approval request will be closed and retained in the audit history.",
+          action: () => apiFetch(`${base}/approvals/${encodeURIComponent(String(item.approval_id))}/deny`, {
+            method: "POST", body: JSON.stringify({ reason: reason.trim() }),
+          }),
+        })}>Deny this call</button></div>}
         {item.decided_by ? <div className="timeline-meta">{`Decided by ${text(item.decided_by)}${item.decision_reason ? `: ${text(item.decision_reason)}` : ""}`}</div> : null}</li>)}</ul>}
     </div></section>
     <section className="panel"><SectionTitle title="Activity" detail="Every gateway decision, stored before anything was forwarded, with the call's outcome" count={activity.length}/><div className="panel-body">
       <ErrorBox error={activityData.error}/>
-      {activity.length === 0 ? <EmptyState title="No tool calls yet"/> : <div className="table-wrap" tabIndex={0} role="region" aria-label="Agent activity table"><table><thead><tr><th>Decided</th><th>Tool</th><th>Decision</th><th>Outcome</th><th>Reasons</th><th>Execution</th><th>Evidence</th></tr></thead><tbody>{activity.map((row) => <tr key={text(row.request_id)}><td>{displayDate(row.decided_at)}</td><td>{text(row.tool_name)}</td><td><StatusBadge value={row.decision}/></td><td>{row.outcome ? <StatusBadge value={row.outcome}/> : "Not forwarded"}</td><td>{((row.reasons as string[] | undefined) ?? []).join("; ")}</td><td className="mono">{text(row.execution_id).slice(0, 8)}{row.claimed_parent_execution_id ? ` ← ${text(row.claimed_parent_execution_id).slice(0, 8)} (claimed by agent)` : ""}</td><td>{row.evidence_verified ? "Hash verified" : "Hash mismatch"}</td></tr>)}</tbody></table></div>}
+      {activity.length === 0 ? <EmptyState title="No tool calls yet"/> : <div className="table-wrap" tabIndex={0} role="region" aria-label="Agent activity table"><table><thead><tr><th>Decided</th><th>Tool</th><th>Decision</th><th>Outcome</th><th>Reasons</th><th>Execution</th><th>Evidence</th></tr></thead><tbody>{activity.map((row) => <tr key={text(row.request_id)}><td>{displayDate(row.decided_at)}</td><td>{text(row.tool_name)}</td><td><StatusBadge value={row.decision}/></td><td>{row.outcome ? <StatusBadge value={row.outcome}/> : "Not forwarded"}</td><td>{((row.reasons as string[] | undefined) ?? []).join("; ")}</td><td className="mono">{text(row.execution_id).slice(0, 8)}{row.verified_parent_execution_id ? ` ← ${text(row.verified_parent_execution_id).slice(0, 8)} (verified)` : row.claimed_parent_execution_id ? ` ← ${text(row.claimed_parent_execution_id).slice(0, 8)} (unverified claim)` : ""}</td><td>{row.evidence_verified ? "Hash verified" : "Hash mismatch"}</td></tr>)}</tbody></table></div>}
     </div></section>
   </>;
 }
@@ -607,14 +693,25 @@ function AgentRuntime({ principalId, isOwner, canManage }: { principalId: string
 function ToolAttestations({ account, assets, run }: { account: string; assets: Row[]; run: (fn: () => Promise<unknown>, done: string) => Promise<void> }) {
   const [evidence, setEvidence] = useState<Record<string, string>>({});
   const tools = assets.filter((asset) => asset.kind === "TOOL" && ["LOW", "MEDIUM"].includes(assetRisk(asset)));
-  const attest = (asset: Row, capability: string) => run(() => apiFetch(`ai-assets/${encodeURIComponent(String(asset.asset_id))}/attestations`, { method: "POST", body: JSON.stringify({ account_id: account, capability, evidence: (evidence[String(asset.asset_id)] ?? "").trim() }) }), `Attested ${text(asset.external_id)} as ${capability}.`);
-  return <section className="panel"><SectionTitle title="Tool attestations" detail="A tool's name only suggests what it does. Confirm the real behaviour before any Blueprint may allow it without per-call approval; a contract change needs a new attestation." count={tools.length}/><div className="panel-body">
+  const [reasons, setReasons] = useState<Record<string, string>>({});
+  const attest = (asset: Row, capability: string, disputed = false) => {
+    const id = String(asset.asset_id);
+    return run(() => apiFetch(`ai-assets/${encodeURIComponent(id)}/attestations`, {
+      method: "POST",
+      body: JSON.stringify({ account_id: account, capability, evidence: evidence[id]?.trim(),
+        override_reason: reasons[id]?.trim() || undefined, disputed }),
+    }), disputed ? `Classification disputed for ${text(asset.external_id)}.` : `Attested ${text(asset.external_id)} as ${capability}.`);
+  };
+  return <section className="panel"><SectionTitle title="Tool attestations" detail="A tool's name only suggests what it does. Confirm the real behaviour before any Blueprint may allow it without per-call approval; contract and classification-policy changes require a current attestation." count={tools.length}/><div className="panel-body">
     {tools.length === 0 ? <EmptyState title="No low or medium risk tools in this inventory"/> : <ul className="stack">{tools.map((asset) => {
       const id = String(asset.asset_id);
       const current = asset.attestation as Row | null | undefined;
-      return <li key={`${id}-${text(asset.source_name)}`} className="evidence-item"><div><strong>{text(asset.external_id)}</strong> <StatusBadge value={assetRisk(asset)}/> {current ? `Attested ${text(current.capability)} by ${text(current.attested_by)}` : "Not attested"}</div>
-        {!current && <><div className="field form-space"><label htmlFor={`attest-${id}`}>Evidence for {text(asset.external_id)}</label><textarea id={`attest-${id}`} className="textarea" maxLength={4000} value={evidence[id] ?? ""} onChange={(e) => setEvidence({ ...evidence, [id]: e.target.value })}/></div>
-          <button className="button" disabled={!(evidence[id] ?? "").trim()} onClick={() => void attest(asset, "READ")}>Attest read-only</button> <button className="button" disabled={!(evidence[id] ?? "").trim()} onClick={() => void attest(asset, "WRITE")}>Attest writes data</button></>}</li>;
+      return <li key={`${id}-${text(asset.source_name)}`} className="evidence-item"><div><strong>{text(asset.external_id)}</strong> <StatusBadge value={assetRisk(asset)}/> {current ? `${pretty(current.disposition)} · ${text(current.capability)} by ${text(current.attested_by)}` : "Not attested"}</div>
+        {<><div className="field form-space"><label htmlFor={`attest-${id}`}>Evidence for {text(asset.external_id)}</label><textarea id={`attest-${id}`} className="textarea" maxLength={4000} value={evidence[id] ?? ""} onChange={(e) => setEvidence({ ...evidence, [id]: e.target.value })}/></div>
+          <div className="field form-space"><label htmlFor={`override-${id}`}>Override or dispute reason</label><input id={`override-${id}`} className="input" maxLength={4000} value={reasons[id] ?? ""} onChange={(event) => setReasons({ ...reasons, [id]: event.target.value })}/></div>
+          <button className="button" disabled={!evidence[id]?.trim() || ((asset.attributes as Row | undefined)?.capability !== "READ" && !reasons[id]?.trim())} onClick={() => void attest(asset, "READ")}>Attest read-only</button>
+          <button className="button" disabled={!evidence[id]?.trim() || ((asset.attributes as Row | undefined)?.capability !== "WRITE" && !reasons[id]?.trim())} onClick={() => void attest(asset, "WRITE")}>Attest writes data</button>
+          <button className="button" disabled={!evidence[id]?.trim() || !reasons[id]?.trim()} onClick={() => void attest(asset, current?.capability === "WRITE" ? "WRITE" : "READ", true)}>Dispute classification</button></>}</li>;
     })}</ul>}
   </div></section>;
 }

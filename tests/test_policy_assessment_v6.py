@@ -114,3 +114,18 @@ def test_malformed_types_are_not_stringified_into_rules():
     assert result["risk_severity"] == "UNKNOWN"
     assert result["assessment_status"] == "PARTIAL"
     assert "MALFORMED_OR_MISSING_ACTION" in result["reason_codes"]
+
+
+def test_ordinary_deny_keeps_pattern_severity_but_lowers_confidence():
+    from common.policy_assessment import assess_document
+
+    allow = {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::example/object"}
+    deny = {**allow, "Effect": "Deny"}
+    before = assess_document({"Version": "2012-10-17", "Statement": [allow]}, "IDENTITY", "123456789012")
+    after = assess_document({"Version": "2012-10-17", "Statement": [allow, deny]}, "IDENTITY", "123456789012")
+    assert before["assessment_status"] == "SUPPORTED"
+    assert after["risk_severity"] == before["risk_severity"]
+    assert after["assessment_status"] == "PARTIAL"
+    assert after["assessment_confidence"] != "HIGH"
+    assert after["manual_review_required"]
+    assert after["effective_access_evaluated"] is False

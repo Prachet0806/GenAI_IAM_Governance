@@ -65,7 +65,7 @@ def test_missing_and_legacy_column_only_summary(tmp_path, monkeypatch):
         "summary": None, "provenance_state": "missing",
         "generation_id": None, "source": None, "model": None,
         "prompt_version": None, "generated_at": None,
-        "validated_artifact": False,
+        "validated_artifact": False, "effective_access_evaluated": False,
     }
 
     with db.get_connection() as conn:

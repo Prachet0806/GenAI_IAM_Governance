@@ -109,6 +109,12 @@ class Database:
             i += 1
         return "".join(out)
 
+    def json_text(self, column: str, key: str) -> str:
+        """Build a JSON text projection from internal SQL identifiers and keys."""
+        if self._is_sqlite_now():
+            return f"json_extract({column}, '$.{key}')"
+        return f"({column}::jsonb ->> '{key}')"
+
     def execute(self, cursor, sql: str, params: Iterable[Any] = ()):
         prepared = self.prepare_sql(sql)
         # Avoid passing empty params to drivers that expect placeholders

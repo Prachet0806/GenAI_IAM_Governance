@@ -1,5 +1,6 @@
 """Staging-only path actions, immutable approval evidence, and crash recovery."""
 
+import json
 import sqlite3
 import uuid
 
@@ -244,6 +245,7 @@ def test_changed_policy_blocks_action_and_records_preflight(
         events = repo.remediation_history(conn, review_id)["action_events"]
         assert events[-1]["event_type"] == "PREFLIGHT_REJECTED"
         assert events[-1]["evidence"]["reason"] == "policy_document_changed"
+        assert events[-1]["evidence"]["failure_code"] == "POLICY_CHANGED"
 
 
 def test_projection_only_approval_cannot_authorize_action(
@@ -475,3 +477,48 @@ def test_floci_cannot_execute_an_aws_sourced_review(prepared_review, monkeypatch
     outcome = remediation.remediate_access(None, None)
     assert outcome["remediated"] == 0
     assert outcome["skipped"] == 1
+
+
+def test_failed_postflight_database_write_recovers_without_repeating_action(prepared_review, monkeypatch):
+    import sqlite3
+
+    review_id = prepared_review()
+    fake = FakeIam()
+    monkeypatch.setattr(remediation, "_get_iam_client", lambda: fake)
+    real_event = remediation._event
+
+    def fail_verified(conn, attempt_id, review_id, approval_id, kind, *args):
+        if kind == "ACTION_VERIFIED":
+            raise sqlite3.OperationalError("simulated database outage")
+        return real_event(conn, attempt_id, review_id, approval_id, kind, *args)
+
+    monkeypatch.setattr(remediation, "_event", fail_verified)
+    assert remediation.remediate_access(None, None)["failed"] == 1
+    assert fake.actions == 1
+    with db.get_connection() as conn:
+        assert repo.pending_remediation_intent(conn, review_id)
+    monkeypatch.setattr(remediation, "_event", real_event)
+    assert remediation.remediate_access(None, None)["remediated"] == 1
+    assert fake.actions == 1
+
+
+def test_worker_lease_expiring_during_final_read_prevents_mutation(prepared_review, monkeypatch, capsys):
+    review_id = prepared_review()
+    fake = FakeIam()
+    monkeypatch.setattr(remediation, "_get_iam_client", lambda: fake)
+    renew = repo.renew_remediation_claim
+    renewals = 0
+
+    def expire_during_final_read(*args):
+        nonlocal renewals
+        renewals += 1
+        return renew(*args) if renewals < 3 else False
+
+    monkeypatch.setattr(repo, "renew_remediation_claim", expire_during_final_read)
+    assert remediation.remediate_access(None, None)["skipped"] == 1
+    assert fake.actions == 0
+    output = capsys.readouterr().out
+    assert any(json.loads(line).get("details", {}).get("failure_code") == "LEASE_EXPIRED"
+               for line in output.splitlines() if line.startswith("{"))
+    with db.get_connection() as conn:
+        assert repo.pending_remediation_intent(conn, review_id)

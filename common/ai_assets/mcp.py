@@ -15,6 +15,7 @@ import ssl
 import urllib.parse
 from datetime import datetime, timezone
 
+from common import config
 from common.ai_assets import models, registry
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -64,6 +65,7 @@ def classify_tool(name: str, annotations: dict | None = None) -> dict:
             "classification_version": CLASSIFICATION_VERSION}
 
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SECRET_QUERY = re.compile(r"(token|key|secret|password|passwd|auth|sig|credential)", re.I)
 
 
@@ -76,20 +78,25 @@ def _allowed_host(host: str) -> bool:
 
 
 def resolve_destination(url: str) -> tuple[urllib.parse.SplitResult, str]:
-    """Check an MCP URL and pick the one address every request of this operation will use.
+    parts, addresses = _resolve_addresses(url)
+    return parts, addresses[0]
+
+
+def _resolve_addresses(url: str) -> tuple[urllib.parse.SplitResult, tuple[str, ...]]:
+    """Validate every resolved address and freeze the candidates for this operation.
 
     Resolving once and connecting only to that address stops a DNS answer that changes
     mid-operation (rebinding) from moving the connection, and the bearer token with it.
     """
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").lower()
-    local_dev = os.getenv("MCP_ALLOW_PRIVATE_NETWORK", "").lower() == "true"
+    # The exception reaches this machine only, so a flag left on cannot open the private network.
+    local_dev = config.mcp_loopback_enabled() and host in _LOOPBACK_HOSTS
     if parts.username is not None or parts.password is not None:
         raise ValueError("MCP server URL must not contain credentials")
     if any(_SECRET_QUERY.search(name) for name, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)):
         raise ValueError("MCP server URL must not carry credentials in its query")
-    if not (parts.scheme == "https" or (parts.scheme == "http" and local_dev
-                                         and host in {"localhost", "127.0.0.1", "::1"})):
+    if not (parts.scheme == "https" or (parts.scheme == "http" and local_dev)):
         raise ValueError("MCP server URL must be https (http only for localhost in local development)")
     if not host or not _allowed_host(host):
         raise ValueError(f"MCP host {host!r} is not in MCP_ALLOWED_HOSTS")
@@ -98,11 +105,14 @@ def resolve_destination(url: str) -> tuple[urllib.parse.SplitResult, str]:
         answers = {info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
     except OSError as exc:
         raise ValueError(f"MCP host {host!r} does not resolve") from exc
-    addresses = sorted(ipaddress.ip_address(a.split("%")[0]) for a in answers)
+    # IPv4 and IPv6 objects do not compare with each other; IPv4 first.
+    addresses = sorted((ipaddress.ip_address(a.split("%")[0]) for a in answers), key=lambda a: (a.version, int(a)))
     # Every answer must be public, so a mixed answer cannot slip in an internal address.
-    if not addresses or not (local_dev or all(a.is_global and not a.is_multicast for a in addresses)):
+    effective = [getattr(address, "ipv4_mapped", None) or address for address in addresses]
+    if not effective or not all(a.is_loopback if local_dev else a.is_global and not (
+            a.is_multicast or a.is_reserved) for a in effective):
         raise ValueError(f"MCP host {host!r} resolves to a private, loopback, link-local or reserved address")
-    return parts, str(addresses[0])
+    return parts, tuple(map(str, addresses))
 
 
 class _PinnedHTTPS(http.client.HTTPSConnection):
@@ -114,7 +124,11 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
 
     def connect(self):
         sock = socket.create_connection((self._address, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except OSError:
+            sock.close()
+            raise
 
 
 class _PinnedHTTP(http.client.HTTPConnection):
@@ -132,10 +146,10 @@ def http_rpc(url: str, bearer_token: str | None = None):
     The URL is checked and resolved before any request, so a bearer token is only ever
     sent to an approved host at the address validated here. Redirects are not followed.
     """
-    parts, address = resolve_destination(url)
+    parts, addresses = _resolve_addresses(url)
     connection = _PinnedHTTPS if parts.scheme == "https" else _PinnedHTTP
     target = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
-    state = {"session": None, "id": 0}
+    state = {"session": None, "id": 0, "address": None}
 
     def rpc(method: str, params: dict | None = None, notify: bool = False):
         body = {"jsonrpc": "2.0", "method": method, "params": params or {}}
@@ -150,7 +164,17 @@ def http_rpc(url: str, bearer_token: str | None = None):
             headers["Mcp-Session-Id"] = state["session"]
         if method != "initialize":
             headers["MCP-Protocol-Version"] = PROTOCOL_VERSION
-        conn = connection(parts.hostname, parts.port, address, TIMEOUT_SECONDS)
+        candidates = (state["address"],) if state["address"] else addresses
+        for address in candidates:
+            conn = connection(parts.hostname, parts.port, address, TIMEOUT_SECONDS)
+            try:
+                conn.connect()
+                break
+            except OSError:
+                conn.close()
+                if address == candidates[-1]:
+                    raise
+        state["address"] = address
         try:
             conn.request("POST", target, json.dumps(body).encode(), headers)
             response = conn.getresponse()

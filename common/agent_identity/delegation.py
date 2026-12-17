@@ -24,7 +24,7 @@ MAX_DELEGATION = timedelta(days=30)
 MAX_CREDENTIAL_SECONDS = 3600
 _DELEGATION_FIELDS = ("delegation_id", "account_id", "principal_id", "blueprint_id", "blueprint_version",
                       "blueprint_sha256", "tools", "granted_by", "granted_at", "expires_at", "status",
-                      "revoked_by", "revoked_at", "revoke_reason")
+                      "revoked_by", "revoked_at", "revoke_reason", "owner_event_seq")
 
 
 class CredentialRejected(ValueError):
@@ -81,6 +81,13 @@ def load(conn, account_id: str, delegation_id: str) -> dict | None:
 
 def grant(conn, account_id: str, principal_id: str, blueprint_id: str, tools: list[str],
           expires_at: str, actor_sub: str, reason: str | None = None) -> str:
+    cur = conn.cursor()
+    if db._is_sqlite_now():
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+    else:
+        db.execute(cur, "SELECT 1 FROM agent_principals WHERE principal_id=? AND account_id=? FOR SHARE",
+                   (principal_id, account_id))
     principal = agents.load(conn, account_id, principal_id)
     if principal is None:
         raise ValueError("Agent principal not found")
@@ -106,14 +113,33 @@ def grant(conn, account_id: str, principal_id: str, blueprint_id: str, tools: li
     if not now < expiry <= now + MAX_DELEGATION:
         raise ValueError("Delegation must expire in the future and within 30 days")
     delegation_id = str(uuid.uuid4())
-    cur = conn.cursor()
+    db.execute(cur, """SELECT MAX(seq) FROM agent_principal_events WHERE principal_id=? AND account_id=?
+        AND event='OWNER_ACCEPTED'""", (principal_id, account_id))
+    owner_event_seq = cur.fetchone()[0]
+    if owner_event_seq is None:
+        raise ValueError("Agent ownership has no acceptance record")
     db.execute(cur, """INSERT INTO agent_delegations
         (delegation_id,account_id,principal_id,blueprint_id,blueprint_version,blueprint_sha256,tools,
-         granted_by,granted_at,expires_at,status) VALUES (?,?,?,?,?,?,?,?,?,?,'ACTIVE')""",
+         granted_by,granted_at,expires_at,owner_event_seq,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,'ACTIVE')""",
         (delegation_id, account_id, principal_id, blueprint_id, check["version"], check["content_sha256"],
-         json.dumps(chosen), actor_sub, _iso(now), _iso(expiry)))
+         json.dumps(chosen), actor_sub, _iso(now), _iso(expiry), owner_event_seq))
     _event(cur, account_id, delegation_id, "GRANTED", actor_sub, reason=reason)
     return delegation_id
+
+
+def ownership_matches(conn, grant: dict, principal: dict) -> bool:
+    """Verify that the owner who granted access still holds the same tenure."""
+    if principal["owner_sub"] != grant["granted_by"]:
+        return False
+    cur = conn.cursor()
+    if grant["owner_event_seq"] is not None:
+        db.execute(cur, """SELECT MAX(seq) FROM agent_principal_events WHERE principal_id=? AND account_id=?
+            AND event='OWNER_ACCEPTED'""", (grant["principal_id"], grant["account_id"]))
+        return cur.fetchone()[0] == grant["owner_event_seq"]
+    db.execute(cur, """SELECT 1 FROM agent_principal_events WHERE principal_id=? AND account_id=?
+        AND event='OWNER_ACCEPTED' AND owner_sub<>? AND recorded_at>=? LIMIT 1""",
+        (grant["principal_id"], grant["account_id"], grant["granted_by"], grant["granted_at"]))
+    return cur.fetchone() is None
 
 
 def _may_manage(conn, account_id, delegation, actor_sub, is_admin) -> bool:
@@ -152,6 +178,8 @@ def issue_credential(conn, account_id: str, delegation_id: str, actor_sub: str,
     expiry = parse_time(delegation["expires_at"])
     if delegation["status"] != "ACTIVE" or expiry <= now:
         raise ValueError("Delegation is revoked or expired")
+    if not ownership_matches(conn, delegation, principal):
+        raise ValueError("Delegation was granted during a previous ownership tenure")
     if not agents.check_effective(conn, account_id, principal["principal_id"])["effective"]:
         raise ValueError("Agent principal is not effective")
     if not 60 <= int(ttl_seconds) <= MAX_CREDENTIAL_SECONDS:
@@ -199,7 +227,14 @@ def verify_credential(conn, token: str) -> dict:
     if (not row or row[4] is not None or (row[0], row[1], row[2]) != (
             claims.get("did"), claims["sub"], claims.get("acct")) or parse_time(row[3]) <= _now()):
         raise CredentialRejected("Agent credential is revoked or unknown")
-    return {"jti": claims["jti"], "delegation_id": row[0], "principal_id": row[1], "account_id": row[2]}
+    delegation_id, principal_id, account_id = row[:3]
+    grant = load(conn, account_id, delegation_id)
+    principal = agents.load(conn, account_id, principal_id)
+    if (not grant or grant["status"] != "ACTIVE" or parse_time(grant["expires_at"]) <= _now()
+            or not principal or not ownership_matches(conn, grant, principal)
+            or not agents.check_effective(conn, account_id, principal_id)["effective"]):
+        raise CredentialRejected("Agent delegation or principal is no longer effective")
+    return {"jti": claims["jti"], "delegation_id": delegation_id, "principal_id": principal_id, "account_id": account_id}
 
 
 def delegable(conn, account_id: str, principal_id: str) -> list[dict]:
@@ -225,9 +260,12 @@ def list_delegations(conn, account_id: str, principal_id: str) -> list[dict]:
         WHERE account_id=? AND principal_id=? ORDER BY granted_at DESC""", (account_id, principal_id))
     rows = [dict(zip(_DELEGATION_FIELDS, row)) for row in cur.fetchall()]
     now = _now()
+    principal = agents.load(conn, account_id, principal_id)
     for row in rows:
         row["tools"] = json.loads(row["tools"])
         row["state"] = row["status"] if row["status"] == "REVOKED" or parse_time(row["expires_at"]) > now else "EXPIRED"
+        if row["state"] == "ACTIVE" and not ownership_matches(conn, row, principal):
+            row["state"] = "OWNER_CHANGED"
         db.execute(cur, """SELECT jti,issued_by,issued_at,expires_at,revoked_at FROM agent_credentials
             WHERE delegation_id=? ORDER BY issued_at DESC""", (row["delegation_id"],))
         row["credentials"] = [dict(zip(("jti", "issued_by", "issued_at", "expires_at", "revoked_at"), c))

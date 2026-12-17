@@ -1,0 +1,1 @@
+-- Shared migration applies to this database.
