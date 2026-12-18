@@ -1,6 +1,11 @@
 # IAM and AI Agent Access Governance
 
-*GenAI_IAM_Governance · `upgrade`*
+[![CI](https://github.com/Prachet0806/GenAI_IAM_Governance/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Prachet0806/GenAI_IAM_Governance/actions/workflows/ci.yml)
+
+**At a glance**
+- **What:** governance for AWS IAM / Identity Center access and for AI agents calling MCP tools. Deterministic rules decide; an optional LLM only explains.
+- **Stack:** Python 3.12, FastAPI, 7 Lambda-style handlers (discovery, risk evaluation, review generation, AI explanation, remediation), PostgreSQL/SQLite, Next.js + TypeScript frontend, Docker (API and frontend images).
+- **CI (GitHub Actions, 6 jobs):** unit tests; PostgreSQL migration and concurrency tests; AWS SDK integration against the Floci AWS emulator; lifecycle runs with crash and HTTP fault injection on a seeded 100-user account; frontend typecheck, lint, unit and Playwright E2E with an OpenAPI→TypeScript contract-drift check; container builds.
 
 An evidence-first governance engine for two kinds of identity:
 
@@ -128,4 +133,4 @@ Use `.env.example` as the configuration inventory. Key groups are `DB_URL`; AWS/
 
 Keep secrets outside Git.
 
-Run `python scripts/migrate.py` before workers/API. Ordered SQL migrations are checksum-verified and applied transactionally; change schema with a **new** numbered migration, never an edited applied file. Export artifacts use unique run paths under `reports/`; `LOCAL_ONLY=true` skips S3. The CI workflow defines SQLite/PostgreSQL, Floci, frontend unit/browser/build, and image checks, but its existence is not a hosted result at this revision. Mocked browser journeys do not prove real OIDC/API/AWS behavior. Live AWS, Identity Center, provider, MCP, S3, and production deployment require separate controlled acceptance.
+Run `python scripts/migrate.py` before workers/API. Ordered SQL migrations are checksum-verified and applied transactionally; change schema with a **new** numbered migration, never an edited applied file. Export artifacts use unique run paths under `reports/`; `LOCAL_ONLY=true` skips S3. CI (badge above) runs SQLite/PostgreSQL, Floci, frontend unit/browser/build, and image checks on every push and pull request. Mocked browser journeys do not prove real OIDC/API/AWS behavior. Live AWS, Identity Center, provider, MCP, S3, and production deployment require separate controlled acceptance.
