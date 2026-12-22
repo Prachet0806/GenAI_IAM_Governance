@@ -131,6 +131,18 @@ def get_max_discovery_age_hours() -> int:
         return 24
 
 
+def get_ai_inventory_max_age_hours() -> int:
+    """Maximum age of the newest inventory report before governance paths call it stale."""
+    try:
+        return max(1, min(int(os.getenv("AI_INVENTORY_MAX_AGE_HOURS", "168")), 8760))
+    except (TypeError, ValueError):
+        return 168
+
+
+def unified_governance_enabled() -> bool:
+    return _get_bool("ENABLE_UNIFIED_GOVERNANCE", False)
+
+
 def get_allowlist() -> set:
     return _parse_list("REMEDIATION_ALLOWLIST")
 

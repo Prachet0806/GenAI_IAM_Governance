@@ -439,6 +439,62 @@
         "title": "ReviewerAssignmentRequest",
         "type": "object"
       },
+      "RuntimeIdentityRequest": {
+        "properties": {
+          "account_id": {
+            "maxLength": 12,
+            "minLength": 12,
+            "pattern": "^\\d{12}$",
+            "title": "Account Id",
+            "type": "string"
+          },
+          "edge_type": {
+            "default": "CONFIGURED_TO_AUTHENTICATE_AS",
+            "enum": [
+              "CONFIGURED_TO_AUTHENTICATE_AS",
+              "CONFIGURED_HOSTED_AS"
+            ],
+            "title": "Edge Type",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "server_asset_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Server Asset Id",
+            "type": "string"
+          },
+          "target_ref": {
+            "maxLength": 640,
+            "minLength": 1,
+            "title": "Target Ref",
+            "type": "string"
+          },
+          "target_type": {
+            "enum": [
+              "IAM_ROLE",
+              "IAM_USER",
+              "NON_AWS"
+            ],
+            "title": "Target Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "server_asset_id",
+          "target_type",
+          "target_ref",
+          "reason"
+        ],
+        "title": "RuntimeIdentityRequest",
+        "type": "object"
+      },
       "ToolAttestationRequest": {
         "properties": {
           "account_id": {
@@ -3404,6 +3460,101 @@
           }
         ],
         "summary": "Verify Audit Export"
+      }
+    },
+    "/governance/paths": {
+      "get": {
+        "operationId": "get_paths_governance_paths_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "template",
+            "required": true,
+            "schema": {
+              "const": "E1",
+              "title": "Template",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "subject",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Subject",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Paths"
+      }
+    },
+    "/governance/runtime-identities": {
+      "post": {
+        "operationId": "declare_runtime_identity_governance_runtime_identities_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeIdentityRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Declare Runtime Identity"
       }
     },
     "/health": {

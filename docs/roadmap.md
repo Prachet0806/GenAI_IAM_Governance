@@ -15,7 +15,7 @@ Status (local `upgrade` worktree, 2026-11-25): the deterministic Release 1 path 
 | **5. Automation**: `FIN-60`–`FIN-65` | Action-specific, independently approved remediation plans. | Deterministic pre/postflight, fencing, recovery, separate live staging approval. |
 | **6. Compliance assistance**: `FIN-66`–`FIN-70` | Period/control-bound evidence and draft narratives. | Framework version, exceptions, human attestation; AI does not certify. |
 
-Releases 3–6 are separate investments, not an implementation backlog authorized by this roadmap. The proposed [unified governance architecture](unified-governance.md) is the first such investment: it is gated by its own buyer decision (G1) and does not relax any Release 1 or 2 gate. The catalogue's suggested Release 1 range included AI stories; this map assigns `FIN-31`–`FIN-37` to Release 2 and makes `FIN-38` (AI-independent operation) an invariant of every release.
+Releases 3–6 are separate investments, not an implementation backlog authorized by this roadmap. The proposed [unified governance architecture](unified-governance.md) is the first such investment: its own buyer decision (G1) was waived by the owner on 2026-12-22 without buyer evidence, and that waiver does not relax any Release 1 or 2 gate. The catalogue's suggested Release 1 range included AI stories; this map assigns `FIN-31`–`FIN-37` to Release 2 and makes `FIN-38` (AI-independent operation) an invariant of every release.
 
 ## Foundation and Release 1 work
 

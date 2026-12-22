@@ -1,6 +1,6 @@
 # Unified governance architecture (v5.2)
 
-Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). The architecture is frozen; G0 waits only for the identity provider spike. Replaces v4 in full. Nothing described here as new has been built.
+Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1's one open item is a CI run. UG2 onward is authorized but not built. Replaces v4 in full.
 Revision 5.1 (2026-12-22) applies an external review of v4; section 20 records each point and what changed.
 Revision 5.2 (2026-12-22) writes the approval conditions and the owner's notes on v5.1 into the contract; section 21 maps each to where it now lives.
 Checked against branch `upgrade` at `89530cf`, migration head `0025`.
@@ -639,11 +639,13 @@ Milestones are named UG0–UG6 because the AI roadmap already uses M1–M9. A mi
 4. Point the README and both roadmaps to this document. Mark AI roadmap M8 as replaced by section 10.
 
 **Gate G0**
-- [ ] No file is stored with CRLF, and the renormalizing commit is empty when line endings are ignored.
-- [ ] An existing database migrated before the change still starts without a drift error.
-- [ ] Frontend `openapi.json` is byte-identical.
+- [x] No file is stored with CRLF, and the renormalizing commit is empty when line endings are ignored, except for the new `.gitattributes`.
+- [x] An existing database migrated before the change still starts without a drift error. Checked on SQLite with a database created by the code from before the change.
+- [x] Frontend `openapi.json` is byte-identical.
 - [x] The owner approves section 18. Approved 2026-12-22, with conditions on D5, D8 and D13.
-- [ ] The spike result is recorded, including the chosen claim and why it is immutable and unique. If no claim matches, V1 ships with declared links only.
+- [x] The spike result is recorded, including the chosen claim and why it is immutable and unique. If no claim matches, V1 ships with declared links only.
+
+**Spike result: not run.** No Identity Center environment was available, so no claim was chosen and none was shown to be immutable and unique. The owner's decision on 2026-12-22: V1 ships with declared links only, and federated linking (6.3) is deferred until a design partner can supply real `ExternalIds` and token claims. Floci is the stand-in until then. It cannot replace the spike: for a user created there, `DescribeUser` returned neither `ExternalIds` nor `UserStatus`.
 
 ### UG1: agent exposure path (E1)
 
@@ -670,18 +672,20 @@ Tests
 - A capped response sets `truncated` and `complete: false`.
 
 **Gate G1**
-- [ ] X1–X8 and the tests above pass.
-- [ ] **D13 benchmark.** The targets are provisional until this measures them. It measures the server-side time of `GET /governance/agents/{id}/paths` for one agent, from request to response, over 1,000 requests after 50 warm-up requests, with no cache (V1 has none), on the CI Postgres version, on a stated machine. The dataset: 200 agents with 20 delegated tools each, across 50 servers, every server declared to a role, 10,000 grant observations, one Identity Center directory of 500 users, and a stated share of paths that hit a cap. The 300 ms p95 becomes an acceptance criterion only after the owner reviews the measurement; if it fails, optimize the slowest adapter first, and copying edges into a table needs a new decision.
-- [ ] By hand, one demo path is followed from the API response to every source row.
-- [ ] **Buyer decision.** The question: *does declared identity exposure give enough governance value to justify adoption before verified runtime identity is available?* Use the protocol in [product validation](product-validation.md), with the minimum effect and stop conditions written down before the first session. The demo is E1: the full chain, each hop's provenance, interpretation and status, and the explicit `NOT_AVAILABLE` standing-authority state beside it. Record for each partner whether they correctly say what the path does and does not prove, and whether they would act on it (certify, revoke, or ask for a verified source). A partner who reads declared exposure as proven access counts against go. Record go or no-go. On no-go, stop here.
+- [x] X1–X8 and the tests above pass. Run locally on 2026-12-22 on SQLite and Postgres 17; CI has not run yet.
+- [x] **D13 benchmark.** The targets are provisional until this measures them. It measures the server-side time of `GET /governance/paths?template=E1&subject=` for one agent, from request to response, over 1,000 requests after 50 warm-up requests, with no cache (V1 has none), on the CI Postgres version, on a stated machine. The dataset: 200 agents with 20 delegated tools each, across 50 servers, every server declared to a role, 10,000 grant observations, one Identity Center directory of 500 users, and a stated share of paths that hit a cap. The 300 ms p95 becomes an acceptance criterion only after the owner reviews the measurement; if it fails, optimize the slowest adapter first, and copying edges into a table needs a new decision.
 
-The buyer decision comes here because the agent chain is the differentiator, and nothing after it is needed to test demand. Partners must see that V1 shows declared exposure, not verified authority; whether that is valuable is part of the question. The IAM roadmap treats Release 3 and later as separate investments, so a "go" here is also the authorization for UG2 onward.
+  Measured 2026-12-22 with `python -m benchmarks.governance_paths`. The owner was shown the result the same day and kept the 300 ms limit provisional, so it is not yet an acceptance criterion: **p50 147 ms, p95 187 ms, p99 203 ms**, maximum 223 ms. Machine: 16-thread AMD laptop, Windows 11, Python 3.12.10, Postgres 17.12 in Docker. 10% of requests hit the 200-path cap, the mean was 110 paths, and the largest response was 1.2 MB. One evaluation runs 35 statements, and none reads a table of over 1,000 rows in full. Limits of the measurement: one client at a time; requests run in-process, so network transfer and OIDC signature checks are not included; the directory is 500 users with Identity Center assignments, because the directory tables arrive in UG2; and 8,275 of the grants are copies held by roles no server uses.
+- [x] By hand, one demo path is followed from the API response to every source row. Each of the six hops led to exactly one row.
+- [x] **Buyer decision: waived by the owner on 2026-12-22.** This is not a "go": no buyer was asked and no demand was shown. The owner is building this as a project, not a product for sale, and chose to continue. If that changes, run the check below before claiming demand. The question: *does declared identity exposure give enough governance value to justify adoption before verified runtime identity is available?* Use the protocol in [product validation](product-validation.md), with the minimum effect and stop conditions written down before the first session. The demo is E1: the full chain, each hop's provenance, interpretation and status, and the explicit `NOT_AVAILABLE` standing-authority state beside it. Record for each partner whether they correctly say what the path does and does not prove, and whether they would act on it (certify, revoke, or ask for a verified source). A partner who reads declared exposure as proven access counts against go. Record go or no-go. On no-go, stop here.
+
+The buyer decision comes here because the agent chain is the differentiator, and nothing after it is needed to test demand. Partners must see that V1 shows declared exposure, not verified authority; whether that is valuable is part of the question. The IAM roadmap treats Release 3 and later as separate investments, so a "go" here is also the authorization for UG2 onward. The owner's waiver gives the same authorization without the evidence.
 
 ### UG2: identity links and human path (T2)
 
 1. Collection scope `identity-center-directory-v1` and its snapshot-keyed tables.
 2. Migrations for identity links and events.
-3. Link endpoints for self, propose, confirm, revoke, dispute and resolve.
+3. Link endpoints for propose, confirm, revoke, dispute and resolve. `self` is deferred with federated linking (G0).
 4. Adapters `SAME_PERSON`, `MEMBER_OF`, `IDC_ASSIGNMENT`; T2 queries.
 5. `ROLE_TRUST` adapter and E1+trust.
 
@@ -697,7 +701,7 @@ Tests
 
 **Gate G2**
 - [ ] X1–X8 and the tests above pass.
-- [ ] Directory collection has run against a real Identity Center instance, or the gap is recorded as unverified. Floci coverage of these calls has not been confirmed.
+- [ ] Directory collection has run against a real Identity Center instance, or the gap is recorded as unverified. Floci 2.5.0 answers the user, group, membership, permission set and assignment calls, but returned neither `ExternalIds` nor `UserStatus`, so tests that need those fields use fake responses.
 
 ### UG3: gateway configuration and headers
 
@@ -843,7 +847,7 @@ Approved by the owner on 2026-12-22: 13 as written, D5 and D8 with conditions, D
 | D9 | The owner summary shows `UNKNOWN` instead of a possibly understated severity |
 | D10 | Label no timeline source `HASH_VERIFIABLE` |
 | D11 | Separation-of-duties bypass in development only |
-| D12 | UG order, with the buyer decision at G1 |
+| D12 | UG order, with the buyer decision at G1 (waived 2026-12-22) |
 | D13 | Provisional targets: 300 ms p95, the benchmark scale, a 168-hour AI inventory window, and the fan-out caps. *Condition: measured as defined at G1 before they become acceptance criteria* |
 | D14 | `ACCOUNTABLE_OWNER` and `STATEMENT_MATCH` are `RELATIONSHIP`; v4's `ACCESSES` is `REFERENCES_RESOURCE` |
 | D15 | Governance ships behind `ENABLE_UNIFIED_GOVERNANCE`, default off |

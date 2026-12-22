@@ -19,9 +19,11 @@ from urllib.parse import urlparse
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 
+from api import governance
+from api.security import bearer, current_reviewer, require_account_scope
 from common import ai_artifacts, auth, config, evidence_manifest, repo, snapshot_history, workflow, workspaces
 from common.ai import provider_controls, retrieval, review_qa, telemetry
 from common.ai_assets import registry as ai_inventory
@@ -44,7 +46,7 @@ app = FastAPI(
     title="IAM Access Review API", docs_url=None, redoc_url=None,
     openapi_url="/openapi.json", lifespan=lifespan,
 )
-bearer = HTTPBearer(auto_error=False)
+app.include_router(governance.router)
 
 
 class DecisionRequest(BaseModel):
@@ -167,6 +169,14 @@ async def limit_gateway_body(request: Request, call_next):
 
 
 @app.middleware("http")
+async def hide_disabled_governance(request: Request, call_next):
+    # Before routing, parsing and authentication, so a disabled route looks like an unknown path.
+    if request.url.path.startswith("/governance/") and not config.unified_governance_enabled():
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def attach_request_id(request: Request, call_next):
     request.state.request_id = uuid.uuid4().hex
     response = await call_next(request)
@@ -229,40 +239,6 @@ async def validation_error_response(request: Request, exc: RequestValidationErro
             "details": errors,
         }},
     )
-
-
-def current_reviewer(
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
-) -> dict:
-    if credentials is None or credentials.scheme.lower() != "bearer":
-        raise HTTPException(
-            status_code=401,
-            detail="Bearer token required",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    try:
-        claims = auth.verify_access_token(credentials.credentials)
-    except auth.AuthenticationError:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid access token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    try:
-        auth.validate_account_scope_claim(claims)
-    except auth.AuthorizationError:
-        raise HTTPException(
-            status_code=403,
-            detail="A valid account-scope claim is required",
-        ) from None
-    return claims
-
-
-def require_account_scope(claims: dict, account_id: str | None):
-    try:
-        auth.require_account_scope(claims, account_id)
-    except auth.AuthorizationError:
-        raise HTTPException(status_code=403, detail="AWS account is outside the user's authorized scope")
 
 
 def require_reviewer_group(claims: dict):

@@ -779,6 +779,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/governance/paths": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Paths */
+        get: operations["get_paths_governance_paths_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/governance/runtime-identities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Declare Runtime Identity */
+        post: operations["declare_runtime_identity_governance_runtime_identities_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -1375,6 +1409,28 @@ export interface components {
         ReviewerAssignmentRequest: {
             /** Reviewer Sub */
             reviewer_sub: string;
+        };
+        /** RuntimeIdentityRequest */
+        RuntimeIdentityRequest: {
+            /** Account Id */
+            account_id: string;
+            /**
+             * Edge Type
+             * @default CONFIGURED_TO_AUTHENTICATE_AS
+             * @enum {string}
+             */
+            edge_type: "CONFIGURED_TO_AUTHENTICATE_AS" | "CONFIGURED_HOSTED_AS";
+            /** Reason */
+            reason: string;
+            /** Server Asset Id */
+            server_asset_id: string;
+            /** Target Ref */
+            target_ref: string;
+            /**
+             * Target Type
+             * @enum {string}
+             */
+            target_type: "IAM_ROLE" | "IAM_USER" | "NON_AWS";
         };
         /** ToolAttestationRequest */
         ToolAttestationRequest: {
@@ -3115,6 +3171,71 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_paths_governance_paths_get: {
+        parameters: {
+            query: {
+                template: "E1";
+                subject: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    declare_runtime_identity_governance_runtime_identities_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RuntimeIdentityRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -58,3 +58,29 @@ def test_scanner_detects_every_import_form(tmp_path):
         (tmp_path / name).write_text(source, encoding="utf-8")
     detected = {name for name in cases if governance_imports(tmp_path / name, tmp_path)}
     assert detected == set(cases) - {"common/f.py"}
+
+
+def test_gateway_decides_the_same_when_every_governance_function_raises(tmp_path):
+    """Run the gateway tests in a process where any call into common.governance fails."""
+    import os
+    import subprocess
+    import sys
+
+    plugin = tmp_path / "broken_governance.py"
+    plugin.write_text(
+        "import importlib, inspect, pkgutil\n"
+        "import common.governance as package\n"
+        "def broken(*_, **__):\n    raise RuntimeError('governance is down')\n"
+        "count = 0\n"
+        "for info in pkgutil.iter_modules(package.__path__):\n"
+        "    module = importlib.import_module('common.governance.' + info.name)\n"
+        "    for name, value in list(vars(module).items()):\n"
+        "        if inspect.isfunction(value) and value.__module__ == module.__name__:\n"
+        "            setattr(module, name, broken)\n            count += 1\n"
+        "assert count > 15\n", encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), str(ROOT)])}
+    env.pop("POSTGRES_TEST_URL", None)  # the SQLite run is enough to show independence
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "broken_governance", "-p", "no:cacheprovider",
+         "tests/test_agent_runtime.py"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]

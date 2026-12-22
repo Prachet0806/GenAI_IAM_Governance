@@ -73,7 +73,7 @@ What exists (milestones M1–M7 of the [AI identity and runtime governance roadm
 
 Not built: drift detection (M8), usage/cost attribution (M9), and key rotation for agent credentials. A tool whose Blueprint entry lists no resources has no resource boundary. Network isolation so the gateway is the only path to protected MCP servers is a deployment control this repository does not provide.
 
-**Evidence:** 27 Python test modules cover migrations, auth, remediation, AI controls, AI asset/Blueprint/agent runtime governance, and Floci scenarios, with concurrency tests on SQLite and PostgreSQL. Eight mocked browser journeys cover the five IAM roles, Blueprints, and agents. Audit exports have SHA-256 verification.
+**Evidence:** 29 Python test modules cover migrations, auth, remediation, AI controls, AI asset/Blueprint/agent runtime governance, and Floci scenarios, with concurrency tests on SQLite and PostgreSQL. Eight mocked browser journeys cover the five IAM roles, Blueprints, and agents. Audit exports have SHA-256 verification.
 
 **Not claimed:** real-provider AI quality, real MCP server deployments, or live AWS/OIDC acceptance.
 
@@ -129,6 +129,7 @@ Use `.env.example` as the configuration inventory. Key groups are `DB_URL`; AWS/
 
 - **AI explanation and Q&A:** `ENABLE_GENAI` and `ENABLE_REVIEW_QA` default off. Explanation traffic additionally needs provider key, pseudonym secret, `AI_PROVIDER_DATA_APPROVED`, region, and exact `AI_PROVIDER_APPROVAL_JSON`; do not enable it without the [AI data, quality, and operational gates](docs/ai-governance.md).
 - **Agent governance:** `BLUEPRINT_AUTHOR_GROUP`, `BLUEPRINT_APPROVER_GROUP` and `AGENT_ADMIN_GROUP` map OIDC groups to roles. `AGENT_CREDENTIAL_SIGNING_KEY` signs agent credentials and nothing else; without it, issuing returns `503`. `MCP_GATEWAY_UPSTREAM_TOKENS` maps account ID and exact HTTPS endpoint to the upstream token, which agents never see; the API refuses to start on any other format. `MCP_ALLOWED_HOSTS` lists hosts discovery and the gateway may contact; `MCP_ALLOW_PRIVATE_NETWORK=true` admits loopback servers, and only with `APP_ENV=development`; staging and production refuse to start with it.
+- **Unified governance:** `ENABLE_UNIFIED_GOVERNANCE` defaults off. It adds agent admins' declarations of which AWS identity an MCP server uses, and [read-only exposure paths](docs/unified-governance.md) for `GOVERNANCE_ANALYST_GROUP` and auditors. A path shows declared exposure, never proven access. `AI_INVENTORY_MAX_AGE_HOURS` (default 168) sets when inventory counts as stale.
 - **Reviewer assignment:** staging and production need `OIDC_REVIEWER_DIRECTORY_URL` and `OIDC_REVIEWER_DIRECTORY_TOKEN` for a [reviewer directory](docs/production-readiness.md#reviewer-directory); without them assignment returns `503`.
 
 Keep secrets outside Git.

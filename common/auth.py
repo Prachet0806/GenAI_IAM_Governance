@@ -8,6 +8,8 @@ from urllib.parse import urlparse
 
 import urllib3
 
+from common import config
+
 
 class AuthenticationError(Exception):
     pass
@@ -200,6 +202,10 @@ def identity_summary(claims: dict) -> dict:
         "blueprint_approver": os.getenv("BLUEPRINT_APPROVER_GROUP", ""),
         "agent_admin": os.getenv("AGENT_ADMIN_GROUP", ""),
     }
+    governance = config.unified_governance_enabled()
+    if governance:  # while the feature is off, its groups grant nothing
+        role_groups["governance_analyst"] = os.getenv("GOVERNANCE_ANALYST_GROUP", "")
+        role_groups["agent_reviewer"] = os.getenv("AGENT_REVIEWER_GROUP", "")
     roles = sorted(role for role, group in role_groups.items() if group and group in groups)
     permissions_by_role = {
         "reviewer": ["reviews:read_assigned", "reviews:decide"],
@@ -210,7 +216,12 @@ def identity_summary(claims: dict) -> dict:
         "blueprint_author": ["blueprints:read", "blueprints:write", "ai_assets:read"],
         "blueprint_approver": ["blueprints:read", "blueprints:approve", "ai_assets:read"],
         "agent_admin": ["agents:read", "agents:manage", "ai_assets:read"],
+        "governance_analyst": ["governance_paths:read"],
+        "agent_reviewer": [],  # certification arrives in UG5
     }
+    if governance:
+        permissions_by_role["auditor"].append("governance_paths:read")
+        permissions_by_role["agent_admin"].append("runtime_identities:declare")
     permissions = sorted({
         permission
         for role in roles
