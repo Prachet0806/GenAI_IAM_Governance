@@ -82,20 +82,25 @@ def resolve_destination(url: str) -> tuple[urllib.parse.SplitResult, str]:
     return parts, addresses[0]
 
 
+def split_url(url: str) -> urllib.parse.SplitResult:
+    parts = urllib.parse.urlsplit(url)
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("MCP server URL must not contain credentials")
+    if any(_SECRET_QUERY.search(name) for name, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)):
+        raise ValueError("MCP server URL must not carry credentials in its query")
+    return parts
+
+
 def _resolve_addresses(url: str) -> tuple[urllib.parse.SplitResult, tuple[str, ...]]:
     """Validate every resolved address and freeze the candidates for this operation.
 
     Resolving once and connecting only to that address stops a DNS answer that changes
     mid-operation (rebinding) from moving the connection, and the bearer token with it.
     """
-    parts = urllib.parse.urlsplit(url)
+    parts = split_url(url)
     host = (parts.hostname or "").lower()
     # The exception reaches this machine only, so a flag left on cannot open the private network.
     local_dev = config.mcp_loopback_enabled() and host in _LOOPBACK_HOSTS
-    if parts.username is not None or parts.password is not None:
-        raise ValueError("MCP server URL must not contain credentials")
-    if any(_SECRET_QUERY.search(name) for name, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)):
-        raise ValueError("MCP server URL must not carry credentials in its query")
     if not (parts.scheme == "https" or (parts.scheme == "http" and local_dev)):
         raise ValueError("MCP server URL must be https (http only for localhost in local development)")
     if not host or not _allowed_host(host):
@@ -140,12 +145,18 @@ class _PinnedHTTP(http.client.HTTPConnection):
         self.sock = socket.create_connection((self._address, self.port), self.timeout)
 
 
-def http_rpc(url: str, bearer_token: str | None = None):
+_RESERVED_HEADERS = {"authorization", "host", "content-type", "accept", "mcp-session-id", "mcp-protocol-version"}
+
+
+def http_rpc(url: str, bearer_token: str | None = None, extra_headers: dict[str, str] | None = None):
     """Return rpc(method, params, notify=False) speaking MCP Streamable HTTP to url.
 
     The URL is checked and resolved before any request, so a bearer token is only ever
     sent to an approved host at the address validated here. Redirects are not followed.
     """
+    extra_headers = extra_headers or {}
+    if any(name.lower() in _RESERVED_HEADERS for name in extra_headers):
+        raise ValueError("extra_headers must not set a header the MCP client controls")
     parts, addresses = _resolve_addresses(url)
     connection = _PinnedHTTPS if parts.scheme == "https" else _PinnedHTTP
     target = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
@@ -156,7 +167,7 @@ def http_rpc(url: str, bearer_token: str | None = None):
         if not notify:
             state["id"] += 1
             body["id"] = state["id"]
-        headers = {"Content-Type": "application/json",
+        headers = {**extra_headers, "Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream"}
         if bearer_token:
             headers["Authorization"] = f"Bearer {bearer_token}"

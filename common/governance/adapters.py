@@ -17,7 +17,7 @@ from common.agent_identity import registry as agents
 from common.ai_assets import registry as inventory
 from common.blueprints import registry as blueprints
 from common.db import db
-from common.governance import claims, identity_links, runtime_identity
+from common.governance import claims, gateway_config, identity_links, runtime_identity
 from common.governance.claims import derive_status, hop, missing, node, source
 
 MAX_CANDIDATES = 500
@@ -318,6 +318,44 @@ def _accounts(reader: Reader, scope: str, scopes: list[str]) -> list[str]:
 
 def in_scope(account_id: str, scopes: list[str]) -> bool:
     return "*" in scopes or account_id in scopes
+
+
+# --- gateway credentials (7.4); never part of an agent or human path ---
+
+def _upstreams(reader: Reader) -> list[dict]:
+    # shortcut: a deployment ID that is retired keeps its last state, record its removal if that misleads.
+    return reader.once("upstreams", lambda: [
+        row for row in gateway_config.latest(reader.conn) if row["event"] == "CONFIGURED"])
+
+
+def upstream_identities(reader: Reader, scopes: list[str]) -> list[dict]:
+    """The service identity each gateway deployment is configured to present, per upstream the caller may see."""
+    hops = []
+    for row in _upstreams(reader):
+        if not in_scope(row["account_id"], scopes):
+            continue
+        ref = f"{row['deployment_id']}|{row['account_id']}|{row['upstream_url']}"
+        upstream, identity = node("GATEWAY_UPSTREAM", ref, row["upstream_url"]), row["declared_identity"]
+        service = node("SERVICE_IDENTITY", identity, identity) if identity else None
+        reason = ("identity_not_declared" if not identity
+                  else "credential_ref_not_recorded" if not row["credential_ref"] else None)
+        hops.append({**missing("UPSTREAM_IDENTITY", upstream, reason), "to": service} if reason else hop(
+            "UPSTREAM_IDENTITY", upstream, service, derive_status(), provenance="DECLARED",
+            source=source("gateway_upstream_config_events", f"{ref}|{row['seq']}", row["recorded_at"]),
+            pins=(ref, identity, row["credential_ref_key_id"], row["credential_ref"]),
+            evidence={"account_id": row["account_id"], "credential_ref_key_id": row["credential_ref_key_id"]}))
+    return hops
+
+
+def shared_credentials(reader: Reader, scopes: list[str]) -> list[list[tuple[str, str]]]:
+    """Groups of (account, URL) that use one credential, only where the caller may see every account in the group."""
+    groups: dict[tuple, set] = {}
+    for row in _upstreams(reader):
+        if row["credential_ref"]:
+            groups.setdefault((row["credential_ref_key_id"], row["credential_ref"]), set()).add(
+                (row["account_id"], row["upstream_url"]))
+    return sorted(sorted(group) for group in groups.values()
+                  if len(group) > 1 and all(in_scope(account_id, scopes) for account_id, _ in group))
 
 
 # --- role trust (8.3) ---

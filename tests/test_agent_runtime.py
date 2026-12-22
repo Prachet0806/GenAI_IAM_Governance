@@ -52,7 +52,7 @@ def upstream(monkeypatch):
     """Fake upstream: records forwarded calls and the bearer the gateway used."""
     calls = []
 
-    def http_rpc(url, bearer_token=None):
+    def http_rpc(url, bearer_token=None, extra_headers=None):
         def rpc(method, params=None, notify=False):
             if method == "tools/call":
                 calls.append({"url": url, "bearer": bearer_token, **params})

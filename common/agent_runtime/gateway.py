@@ -40,19 +40,22 @@ def upstream_tokens() -> dict[str, dict[str, str]]:
     return tokens
 
 
-def forward(url: str, account_id: str, tool_name: str, arguments: dict) -> dict:
+def forward(url: str, account_id: str, tool_name: str, arguments: dict, decision: dict) -> dict:
     # shortcut: one upstream MCP session per call (initialize + tools/call); pool sessions per server
     # if call latency matters.
     if not _slots.acquire(blocking=False):
         raise mcp.McpError("Gateway is busy")
     try:
-        return _call_upstream(url, account_id, tool_name, arguments)
+        return _call_upstream(url, account_id, tool_name, arguments, decision)
     finally:
         _slots.release()
 
 
-def _call_upstream(url: str, account_id: str, tool_name: str, arguments: dict) -> dict:
-    rpc = mcp.http_rpc(url, upstream_tokens().get(account_id, {}).get(url))
+def _call_upstream(url: str, account_id: str, tool_name: str, arguments: dict, decision: dict | None = None) -> dict:
+    # Gateway-generated values only, so upstream logs can be matched to exactly one stored decision.
+    correlation = {"X-Governance-Execution": decision["execution_id"],
+                   "X-Governance-Decision": decision["evidence_sha256"]} if decision else None
+    rpc = mcp.http_rpc(url, upstream_tokens().get(account_id, {}).get(url), extra_headers=correlation)
     rpc("initialize", {"protocolVersion": mcp.PROTOCOL_VERSION, "capabilities": {},
                        "clientInfo": {"name": "iam-governance-gateway", "version": "1"}})
     rpc("notifications/initialized", notify=True)
@@ -132,7 +135,7 @@ def _handle(token, server_name, body, session_id, claimed_parent):
     try:
         if not url:
             raise mcp.McpError("MCP server has no URL in the inventory")
-        result = forward(url, decision["account_id"], tool_name, arguments)
+        result = forward(url, decision["account_id"], tool_name, arguments, decision)
         outcome = "TOOL_ERROR" if isinstance(result, dict) and result.get("isError") else "SUCCEEDED"
         reply, error_code = _reply(rpc_id, result), None
     except Exception as exc:  # any failure is recorded; the decision row alone would read as not forwarded

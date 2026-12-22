@@ -1,6 +1,6 @@
 # Unified governance architecture (v5.2)
 
-Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1's one open item is a CI run. UG2 is built behind the same flag, tested against Floci and fakes but not a real Identity Center. UG3 onward is authorized but not built. Replaces v4 in full.
+Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1 closed with the first CI run on `0dfae86`. UG2 is built behind the same flag, tested against Floci and fakes but not a real Identity Center. UG3 is built: the correlation headers are always sent, and the rest is behind the flag. UG4 onward is authorized but not built. Replaces v4 in full.
 Revision 5.1 (2026-12-22) applies an external review of v4; section 20 records each point and what changed.
 Revision 5.2 (2026-12-22) writes the approval conditions and the owner's notes on v5.1 into the contract; section 21 maps each to where it now lives.
 Checked against branch `upgrade` at `89530cf`, migration head `0025`.
@@ -286,9 +286,18 @@ At API startup, record which credential and declared identity the gateway uses f
 - A shared-credential finding across accounts is shown only to a caller who may see every account involved.
 - `GOVERNANCE_DEPLOYMENT_ID` is required in staging and production when upstream tokens are set.
 
-`gateway_upstream_config_events` is append-only, with `UNIQUE(deployment_id, account_id, upstream_url, seq)` and event `CONFIGURED` or `REMOVED`. A worker writes the next `seq` only if the fingerprint differs from the last event. If two workers race, one hits the unique key, re-reads and finds nothing to write. This also records a change from A to B and back to A.
+`gateway_upstream_config_events` is append-only, with `UNIQUE(deployment_id, account_id, upstream_url, seq)` and event `CONFIGURED` or `REMOVED`. A worker writes the next `seq` only if the fingerprint differs from the last event. Workers of one deployment take turns under a lock, so the later ones read the first one's events and find nothing to write; the unique key backs this up. This also records a change from A to B and back to A.
 
 Failure to write an event is logged and never blocks startup or a gateway call.
+
+Rules settled while building UG3:
+
+- Settings are checked before startup completes; the write then runs in the background, once per start. If it fails, the change is recorded at the next start.
+- With the flag on, startup also stops if the reference key is under 32 bytes or has no ID, if an identity equals a token, or if an upstream URL carries a secret. The gateway already refuses to call such a URL.
+- Outside staging and production a missing deployment ID reads as `local`.
+- The hop is `UNKNOWN / identity_not_declared` or `UNKNOWN / credential_ref_not_recorded` when either half is missing.
+- Removing an upstream is recorded only by a later start with the same deployment ID. A retired deployment ID keeps its last recorded state.
+- UG3 has no endpoint. The hop and the shared-credential groups are read by the UG4 findings.
 
 `UPSTREAM_IDENTITY` is the gateway's credential toward the MCP server. It is not the server's identity toward AWS and is not a hop in E1 or T1. Its provenance is `DECLARED`, because an operator sets it.
 
@@ -308,7 +317,7 @@ X-Governance-Decision: <evidence_sha256>
 
 Together the two values identify exactly one invocation. The decision hash covers `request_id`, which is `<execution_id>:<JSON-RPC id>`, the primary key of `agent_policy_decisions`; a repeated id is refused as a replay, and `agent_tool_invocations` holds at most one row per `request_id`. Two identical calls in one execution therefore have different ids, decisions and hashes. The caller's JSON-RPC id is only trusted because the gateway scopes it to an execution it issued.
 
-Nothing reads these headers in V1. They let upstream logs be matched later, when `ACTS_AS` is built.
+The headers are part of the gateway, so they are sent whether or not `ENABLE_UNIFIED_GOVERNANCE` is on. Nothing reads these headers in V1. They let upstream logs be matched later, when `ACTS_AS` is built.
 
 ## 8. Edge catalogue
 
@@ -684,7 +693,7 @@ Tests
 - A capped response sets `truncated` and `complete: false`.
 
 **Gate G1**
-- [x] X1–X8 and the tests above pass. Run locally on 2026-12-22 on SQLite and Postgres 17; CI has not run yet.
+- [x] X1–X8 and the tests above pass. Run locally on 2026-12-22 on SQLite and Postgres 17, and in CI on `0dfae86`.
 - [x] **D13 benchmark.** The targets are provisional until this measures them. It measures the server-side time of `GET /governance/paths?template=E1&subject=` for one agent, from request to response, over 1,000 requests after 50 warm-up requests, with no cache (V1 has none), on the CI Postgres version, on a stated machine. The dataset: 200 agents with 20 delegated tools each, across 50 servers, every server declared to a role, 10,000 grant observations, one Identity Center directory of 500 users, and a stated share of paths that hit a cap. The 300 ms p95 becomes an acceptance criterion only after the owner reviews the measurement; if it fails, optimize the slowest adapter first, and copying edges into a table needs a new decision.
 
   Measured 2026-12-22 with `python -m benchmarks.governance_paths`. The owner was shown the result the same day and kept the 300 ms limit provisional, so it is not yet an acceptance criterion: **p50 147 ms, p95 187 ms, p99 203 ms**, maximum 223 ms. Machine: 16-thread AMD laptop, Windows 11, Python 3.12.10, Postgres 17.12 in Docker. 10% of requests hit the 200-path cap, the mean was 110 paths, and the largest response was 1.2 MB. One evaluation runs 35 statements, and none reads a table of over 1,000 rows in full. Limits of the measurement: one client at a time; requests run in-process, so network transfer and OIDC signature checks are not included; the directory is 500 users with Identity Center assignments, because the directory tables arrive in UG2; and 8,275 of the grants are copies held by roles no server uses.
@@ -712,7 +721,7 @@ Tests
 - Every row of 8.3.
 
 **Gate G2**
-- [x] X1–X8 and the tests above pass, except those marked deferred. Run locally on 2026-12-22 on SQLite, Postgres 17 and Floci 2.5.0; CI has not run yet. `E1` was re-timed over 200 requests after the change: p95 210 ms, with the same 35 statements. `E1_TRUST` and `T2` have not been timed.
+- [x] X1–X8 and the tests above pass, except those marked deferred. Run locally on 2026-12-22 on SQLite, Postgres 17 and Floci 2.5.0, and in CI on `0dfae86`. `E1` was re-timed over 200 requests after the change: p95 210 ms, with the same 35 statements. `E1_TRUST` and `T2` have not been timed.
 - [x] Directory collection has run against a real Identity Center instance, or the gap is recorded as unverified. **Unverified:** no real instance was available, so real `UserStatus`, `ExternalIds`, permissions and paging are untested. Floci 2.5.0 answers the user, group, membership, permission set and assignment calls, but returned neither `ExternalIds` nor `UserStatus`, so tests that need those fields use fake responses.
 
 ### UG3: gateway configuration and headers
@@ -734,8 +743,8 @@ Tests
 The fake `http_rpc` in `tests/test_agent_runtime.py` must accept `extra_headers`. No existing assertion should change.
 
 **Gate G3**
-- [ ] X1–X8 and the tests above pass.
-- [ ] PDP and gateway decisions are unchanged: every existing assertion in `tests/test_agent_runtime.py` passes as written.
+- [x] X1–X8 and the tests above pass. Run locally on 2026-12-22 on SQLite, Postgres 17 and Floci 2.5.0; CI has not run yet.
+- [x] PDP and gateway decisions are unchanged: every existing assertion in `tests/test_agent_runtime.py` passes as written.
 
 ### UG4: findings and freshness
 

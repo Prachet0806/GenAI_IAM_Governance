@@ -246,6 +246,21 @@ def test_dns_answer_change_cannot_move_an_operation(local_dev, fake_server, monk
     assert all(h["Authorization"] == "Bearer secret" for _, h in FakeMcp.seen)
 
 
+def test_extra_headers_reach_every_request_and_cannot_replace_reserved_ones(local_dev, fake_server, monkeypatch):
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "localhost")
+    _resolves_to(monkeypatch, "127.0.0.1")
+    url = f"http://localhost:{int(fake_server.rsplit(':', 1)[1].split('/')[0])}/mcp"
+    before = len(FakeMcp.seen)
+    mcp.list_tools(mcp.http_rpc(url, "secret", {"X-Governance-Execution": "e-1"}))
+    seen = [headers for _, headers in FakeMcp.seen[before:]]
+    assert len(seen) >= 3 and all(headers["X-Governance-Execution"] == "e-1" for headers in seen)
+    for name in ("Authorization", "host", "CONTENT-TYPE", "Accept", "Mcp-Session-Id", "mcp-protocol-version"):
+        with pytest.raises(ValueError, match="extra_headers"):
+            mcp.http_rpc(url, "secret", {name: "x"})
+    with pytest.raises(ValueError):  # a value cannot smuggle in another header
+        mcp.http_rpc(url, "secret", {"X-Governance-Execution": "e\r\nAuthorization: x"})("initialize")
+
+
 def test_contract_changes_cover_output_schema_and_annotations():
     base = {"protocol_version": "v", "server_info": {}}
     tool = {"name": "read_file", "inputSchema": SCHEMA, "outputSchema": {"type": "object"}}

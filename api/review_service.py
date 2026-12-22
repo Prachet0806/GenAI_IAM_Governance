@@ -33,12 +33,15 @@ from common.agent_runtime import gateway
 from common.agent_runtime import policy as agent_policy
 from common.blueprints import registry as blueprints
 from common.db import db
+from common.governance import gateway_config
 
 @asynccontextmanager
 async def lifespan(_app):
     auth.validate_account_scope_configuration()
     config.mcp_loopback_enabled()
     gateway.upstream_tokens()
+    if config.unified_governance_enabled():
+        gateway_config.start_recorder()
     yield
 
 
