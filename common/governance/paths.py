@@ -1,7 +1,8 @@
-"""E1: what an agent could reach if its MCP servers' declared identities are true.
+"""Path templates (docs/unified-governance.md, 9.1-9.3).
 
-E1 is declared exposure, never standing authority: the runtime identity hop is configuration
-that nothing has verified (docs/unified-governance.md, 9.1-9.3).
+E1 and E1_TRUST: what an agent could reach if its MCP servers' declared identities are true. They
+are declared exposure, never standing authority, because nothing has verified that identity.
+T2: what a person holds. It is never joined to an agent's paths.
 """
 
 import heapq
@@ -22,14 +23,14 @@ UNEVALUATED = ("RUNTIME_IDENTITY_NOT_VERIFIED", "PERMISSIONS_BOUNDARY_NOT_EVALUA
                "RCP_NOT_EVALUATED", "RESOURCE_POLICY_NOT_EVALUATED", "SESSION_POLICY_NOT_EVALUATED")
 
 
-def _path(hops: list[dict], limitations: tuple, terminal: str | None) -> dict:
+def _path(path_kind: str, hops: list[dict], limitations: tuple, terminal: str | None) -> dict:
     broken = [{"index": index, **{key: item[key] for key in (
         "edge_type", "claim_status", "interpretation", "status_reason", "source")}}
         for index, item in enumerate(hops) if not claims.supports_current(item)]
     times = sorted(item["source"]["as_of"] for item in hops if item["source"])
     mode = next((item["evidence"].get("mode") for item in hops if item["edge_type"] == "DELEGATED"), None)
     return {
-        "path_kind": "DECLARED_EXPOSURE", "status": "NOT_CURRENT" if broken else "CURRENT", "terminal": terminal,
+        "path_kind": path_kind, "status": "NOT_CURRENT" if broken else "CURRENT", "terminal": terminal,
         "conditions": ["EXACT_CALL_APPROVAL"] if mode == "REQUIRE_APPROVAL" else [],
         "limitations": list(limitations), "hops": hops, "non_current_hops": broken,
         "as_of_window": {"oldest": times[0], "newest": times[-1]} if times else None,
@@ -46,26 +47,47 @@ def _rank(tail: list[dict]) -> int:
     return severity or SEVERITY_ORDER["HIGH"]
 
 
-def _in_scope(account_id: str, scopes: list[str]) -> bool:
-    return "*" in scopes or account_id in scopes
+class _Paths:
+    """Collects candidate paths and returns the worst MAX_PATHS of them."""
+
+    def __init__(self, path_kind: str):
+        self.path_kind, self.streams, self.truncated = path_kind, [], False
+
+    def add(self, prefix, tails, limitations=(), terminal=None):
+        order = len(self.streams)
+        self.streams.append(((-_rank(tail), position, order, prefix + tail, limitations, terminal)
+                             for position, tail in enumerate(sorted(tails, key=_rank, reverse=True))))
+
+    def add_exposure(self, prefix, exposure, limitations):
+        self.truncated = self.truncated or exposure["truncated"]
+        self.add(prefix, exposure["pairs"],
+                 limitations + (("DENY_PRESENT_NOT_SUBTRACTED",) if exposure["deny"] else ()))
+
+    def result(self, reader, template: str, subject: dict, **fields) -> dict:
+        chosen = list(islice(heapq.merge(*self.streams, key=lambda item: item[:3]), MAX_PATHS + 1))
+        truncated = self.truncated or len(chosen) > MAX_PATHS
+        return {
+            "template": template, "path_kind": self.path_kind, "subject": subject, **fields,
+            "evaluated_at": claims.iso(reader.now), "notice": NOTICE, "truncated": truncated,
+            "complete": not truncated,
+            "paths": [_path(self.path_kind, hops, limitations, terminal)
+                      for *_, hops, limitations, terminal in chosen[:MAX_PATHS]],
+        }
 
 
-def agent_exposure(reader: adapters.Reader, account_id: str, principal_id: str, scopes: list[str]) -> dict | None:
-    """Every E1 path of one agent that the caller may see in full, or None if they may not see the agent."""
-    principal = agents.load(reader.conn, account_id, principal_id) if _in_scope(account_id, scopes) else None
+def agent_exposure(reader: adapters.Reader, account_id: str, principal_id: str, scopes: list[str],
+                   trust: bool = False) -> dict | None:
+    """Every E1 path of one agent that the caller may see in full, or None if they may not see the agent.
+
+    With trust, each path takes one more step: into a role that trusts the configured identity.
+    """
+    principal = agents.load(reader.conn, account_id, principal_id) if adapters.in_scope(account_id, scopes) else None
     if principal is None:
         return None
     owner = adapters.accountable_owner(reader, principal)
     grants = adapters.live_delegations(reader, principal)
-    truncated = len(grants) > adapters.MAX_CANDIDATES
-    streams = []
-
-    def add(prefix, tails, limitations=(), terminal=None):
-        order = len(streams)
-        ranked = sorted(tails, key=_rank, reverse=True)
-        streams.append(((-_rank(tail), position, order, prefix + tail, limitations, terminal)
-                        for position, tail in enumerate(ranked)))
-
+    found = _Paths("DECLARED_EXPOSURE")
+    found.truncated = len(grants) > adapters.MAX_CANDIDATES
     for grant in grants[:adapters.MAX_CANDIDATES]:
         content = blueprints.load_version(
             reader.conn, account_id, grant["blueprint_id"], grant["blueprint_version"])["content"]
@@ -78,29 +100,52 @@ def agent_exposure(reader: adapters.Reader, account_id: str, principal_id: str, 
             tool = edges[0]["to"] if edges else claims.node("TOOL", tool_id)
             start = [owner, adapters.delegated(reader, principal, grant, status, tool, modes.get(tool_id))]
             if not edges:
-                add(start, [[{**claims.missing("PROVIDES_TOOL", None, "provider_not_in_inventory"), "to": tool}]])
+                found.add(start, [[{**claims.missing("PROVIDES_TOOL", None, "provider_not_in_inventory"), "to": tool}]])
             for edge in edges:
                 configured = adapters.configured_identity(reader, account_id, edge["from"])
                 identity = configured["to"]
                 # A path is shown only if every hop may be seen; nothing hints that one was withheld.
-                if identity and identity["type"] != "NON_AWS" and not _in_scope(
+                if identity and identity["type"] != "NON_AWS" and not adapters.in_scope(
                         evidence.account_from_arn(identity["label"]), scopes):
                     continue
                 if not identity or not identity["ref"]:
-                    add([*start, edge], [[configured]])
+                    found.add([*start, edge], [[configured]])
                 elif identity["type"] == "NON_AWS":
-                    add([*start, edge], [[configured]], UNEVALUATED[:1], "NON_AWS")
+                    if not trust:
+                        found.add([*start, edge], [[configured]], UNEVALUATED[:1], "NON_AWS")
+                elif trust:
+                    roles, capped = adapters.role_trusts(reader, identity, scopes)
+                    found.truncated = found.truncated or capped
+                    for trusted in roles:
+                        found.add_exposure([*start, edge, configured, trusted],
+                                           adapters.iam_exposure(reader, trusted["to"]),
+                                           UNEVALUATED + ("FURTHER_ROLE_TRUST_NOT_EVALUATED",))
                 else:
-                    exposure = adapters.iam_exposure(reader, identity)
-                    truncated = truncated or exposure["truncated"]
-                    limits = UNEVALUATED + (("ROLE_TRUST_NOT_EVALUATED",) if identity["type"] == "IAM_ROLE" else ()) \
-                        + (("DENY_PRESENT_NOT_SUBTRACTED",) if exposure["deny"] else ())
-                    add([*start, edge, configured], exposure["pairs"], limits)
-    chosen = list(islice(heapq.merge(*streams, key=lambda item: item[:3]), MAX_PATHS + 1))
-    truncated = truncated or len(chosen) > MAX_PATHS
-    return {
-        "template": "E1", "path_kind": "DECLARED_EXPOSURE", "subject": adapters.agent_node(reader, principal),
-        "account_id": account_id, "evaluated_at": claims.iso(reader.now), "standing_authority": STANDING_AUTHORITY,
-        "notice": NOTICE, "truncated": truncated, "complete": not truncated,
-        "paths": [_path(hops, limitations, terminal) for *_, hops, limitations, terminal in chosen[:MAX_PATHS]],
-    }
+                    found.add_exposure([*start, edge, configured], adapters.iam_exposure(reader, identity), UNEVALUATED
+                                       + (("ROLE_TRUST_NOT_EVALUATED",) if identity["type"] == "IAM_ROLE" else ()))
+    return found.result(reader, "E1_TRUST" if trust else "E1", adapters.agent_node(reader, principal),
+                        account_id=account_id, standing_authority=STANDING_AUTHORITY)
+
+
+def human_authority(reader: adapters.Reader, issuer: str, sub: str, scopes: list[str]) -> dict:
+    """T2: what one person holds through the IAM and Identity Center users confirmed as theirs.
+
+    Reasons say "in scope", so an account the caller may not see looks the same as no access at all.
+    """
+    found = _Paths("STANDING_AUTHORITY")
+    human = adapters.human_node(issuer, sub)
+    limitations = UNEVALUATED[1:] + ("ROLE_TRUST_NOT_EVALUATED",)
+    links = adapters.same_person(reader, issuer, sub, scopes)
+    if not links:
+        found.add([], [[claims.missing("SAME_PERSON", human, "no_link_in_scope")]])
+    for link in links:
+        user = link["to"]
+        if user["type"] == "IAM_USER":
+            found.add_exposure([link], adapters.iam_exposure(reader, user), limitations)
+            continue
+        ways = adapters.idc_exposure(reader, user, scopes)
+        for prefix, exposure in ways:
+            found.add_exposure([link, *prefix], exposure, limitations)
+        if not any(exposure["pairs"] for _, exposure in ways):
+            found.add([link], [[claims.missing("IDC_ASSIGNMENT", user, "no_assignment_in_scope")]])
+    return found.result(reader, "T2", human)

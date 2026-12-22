@@ -1,4 +1,4 @@
-"""Identity Center account assignment paths with explicit policy gaps."""
+"""Identity Center account assignments with explicit policy gaps, and the directory behind them."""
 
 import re
 import sys
@@ -102,9 +102,12 @@ def _principal(store, identity_store_id: str, instance_arn: str, assignment: dic
         raise ValueError("Unknown Identity Center assignment principal type")
     if not name:
         raise ValueError("Identity Center principal name is unavailable")
-    stable_principal_id = evidence.stable_id(instance_arn, kind, principal_id)
+    return _identity(instance_arn, kind, principal_id, name, principal_kind)
+
+
+def _identity(instance_arn: str, kind: str, principal_id: str, name: str, principal_kind: str) -> dict:
     return {
-        "UserId": stable_principal_id,
+        "UserId": evidence.stable_id(instance_arn, kind, principal_id),
         "UserName": name,
         "Arn": f"identity-center://{instance_arn}/{kind.lower()}/{principal_id}",
         "CreateDate": datetime.now(timezone.utc),
@@ -137,7 +140,37 @@ def _assignments(admin, store, iam, account_id: str, instance_arn: str, identity
     yield from principals.values()
 
 
-def discover_identity_center(event, context):
+def _directory(admin, store, _iam, account_id: str, instance_arn: str, identity_store_id: str):
+    """Every user assigned in the account, directly or through a group, with status and groups."""
+    assigned = {
+        (assignment["PrincipalType"], assignment["PrincipalId"])
+        for permission_set_arn in _pages(
+            admin, "list_permission_sets_provisioned_to_account", "PermissionSets",
+            InstanceArn=instance_arn, AccountId=account_id)
+        for assignment in _pages(
+            admin, "list_account_assignments", "AccountAssignments",
+            InstanceArn=instance_arn, AccountId=account_id, PermissionSetArn=permission_set_arn)
+    }
+    groups_of = {principal_id: set() for kind, principal_id in assigned if kind == "USER"}
+    for group_id in sorted(principal_id for kind, principal_id in assigned if kind == "GROUP"):
+        for membership in _pages(store, "list_group_memberships", "GroupMemberships",
+                                 IdentityStoreId=identity_store_id, GroupId=group_id):
+            groups_of.setdefault(membership["MemberId"]["UserId"], set()).add(
+                evidence.stable_id(instance_arn, "GROUP", group_id))
+    for user_id, groups in sorted(groups_of.items()):
+        user = store.describe_user(IdentityStoreId=identity_store_id, UserId=user_id)
+        name = user.get("UserName") or user.get("DisplayName")
+        if not name:
+            raise ValueError("Identity Center principal name is unavailable")
+        principal = _identity(instance_arn, "USER", user_id, name, "IDENTITY_CENTER_USER")
+        yield {**principal, "Directory": {
+            "principal_id": principal["UserId"], "identity_store_id": identity_store_id, "user_id": user_id,
+            "user_name": name, "user_status": user.get("UserStatus"), "groups": sorted(groups),
+            "external_ids": sorted(([item["Issuer"], item["Id"]] for item in user.get("ExternalIds", []))),
+        }}
+
+
+def _scan(event, source_scope: str, collect, covered: list[str], unassessed: list[str]):
     event = event if isinstance(event, dict) else {}
     account_id = str(event.get("account_id", ""))
     if not re.fullmatch(r"\d{12}", account_id):
@@ -152,18 +185,32 @@ def discover_identity_center(event, context):
     def principals():
         admin, store, iam = _clients()
         instance_arn, identity_store_id = _instance(admin, event.get("instance_arn"))
-        yield from _assignments(
+        yield from collect(
             admin, store, iam, account_id, instance_arn, identity_store_id
         )
 
     return publish_source(
-        account_id, evidence.IDENTITY_CENTER_SCOPE,
-        principals(),
-        source=mode,
+        account_id, source_scope, principals(),
+        source=mode, covered=covered, unassessed=unassessed,
+    )
+
+
+def discover_identity_center(event, context):
+    return _scan(
+        event, evidence.IDENTITY_CENTER_SCOPE, _assignments,
         covered=["account_assignments", "permission_sets", "inline_policy",
                  "aws_managed_policy_documents", "identity_store_principal_names"],
         unassessed=["identity_center_group_membership", "permission_boundaries",
                     "customer_managed_policy_documents", "effective_permissions"],
+    )
+
+
+def discover_identity_center_directory(event, context):
+    """Its own scope, so a directory permission failure cannot block campaigns on assignments."""
+    return _scan(
+        event, evidence.IDENTITY_CENTER_DIRECTORY_SCOPE, _directory,
+        covered=["assigned_users", "assigned_group_members", "user_status", "external_ids"],
+        unassessed=["unassigned_users", "unassigned_groups"],
     )
 
 

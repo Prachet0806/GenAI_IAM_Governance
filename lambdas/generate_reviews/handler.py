@@ -24,11 +24,7 @@ def generate_campaign(event, context):
         requested_account = (event or {}).get("account_id") if isinstance(event, dict) else None
         requested_scope = (event or {}).get("source_scope") if isinstance(event, dict) else None
         expected_snapshot = (event or {}).get("snapshot_id") if isinstance(event, dict) else None
-        allowed_scopes = {
-            evidence.IAM_USER_POLICY_SCOPE, evidence.IAM_ROLE_POLICY_SCOPE,
-            evidence.IDENTITY_CENTER_SCOPE,
-        }
-        if requested_scope and requested_scope not in allowed_scopes:
+        if requested_scope and requested_scope not in evidence.CAMPAIGN_SCOPES:
             return {"status": "blocked", "reason": "unsupported_source_scope"}
         source_scope = requested_scope or evidence.IAM_USER_POLICY_SCOPE
         snapshot = repo.eligible_published_snapshot(

@@ -1,6 +1,6 @@
 # Unified governance architecture (v5.2)
 
-Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1's one open item is a CI run. UG2 onward is authorized but not built. Replaces v4 in full.
+Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1's one open item is a CI run. UG2 is built behind the same flag, tested against Floci and fakes but not a real Identity Center. UG3 onward is authorized but not built. Replaces v4 in full.
 Revision 5.1 (2026-12-22) applies an external review of v4; section 20 records each point and what changed.
 Revision 5.2 (2026-12-22) writes the approval conditions and the owner's notes on v5.1 into the contract; section 21 maps each to where it now lives.
 Checked against branch `upgrade` at `89530cf`, migration head `0025`.
@@ -223,6 +223,14 @@ Neither the proposer nor the confirmer may be the linked person. People are comp
 
 Tables: `governance_identity_links` (immutable terms) and `governance_identity_link_events` (append-only, per-link sequence). State is derived from the events.
 
+Rules settled while building UG2:
+
+- With federated linking deferred, Identity Center users are linked by declaration too. A declared link's state comes only from its events, so the withdrawal rule in 6.3 does not apply to it. A person who leaves the directory loses the hops after the link instead.
+- The target must be an exact match in the account's current publication: an IAM user ARN, resolved to its unique ID, or an Identity Store user ID. Names and emails never match.
+- One user belongs to at most one person: a second person's link to it cannot be proposed or confirmed while the first stands.
+- A disputed proposal cannot be confirmed until the dispute is resolved. Resolving keeps the link; to reject it, revoke it. Revocation is final, and the person can be linked again with a new link.
+- Links are listed by the account in which the target was found. An Identity Center link still appears in paths in any account, because it is a fact about the person.
+
 ## 7. Runtime identity
 
 ### 7.1 Three relationships
@@ -363,6 +371,8 @@ A document-level `Deny` does not downgrade the other statements, so a broad gran
 
 In the same account, a trust policy that names the principal directly is enough by itself. Across accounts, AWS needs a grant on both sides.
 
+The caller's `Allow` covers the role if its `Resource` names the role or matches it by wildcard, and only a `CURRENT`, `DEFINITE` statement counts. A trust policy that names one session of the caller's role is `POSSIBLE`.
+
 ## 9. Paths
 
 ### 9.1 Templates
@@ -374,7 +384,7 @@ HUMAN ─ACCOUNTABLE_OWNER→ AGENT_PRINCIPAL ─DELEGATED→ TOOL ←PROVIDES_T
       ─CONFIGURED_TO_AUTHENTICATE_AS→ IAM_ROLE | IAM_USER ─IAM_GRANT→ POLICY_VERSION ─STATEMENT_MATCH→ STATEMENT
 ```
 
-**E1+trust**, 7 hops: one `ROLE_TRUST` hop after the runtime identity hop.
+**E1+trust** (`E1_TRUST` in the API), 7 hops: one `ROLE_TRUST` hop after the runtime identity hop. Only roles in accounts the caller may see are considered.
 
 **T1: agent standing authority.** The same chain with `AUTHENTICATES_AS` (verified) in place of the configured hop, and T1+trust likewise. Deferred until a trusted source of runtime identity exists; V1 never returns T1.
 
@@ -385,6 +395,8 @@ HUMAN ─ACCOUNTABLE_OWNER→ AGENT_PRINCIPAL ─DELEGATED→ TOOL ←PROVIDES_T
 | IAM | `HUMAN → IAM_USER → POLICY_VERSION → STATEMENT` | 3 |
 | Identity Center, direct | `HUMAN → IDC_USER → PERMISSION_SET → STATEMENT` | 3 |
 | Identity Center, group | `HUMAN → IDC_USER → IDC_GROUP → PERMISSION_SET → STATEMENT` | 4 |
+
+The API takes the person's `sub` as the subject. A missing link or assignment is `UNKNOWN / no_link_in_scope` or `UNKNOWN / no_assignment_in_scope`: the same answer whether it does not exist or lies in an account the caller may not see. A group assignment in an account with no directory publication is `UNKNOWN / no_directory_evidence`.
 
 Agent paths (E1, T1) and human paths (T2) are never joined. A person's own access says nothing about their agent's.
 
@@ -690,18 +702,18 @@ The buyer decision comes here because the agent chain is the differentiator, and
 5. `ROLE_TRUST` adapter and E1+trust.
 
 Tests
-- Matching emails with different external IDs never link. The wrong claim never links. A matching issuer alone never links.
-- Every row of both tables in 6.3: a value on two users, two entries for one issuer, a refused mutable claim, a body carrying a subject, a repeated request, and a changed claim.
+- Emails never link. *Deferred with federated linking:* matching emails with different external IDs, the wrong claim, and a matching issuer alone never link.
+- *Deferred with federated linking:* every row of both tables in 6.3: a value on two users, two entries for one issuer, a refused mutable claim, a body carrying a subject, a repeated request, and a changed claim.
 - Confirming your own proposal is refused, as is proposing or confirming a link to yourself.
 - `OWNER_IDENTITY_DISABLED` source data distinguishes `ENABLED`, `DISABLED` and missing.
-- A failed directory scan withdraws nothing. A complete one without the ID withdraws the link.
+- A failed directory scan withdraws nothing. A complete one without the membership removes the access. *Deferred with federated linking:* a complete one without the external ID withdraws the link.
 - A directory failure does not affect campaign eligibility for existing scopes.
 - Each T2 form resolves. Without directory evidence, a group assignment shows `UNKNOWN`.
 - Every row of 8.3.
 
 **Gate G2**
-- [ ] X1–X8 and the tests above pass.
-- [ ] Directory collection has run against a real Identity Center instance, or the gap is recorded as unverified. Floci 2.5.0 answers the user, group, membership, permission set and assignment calls, but returned neither `ExternalIds` nor `UserStatus`, so tests that need those fields use fake responses.
+- [x] X1–X8 and the tests above pass, except those marked deferred. Run locally on 2026-12-22 on SQLite, Postgres 17 and Floci 2.5.0; CI has not run yet. `E1` was re-timed over 200 requests after the change: p95 210 ms, with the same 35 statements. `E1_TRUST` and `T2` have not been timed.
+- [x] Directory collection has run against a real Identity Center instance, or the gap is recorded as unverified. **Unverified:** no real instance was available, so real `UserStatus`, `ExternalIds`, permissions and paging are untested. Floci 2.5.0 answers the user, group, membership, permission set and assignment calls, but returned neither `ExternalIds` nor `UserStatus`, so tests that need those fields use fake responses.
 
 ### UG3: gateway configuration and headers
 

@@ -216,11 +216,11 @@ def identity_summary(claims: dict) -> dict:
         "blueprint_author": ["blueprints:read", "blueprints:write", "ai_assets:read"],
         "blueprint_approver": ["blueprints:read", "blueprints:approve", "ai_assets:read"],
         "agent_admin": ["agents:read", "agents:manage", "ai_assets:read"],
-        "governance_analyst": ["governance_paths:read"],
+        "governance_analyst": ["governance_paths:read", "identity_links:read", "identity_links:manage"],
         "agent_reviewer": [],  # certification arrives in UG5
     }
     if governance:
-        permissions_by_role["auditor"].append("governance_paths:read")
+        permissions_by_role["auditor"] += ["governance_paths:read", "identity_links:read"]
         permissions_by_role["agent_admin"].append("runtime_identities:declare")
     permissions = sorted({
         permission

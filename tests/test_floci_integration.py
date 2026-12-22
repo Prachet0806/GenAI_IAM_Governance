@@ -70,3 +70,37 @@ def test_floci_iam_scan_publishes_real_sdk_observation(tmp_path, monkeypatch):
             (role_result["snapshot_id"], f"%:role/{role_name}"),
         ).fetchone()
         assert role is not None
+
+
+@pytest.mark.skipif(os.getenv("FLOCI_INTEGRATION") != "1", reason="requires Floci")
+def test_floci_identity_center_directory(tmp_path, monkeypatch):
+    """Floci returns neither UserStatus nor ExternalIds, so this proves the calls, not those two fields."""
+    from lambdas.identity_center_discovery.handler import discover_identity_center, discover_identity_center_directory
+
+    account = "111111111111"
+    for name, value in (("MOCK_IAM", "false"), ("SEEDED_IAM", "false"), ("AWS_ACCOUNT_ID", account),
+                        ("FLOCI_ACCOUNT_ID", account), ("DB_URL", f"sqlite:///{tmp_path / 'floci.db'}")):
+        monkeypatch.setenv(name, value)
+    admin, store = aws_clients.client("sso-admin"), aws_clients.client("identitystore")
+    instance = admin.list_instances()["Instances"][0]
+    arn, store_id, suffix = instance["InstanceArn"], instance["IdentityStoreId"], uuid.uuid4().hex[:10]
+    user = store.create_user(IdentityStoreId=store_id, UserName=f"dave-{suffix}", DisplayName="Dave",
+                             Name={"GivenName": "Dave", "FamilyName": "D"})["UserId"]
+    group = store.create_group(IdentityStoreId=store_id, DisplayName=f"ops-{suffix}")["GroupId"]
+    store.create_group_membership(IdentityStoreId=store_id, GroupId=group, MemberId={"UserId": user})
+    permission_set = admin.create_permission_set(
+        InstanceArn=arn, Name=f"reader-{suffix}")["PermissionSet"]["PermissionSetArn"]
+    admin.put_inline_policy_to_permission_set(InstanceArn=arn, PermissionSetArn=permission_set, InlinePolicy=json.dumps({
+        "Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}]}))
+    admin.create_account_assignment(InstanceArn=arn, TargetId=account, TargetType="AWS_ACCOUNT",
+                                    PermissionSetArn=permission_set, PrincipalType="GROUP", PrincipalId=group)
+    migrate.apply_sqlite()
+    event = {"account_id": account, "instance_arn": arn}
+    assert discover_identity_center(event, None)["status"] == "COMPLETE"
+    result = discover_identity_center_directory(event, None)
+    assert result["status"] == "COMPLETE", result
+    with db.get_connection() as conn:
+        assert (evidence.stable_id(arn, "GROUP", group),) in conn.execute(
+            """SELECT m.group_principal_id FROM identity_center_directory_memberships m
+               JOIN identity_center_directory_users u ON u.snapshot_id=m.snapshot_id
+                AND u.principal_id=m.user_principal_id WHERE u.user_id=?""", (user,)).fetchall()

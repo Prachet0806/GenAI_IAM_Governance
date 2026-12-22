@@ -557,7 +557,8 @@ def test_api_roles_and_account_isolation(world, call, capsys):
         stored = str(cur.fetchall())
     assert not any(secret in stored + output for secret in (world["token"], KEY))
     assert log["details"]["paths"] == 1 and _arn() not in json.dumps(log)
-    assert call("GET", "/me", ("ann", "analysts", ACCOUNT)).json()["permissions"] == ["governance_paths:read"]
+    assert call("GET", "/me", ("ann", "analysts", ACCOUNT)).json()["permissions"] == [
+        "governance_paths:read", "identity_links:manage", "identity_links:read"]
 
 
 def test_api_fails_closed_when_evidence_is_unavailable(world, call, monkeypatch):

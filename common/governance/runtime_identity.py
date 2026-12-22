@@ -53,6 +53,14 @@ def active_claim(conn, account_id: str, edge_type: str, server_asset_id: str) ->
     return dict(zip(_FIELDS, row)) if row else None
 
 
+def exclusive(conn, key: str):
+    """Serialize writers of one key until the transaction ends."""
+    if not db._is_sqlite_now():
+        db.execute(conn.cursor(), "SELECT pg_advisory_xact_lock(hashtextextended(?,0))", (key,))
+    elif not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
 def declare(conn, account_id: str, server_asset_id: str, edge_type: str, target_type: str,
             target_ref: str, actor_sub: str, reason: str) -> dict:
     """Record a declaration and supersede the active one for the same server and edge type."""
@@ -69,11 +77,7 @@ def declare(conn, account_id: str, server_asset_id: str, edge_type: str, target_
         raise ValueError("A NON_AWS target is a description, not an ARN")
     key = relationship_key(account_id, edge_type, server_asset_id)
     cur = conn.cursor()
-    if db._is_sqlite_now():
-        if not conn.in_transaction:
-            conn.execute("BEGIN IMMEDIATE")
-    else:
-        db.execute(cur, "SELECT pg_advisory_xact_lock(hashtextextended(?,0))", (f"runtime-identity:{key}",))
+    exclusive(conn, f"runtime-identity:{key}")
     urls = server_urls(conn, account_id, server_asset_id)
     if len(urls) != 1 or not all(urls):
         raise ValueError("MCP server is not in the current inventory with one URL")

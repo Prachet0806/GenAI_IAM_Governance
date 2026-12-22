@@ -1619,7 +1619,8 @@ def list_source_coverage(conn, account_id: str):
             "published_snapshot_id": snapshot_id,
             "published_at": str(published_at) if published_at else None,
             "coverage": json.loads(coverage) if coverage else None,
-            "eligible_for_campaign": eligible_published_snapshot(conn, account_id, scope) is not None,
+            "eligible_for_campaign": scope in evidence.CAMPAIGN_SCOPES
+            and eligible_published_snapshot(conn, account_id, scope) is not None,
         })
     return result
 

@@ -8,6 +8,9 @@ from datetime import datetime, timezone
 IAM_USER_POLICY_SCOPE = "iam-users-direct-and-group-managed-and-inline-policies-v2"
 IAM_ROLE_POLICY_SCOPE = "iam-role-policies-and-trust-v1"
 IDENTITY_CENTER_SCOPE = "identity-center-account-assignments-v1"
+# Who is in which group. It holds no grants, so it can never start a campaign.
+IDENTITY_CENTER_DIRECTORY_SCOPE = "identity-center-directory-v1"
+CAMPAIGN_SCOPES = frozenset({IAM_USER_POLICY_SCOPE, IAM_ROLE_POLICY_SCOPE, IDENTITY_CENTER_SCOPE})
 POLICY_RULE_VERSION = "policy-risk-v8"
 
 

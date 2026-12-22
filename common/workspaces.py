@@ -170,7 +170,8 @@ def snapshot_candidates(conn, scopes: list[str] | None, *, account_id=None, limi
             "completed_at": str(row[9]) if row[9] else None, "errors": row[10],
             "latest_attempt_id": row[11], "latest_attempt_status": row[13],
             "is_current_publication": current,
-            "eligible_for_campaign": bool(eligible and eligible["snapshot_id"] == row[0]),
+            "eligible_for_campaign": bool(
+                row[2] in evidence.CAMPAIGN_SCOPES and eligible and eligible["snapshot_id"] == row[0]),
         })
     db.execute(cur, f"SELECT COUNT(*) FROM published_snapshots s WHERE {where}", values)
     total = int(cur.fetchone()[0])

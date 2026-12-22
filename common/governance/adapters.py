@@ -7,7 +7,9 @@ or revocation that commits during an evaluation cannot appear in half of it.
 import contextlib
 import json
 import os
+import re
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 
 from common import config, evidence, repo
 from common.agent_identity import delegation as delegations
@@ -15,7 +17,7 @@ from common.agent_identity import registry as agents
 from common.ai_assets import registry as inventory
 from common.blueprints import registry as blueprints
 from common.db import db
-from common.governance import claims, runtime_identity
+from common.governance import claims, identity_links, runtime_identity
 from common.governance.claims import derive_status, hop, missing, node, source
 
 MAX_CANDIDATES = 500
@@ -88,8 +90,7 @@ def accountable_owner(reader: Reader, principal: dict) -> dict:
     status = derive_status(
         invalidated=None if listed and owner in listed["user_owners"] else "owner_not_in_inventory",
         historical=decommissioned)
-    issuer = os.getenv("OIDC_ISSUER", "").strip()
-    return hop("ACCOUNTABLE_OWNER", node("HUMAN", f"{issuer}|{owner}", owner), agent, status, provenance="RUNTIME",
+    return hop("ACCOUNTABLE_OWNER", human_node(os.getenv("OIDC_ISSUER", "").strip(), owner), agent, status, provenance="RUNTIME",
                source=source("agent_principals", principal["principal_id"], reader.now),
                pins=(principal["principal_id"], owner))
 
@@ -221,7 +222,7 @@ def _statement_interpretation(codes: set) -> str:
     return "DEFINITE"
 
 
-def _statements(row: dict, status, policy: dict) -> tuple[list[dict], bool]:
+def _statements(row: dict, status, policy: dict, policy_ref: str) -> tuple[list[dict], bool]:
     """STATEMENT_MATCH hops of one grant, and whether its document contains a Deny."""
     if not row["assessment"]:
         return [missing("STATEMENT_MATCH", policy, "not_assessed")], False
@@ -241,7 +242,7 @@ def _statements(row: dict, status, policy: dict) -> tuple[list[dict], bool]:
     for ref in [*refs, *broken]:
         index = ref["statement_index"]
         hops.append(hop(
-            "STATEMENT_MATCH", policy, node("STATEMENT", f"{policy['ref']}#{'document' if index is None else index}",
+            "STATEMENT_MATCH", policy, node("STATEMENT", f"{policy_ref}#{'document' if index is None else index}",
                                             ref.get("sid")),
             status, provenance="ASSESSED", interpretation=_statement_interpretation(set(ref["reason_codes"])),
             pins=(row["policy_sha256"], index, evidence.POLICY_RULE_VERSION, severity),
@@ -255,43 +256,217 @@ def _statements(row: dict, status, policy: dict) -> tuple[list[dict], bool]:
     return hops, any(ref["effect"] == "Deny" for ref in assessment["statement_refs"])
 
 
-def iam_exposure(reader: Reader, identity: dict) -> dict:
-    """[IAM_GRANT, STATEMENT_MATCH] pairs held by one resolved IAM identity, worst severity first."""
-    account_id, principal_id = identity["ref"].split(":", 1)
-
+def _exposure(reader: Reader, holder: dict, account_id: str, principal_id: str, scope: str,
+              grant_types: tuple, edge_type: str) -> dict:
+    """[grant, STATEMENT_MATCH] pairs one principal holds in one account's current publication."""
     def load():
-        published = publication(reader, account_id, runtime_identity.SCOPES[identity["type"]])
+        published = publication(reader, account_id, scope)
         status, snapshot_id = published["status"], published["snapshot_id"]
-        keys = ("grant_id", "grant_type", "source_id", "source_name", "policy_id", "policy_name", "policy_version",
-                "policy_sha256", "policy_document", "observation_id", "observed_at", "evidence_status",
-                "assessment_id", "assessment", "assessed_at")
-        # ROLE_TRUST rows carry the role itself as principal; they are not permissions of the role.
+        keys = ("grant_id", "grant_type", "source_id", "source_name", "attachment_id", "policy_id", "policy_name",
+                "policy_version", "policy_sha256", "policy_document", "observation_id", "observed_at",
+                "evidence_status", "principal_name", "assessment_id", "assessment", "assessed_at")
         rows = [dict(zip(keys, row), snapshot_id=snapshot_id) for row in reader.rows(f"""SELECT
-                gp.grant_id,gp.grant_type,gp.source_id,go.source_name,gp.policy_id,go.policy_name,go.policy_version,
-                go.policy_sha256,go.policy_document,go.observation_id,go.observed_at,go.evidence_status,
-                gra.assessment_id,gra.evidence,gra.assessed_at
+                gp.grant_id,gp.grant_type,gp.source_id,go.source_name,gp.attachment_id,gp.policy_id,go.policy_name,
+                go.policy_version,go.policy_sha256,go.policy_document,go.observation_id,go.observed_at,
+                go.evidence_status,go.principal_name,gra.assessment_id,gra.evidence,gra.assessed_at
             FROM grant_paths gp JOIN grant_observations go ON go.grant_id=gp.grant_id AND go.snapshot_id=?
             LEFT JOIN grant_risk_assessments gra ON gra.observation_id=go.observation_id AND gra.rule_version=?
-            WHERE gp.account_id=? AND gp.principal_id=? AND gp.grant_type IN ({_marks(IAM_GRANT_TYPES)})
+            WHERE gp.account_id=? AND gp.principal_id=? AND gp.grant_type IN ({_marks(grant_types)})
             ORDER BY gp.grant_id LIMIT ?""",
-            [snapshot_id, evidence.POLICY_RULE_VERSION, account_id, principal_id, *IAM_GRANT_TYPES,
+            [snapshot_id, evidence.POLICY_RULE_VERSION, account_id, principal_id, *grant_types,
              MAX_CANDIDATES + 1])]
         pairs, deny = [], False
         for row in rows[:MAX_CANDIDATES]:
-            policy = node("POLICY_VERSION", f"{row['policy_id']}@{row['policy_sha256']}", row["policy_name"])
-            grant = hop("IAM_GRANT", identity, policy, status, provenance="COLLECTED",
+            policy_ref = f"{row['policy_id']}@{row['policy_sha256']}"
+            granted = node("ACCOUNT_ASSIGNMENT", f"{row['source_id']}|{row['attachment_id']}", row["policy_name"]) \
+                if edge_type == "IDC_ASSIGNMENT" else node("POLICY_VERSION", policy_ref, row["policy_name"])
+            grant = hop(edge_type, holder, granted, status, provenance="COLLECTED",
                         pins=(row["grant_id"], row["policy_sha256"]),
                         source=source("grant_observations", row["observation_id"], row["observed_at"],
                                       snapshot_id=snapshot_id, observation_id=row["observation_id"],
                                       content_sha256=row["policy_sha256"]),
-                        evidence={"grant_id": row["grant_id"], "grant_type": row["grant_type"],
-                                  "source_id": row["source_id"], "source_name": row["source_name"],
-                                  "policy_version": row["policy_version"]})
-            statements, has_deny = _statements(row, status, policy)
+                        evidence={"account_id": account_id, "grant_id": row["grant_id"],
+                                  "grant_type": row["grant_type"], "source_id": row["source_id"],
+                                  "source_name": row["source_name"], "policy_version": row["policy_version"]})
+            statements, has_deny = _statements(row, status, granted, policy_ref)
             deny = deny or has_deny
             pairs += [[grant, statement] for statement in statements]
-        if not pairs:
-            pairs = [[missing("IAM_GRANT", identity,
-                              "no_allow_statement_observed" if rows else "no_identity_policy_observed")]]
-        return {"pairs": pairs, "deny": deny, "truncated": len(rows) > MAX_CANDIDATES}
-    return reader.once(("iam", identity["ref"]), load)
+        return {"pairs": pairs, "deny": deny, "rows": len(rows), "truncated": len(rows) > MAX_CANDIDATES,
+                "principal_name": rows[0]["principal_name"] if rows else None}
+    return reader.once((edge_type, account_id, principal_id), load)
+
+
+def iam_exposure(reader: Reader, identity: dict) -> dict:
+    """What one resolved IAM identity holds, or an UNKNOWN grant if nothing usable was observed."""
+    account_id, principal_id = identity["ref"].split(":", 1)
+    # ROLE_TRUST rows carry the role itself as principal; they are not permissions of the role.
+    found = _exposure(reader, identity, account_id, principal_id, runtime_identity.SCOPES[identity["type"]],
+                      IAM_GRANT_TYPES, "IAM_GRANT")
+    if found["pairs"]:
+        return found
+    reason = ("no_allow_statement_observed" if found["rows"] else "no_pinned_observation"
+              if identity["type"] == "IAM_USER" else "no_identity_policy_observed")
+    return {**found, "pairs": [[missing("IAM_GRANT", identity, reason)]]}
+
+
+def _accounts(reader: Reader, scope: str, scopes: list[str]) -> list[str]:
+    """Accounts that publish this source and that the caller may see."""
+    return [row[0] for row in reader.rows(
+        "SELECT account_id FROM source_publications WHERE source_scope=? ORDER BY account_id", (scope,))
+        if in_scope(row[0], scopes)]
+
+
+def in_scope(account_id: str, scopes: list[str]) -> bool:
+    return "*" in scopes or account_id in scopes
+
+
+# --- role trust (8.3) ---
+
+def _trust_principals(statement: dict) -> list[str]:
+    principal = statement.get("Principal")
+    if principal == "*":
+        return ["*"]
+    values = principal.get("AWS", []) if isinstance(principal, dict) else []
+    return values if isinstance(values, list) else [values]
+
+
+def _covers(patterns, value: str) -> bool:
+    """IAM wildcards: * and ? only."""
+    return any(isinstance(pattern, str) and fnmatchcase(value, pattern.replace("[", "[[]"))
+               for pattern in (patterns if isinstance(patterns, list) else [patterns]))
+
+
+def _assumes(statement: dict) -> bool:
+    actions = statement.get("Action", [])
+    actions = actions if isinstance(actions, list) else [actions]
+    return "NotAction" in statement or _covers([str(action).lower() for action in actions], "sts:assumerole")
+
+
+def trust_interpretation(document, caller: dict, target_account: str, may_assume: bool) -> str | None:
+    """Whether this trust document lets the caller assume the role; None if it does not name the caller.
+
+    may_assume: the caller holds an unconditional Allow for sts:AssumeRole covering this role.
+    """
+    account_id, unique_id = caller["ref"].split(":", 1)
+    statements = document.get("Statement", []) if isinstance(document, dict) else []
+    statements = [item for item in (statements if isinstance(statements, list) else [statements])
+                  if isinstance(item, dict)]
+    found = None
+    for statement in statements:
+        if statement.get("Effect") != "Allow" or not _assumes(statement):
+            continue
+        principals = _trust_principals(statement)
+        exact = caller["label"] in principals or unique_id in principals
+        whole_account = any(value == account_id or re.fullmatch(rf"arn:aws[a-z-]*:iam::{account_id}:root", str(value))
+                            for value in principals)
+        session = any(re.fullmatch(rf"arn:aws[a-z-]*:sts::{account_id}:assumed-role/"
+                                   rf"{re.escape(caller['label'].rsplit('/', 1)[-1])}/.+", str(value))
+                      for value in principals) and caller["type"] == "IAM_ROLE"
+        if not (exact or whole_account or session or "*" in principals or "NotPrincipal" in statement):
+            continue
+        definite = (exact and account_id == target_account) or ((exact or whole_account) and may_assume)
+        if definite and not statement.get("Condition") and "NotAction" not in statement:
+            found = "DEFINITE"
+        found = found or "POSSIBLE"
+    if found and any(statement.get("Effect") == "Deny" for statement in statements):
+        return "POSSIBLE"
+    return found
+
+
+def role_trusts(reader: Reader, caller: dict, scopes: list[str]) -> tuple[list[dict], bool]:
+    """ROLE_TRUST hops from one IAM identity to roles in accounts the caller may see, and whether capped."""
+    def load():
+        account_id, unique_id = caller["ref"].split(":", 1)
+        held = iam_exposure(reader, caller)["pairs"]
+        allows = [pair[1]["evidence"]["statement"] for pair in held
+                  if len(pair) == 2 and all(claims.supports_current(item) for item in pair)]
+        hops, truncated = [], False
+        for target_account in _accounts(reader, evidence.IAM_ROLE_POLICY_SCOPE, scopes):
+            published = publication(reader, target_account, evidence.IAM_ROLE_POLICY_SCOPE)
+            # Only documents that could name the caller: by account, by unique ID, by wildcard or by exclusion.
+            rows = reader.rows("""SELECT gp.principal_id,go.principal_arn,go.observation_id,go.observed_at,
+                    go.policy_sha256,go.policy_document,gp.grant_id
+                FROM grant_observations go JOIN grant_paths gp ON gp.grant_id=go.grant_id
+                WHERE go.snapshot_id=? AND gp.grant_type='ROLE_TRUST' AND (go.policy_document LIKE ?
+                    OR go.policy_document LIKE ? OR go.policy_document LIKE ? OR go.policy_document LIKE ?)
+                ORDER BY gp.grant_id LIMIT ?""",
+                (published["snapshot_id"], f"%{account_id}%", f"%{unique_id}%", '%"*"%', '%"NotPrincipal"%',
+                 MAX_CANDIDATES + 1))
+            truncated = truncated or len(rows) > MAX_CANDIDATES
+            for role_id, arn, observation_id, observed_at, digest, document, grant_id in rows[:MAX_CANDIDATES]:
+                if (target_account, role_id) == (account_id, unique_id):
+                    continue
+                may_assume = any(_assumes(item) and _covers(item.get("Resource", []), arn) for item in allows)
+                interpretation = trust_interpretation(json.loads(document), caller, target_account, may_assume)
+                if interpretation:
+                    hops.append(hop(
+                        "ROLE_TRUST", caller, node("IAM_ROLE", f"{target_account}:{role_id}", arn), published["status"],
+                        provenance="ASSESSED", interpretation=interpretation, pins=(grant_id, digest),
+                        source=source("grant_observations", observation_id, observed_at,
+                                      snapshot_id=published["snapshot_id"], observation_id=observation_id,
+                                      content_sha256=digest),
+                        evidence={"caller_may_assume": may_assume}))
+        return hops, truncated
+    return reader.once(("trust", caller["ref"]), load)
+
+
+# --- people (6.4) and Identity Center ---
+
+def human_node(issuer: str, sub: str) -> dict:
+    return node("HUMAN", f"{issuer}|{sub}", sub)
+
+
+def same_person(reader: Reader, issuer: str, sub: str, scopes: list[str]) -> list[dict]:
+    """Confirmed links of one person. Revoked and unconfirmed links produce no edge."""
+    hops = []
+    for link in identity_links.for_person(reader.conn, issuer, sub):
+        # An IAM user belongs to one account; an Identity Center user does not.
+        if link["state"] not in ("CONFIRMED", "DISPUTED") or link["target_type"] == "IAM_USER" and not in_scope(
+                link["account_id"], scopes):
+            continue
+        confirmed = [event for event in link["events"] if event["event"] == "CONFIRMED"]
+        if not confirmed:
+            continue
+        hops.append(hop(
+            "SAME_PERSON", human_node(issuer, sub), node(link["target_type"], link["target_ref"], link["target_label"]),
+            derive_status(disputed="link_disputed" if link["state"] == "DISPUTED" else None), provenance="DECLARED",
+            pins=(link["link_id"],),
+            source=source("governance_identity_links", link["link_id"], confirmed[0]["created_at"],
+                          snapshot_id=link["snapshot_id"]),
+            evidence={"proposed_by": link["events"][0]["actor_sub"], "confirmed_by": confirmed[0]["actor_sub"]}))
+    return hops
+
+
+def idc_exposure(reader: Reader, user: dict, scopes: list[str]) -> list[tuple[list[dict], dict]]:
+    """(hops before the assignment, assignment exposure) for each way an Identity Center user holds access."""
+    result = []
+
+    def held(holder, account_id):
+        return _exposure(reader, holder, account_id, holder["ref"], evidence.IDENTITY_CENTER_SCOPE,
+                         ("IDENTITY_CENTER_ASSIGNMENT",), "IDC_ASSIGNMENT")
+
+    for account_id in _accounts(reader, evidence.IDENTITY_CENTER_SCOPE, scopes):
+        result.append(([], held(user, account_id)))
+        directory = publication(reader, account_id, evidence.IDENTITY_CENTER_DIRECTORY_SCOPE)
+        if directory is None:
+            snapshot_id = publication(reader, account_id, evidence.IDENTITY_CENTER_SCOPE)["snapshot_id"]
+            if reader.rows("""SELECT 1 FROM grant_observations go JOIN grant_paths gp ON gp.grant_id=go.grant_id
+                    JOIN users u ON u.user_id=gp.principal_id
+                    WHERE go.snapshot_id=? AND u.principal_kind='IDENTITY_CENTER_GROUP' LIMIT 1""", (snapshot_id,)):
+                result.append(([], {"pairs": [[missing("MEMBER_OF", user, "no_directory_evidence")]],
+                                    "deny": False, "truncated": False}))
+            continue
+        groups = reader.rows("""SELECT group_principal_id FROM identity_center_directory_memberships
+            WHERE snapshot_id=? AND user_principal_id=? ORDER BY group_principal_id LIMIT ?""",
+            (directory["snapshot_id"], user["ref"], MAX_CANDIDATES + 1))
+        for (group_id,) in groups[:MAX_CANDIDATES]:
+            group = node("IDC_GROUP", group_id)
+            exposure = held(group, account_id)
+            group["label"] = exposure["principal_name"]
+            result.append(([hop(
+                "MEMBER_OF", user, group, directory["status"], provenance="COLLECTED", pins=(user["ref"], group_id),
+                source=source("identity_center_directory_memberships", f"{user['ref']}:{group_id}",
+                              directory["published_at"], snapshot_id=directory["snapshot_id"]))], exposure))
+        if len(groups) > MAX_CANDIDATES:
+            result.append(([], {"pairs": [], "deny": False, "truncated": True}))
+    return result
