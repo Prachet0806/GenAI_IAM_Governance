@@ -135,6 +135,16 @@ def test_observation_arn_tracks_rename_without_changing_grant_identity(sqlite_ev
         ).fetchone() == (old_binding["principal_arn"],)
 
 
+def test_recreated_principal_with_the_same_arn_still_publishes(sqlite_evidence_db):
+    _publish(policies=_policies()[:1])
+    recreated = {**_user(), "UserId": "U-recreated"}
+    snapshot, _ = _publish(policies=_policies()[:1], user=recreated)
+    with db.get_connection() as conn:
+        assert repo.eligible_published_snapshot(conn, ACCOUNT_A, evidence.IAM_USER_POLICY_SCOPE)["snapshot_id"] == snapshot
+        assert conn.execute("SELECT user_id,arn FROM users ORDER BY user_id").fetchall() == [
+            (f"U-{ACCOUNT_A}", None), ("U-recreated", recreated["Arn"])]
+
+
 def test_pinned_review_identity_is_checked_and_frozen(sqlite_evidence_db):
     snapshot, _ = _publish(policies=_policies()[:1])
     evaluate_risk(None, None)

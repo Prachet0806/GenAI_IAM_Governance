@@ -29,6 +29,8 @@ def insert_user(
     conn, user_id: str, user_name: str, arn: str, created_at: str,
     principal_kind: str = "IAM_USER",
 ):
+    # AWS reuses an ARN when a principal is deleted and recreated; the new unique ID takes it over.
+    db.execute(conn.cursor(), "UPDATE users SET arn=NULL WHERE arn=? AND user_id<>?", (arn, user_id))
     db.execute(
         conn.cursor(),
         """
