@@ -79,7 +79,7 @@ Not built: drift detection (M8), usage/cost attribution (M9), and key rotation f
 
 ## Docs
 
-[Roadmap and release status](docs/roadmap.md), [evidence/risk contract](docs/evidence-and-risk.md), [AI explanation governance](docs/ai-governance.md), [AI identity and runtime governance](docs/ai-governance-platform-roadmap.md), [API permission contract](docs/frontend-api-contract.md), [Floci testing](docs/floci.md), [product validation](docs/product-validation.md), and [deployment acceptance](docs/production-readiness.md). Generated OpenAPI is in `frontend/openapi.json`.
+[Roadmap and release status](docs/roadmap.md), [evidence/risk contract](docs/evidence-and-risk.md), [AI explanation governance](docs/ai-governance.md), [AI identity and runtime governance](docs/ai-governance-platform-roadmap.md), [unified governance architecture](docs/unified-governance.md) (proposed), [API permission contract](docs/frontend-api-contract.md), [Floci testing](docs/floci.md), [product validation](docs/product-validation.md), and [deployment acceptance](docs/production-readiness.md). Generated OpenAPI is in `frontend/openapi.json`.
 
 ## Local seeded quickstart
 

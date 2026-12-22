@@ -2,7 +2,7 @@
 
 Separate initiative. [IAM governance roadmap](roadmap.md) keeps Release 1/2 commitments; nothing here changes those gates or authorizes work in them. [AI governance](ai-governance.md) covers how *this application* uses an AI provider. This roadmap covers a different boundary: how an *organization's* agents use identities, models, MCP servers, tools and data.
 
-Status (2026-12-13): M0 done (`main` merged at `5d14930`, CI green). M1 storage layer committed (`344ed64`): `common/ai_assets/`, migration `0016`. M2 MCP discovery committed (`0eef50a`). M3 Blueprints committed (`7759aae`): `common/blueprints/`, migration `0017`, API routes and the `/blueprints` workspace. M4 agent identity committed (`e5ac838`). M5 delegation, M6 runtime policy and MCP gateway, and M7 telemetry committed (`29c4543`): `common/agent_identity/delegation.py`, `common/agent_runtime/`, migrations `0019`–`0021`, API routes and agent page sections. Follow-up fixes (`b046019`) added tool attestations (migration `0022`). Later hardening adds approval expiry (`0023`), credential-bound sessions, verified parent handoffs and attestation overrides (`0024`), and ownership-bound delegations (`0025`). Tests pass on SQLite and PostgreSQL 17. M8–M9 not started.
+Status (2026-12-13): M0 done (`main` merged at `5d14930`, CI green). M1 storage layer committed (`344ed64`): `common/ai_assets/`, migration `0016`. M2 MCP discovery committed (`0eef50a`). M3 Blueprints committed (`7759aae`): `common/blueprints/`, migration `0017`, API routes and the `/blueprints` workspace. M4 agent identity committed (`e5ac838`). M5 delegation, M6 runtime policy and MCP gateway, and M7 telemetry committed (`29c4543`): `common/agent_identity/delegation.py`, `common/agent_runtime/`, migrations `0019`–`0021`, API routes and agent page sections. Follow-up fixes (`b046019`) added tool attestations (migration `0022`). Later hardening adds approval expiry (`0023`), credential-bound sessions, verified parent handoffs and attestation overrides (`0024`), and ownership-bound delegations (`0025`). Tests pass on SQLite and PostgreSQL 17. M8–M9 not started. M8's drift findings are replaced by the computed findings in [unified governance](unified-governance.md) section 10, so no separate `agent_drift_findings` table is built.
 
 ## Starting point
 
@@ -27,7 +27,7 @@ Track A (existing IAM release gates in `roadmap.md`) continues independently. Tr
 | M5 | B | Delegation and scoped credentials | P1 |
 | M6 | C | Runtime PDP and MCP gateway (PEP) | P1 |
 | M7 | C | Action telemetry and audit | P1 |
-| M8 | C | Drift detection | P2 |
+| M8 | C | Drift detection (replaced by [unified governance](unified-governance.md) findings) | P2 |
 | M9 | C | AI usage/cost attribution | P3 |
 
 The initiative is not meaningful until M1, M3 and M6 are done: asset inventory, versioned Blueprints, and runtime tool authorization with demonstrated enforcement.
