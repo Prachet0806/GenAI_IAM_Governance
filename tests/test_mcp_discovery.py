@@ -261,6 +261,23 @@ def test_extra_headers_reach_every_request_and_cannot_replace_reserved_ones(loca
         mcp.http_rpc(url, "secret", {"X-Governance-Execution": "e\r\nAuthorization: x"})("initialize")
 
 
+def test_telemetry_fingerprint_matches_telemetrys_own_pins():
+    """Expected hashes come from AI Telemetry Intelligence: its blueprints/support-agent-01.yaml, and its
+    ingestion.mcp_proxy.tool_fingerprint for the non-ASCII tool with every optional field."""
+    text = {"type": "string"}
+    tools = [
+        {"name": "get_customer", "description": "Fetch one customer record by id.", "inputSchema": {
+            "type": "object", "properties": {"customer_id": text}, "required": ["customer_id"]}},
+        {"name": "read_file", "description": "Lit un fichier \u2013 \u00e9", "outputSchema": {"type": "object"},
+         "annotations": {"readOnlyHint": True},
+         "inputSchema": {"type": "object", "properties": {"path": text}, "required": ["path"]}}]
+    assets, _ = mcp.observation_assets("srv", "https://x", {"protocol_version": "v", "server_info": {}, "tools": tools})
+    assert [mcp.telemetry_fingerprint(asset) for asset in assets[1:]] == [
+        "98aa1d59fbd2b26c639cc282a161a742336a471f747c6791b19af15e7c2b0c93",
+        "ecefc1b4aedc8684fa26cd47cea4de7626f7c93f83e2a32373ed3995b768ad29"]
+    assert mcp.telemetry_fingerprint({"name": "manual", "attributes": {}}) is None
+
+
 def test_contract_changes_cover_output_schema_and_annotations():
     base = {"protocol_version": "v", "server_info": {}}
     tool = {"name": "read_file", "inputSchema": SCHEMA, "outputSchema": {"type": "object"}}

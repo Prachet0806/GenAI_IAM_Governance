@@ -5,6 +5,7 @@ metadata. It is size-limited, stored and hashed; descriptions are never interpre
 and server annotations can only raise a tool's risk, never lower it.
 """
 
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -51,6 +52,10 @@ _VERBS = {
 
 class McpError(RuntimeError):
     pass
+
+
+class NotSent(ConnectionError):
+    """No connection was made, so the server cannot have seen the request."""
 
 
 def classify_tool(name: str, annotations: dict | None = None) -> dict:
@@ -181,10 +186,10 @@ def http_rpc(url: str, bearer_token: str | None = None, extra_headers: dict[str,
             try:
                 conn.connect()
                 break
-            except OSError:
+            except OSError as exc:
                 conn.close()
                 if address == candidates[-1]:
-                    raise
+                    raise NotSent(f"Cannot connect to MCP server: {exc}") from exc
         state["address"] = address
         try:
             conn.request("POST", target, json.dumps(body).encode(), headers)
@@ -281,6 +286,22 @@ def observation_assets(server_name: str, url: str, discovered: dict) -> tuple[li
         relationships.append({"from": ["MCP_SERVER", server_name], "relation": "PROVIDES_TOOL",
                               "to": ["TOOL", external_id]})
     return assets, relationships
+
+
+def telemetry_fingerprint(tool: dict) -> str | None:
+    """The hash AI Telemetry Intelligence pins for this tool (its fingerprint v2), or None without a schema.
+
+    Not contract_sha256: Telemetry uses the MCP field names, no version field and ASCII-escaped JSON.
+    shortcut: inventory stores missing annotations as {}, so a server that really sends {} will not match;
+    store the raw value if one turns up.
+    """
+    attributes = tool["attributes"]
+    if "input_schema" not in attributes:
+        return None
+    definition = {"name": tool["name"], "description": attributes.get("description"),
+                  "inputSchema": attributes["input_schema"], "outputSchema": attributes.get("output_schema"),
+                  "annotations": attributes.get("annotations") or None}
+    return hashlib.sha256(json.dumps(definition, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def contract_changes(diff: dict) -> list[dict]:

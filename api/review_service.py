@@ -26,6 +26,7 @@ from api import governance
 from api.security import bearer, current_reviewer, require_account_scope
 from common import ai_artifacts, auth, config, evidence_manifest, repo, snapshot_history, workflow, workspaces
 from common.ai import provider_controls, retrieval, review_qa, telemetry
+from common.ai_assets import mcp
 from common.ai_assets import registry as ai_inventory
 from common.agent_identity import delegation as delegations
 from common.agent_identity import registry as agents
@@ -1963,6 +1964,7 @@ def list_ai_assets(
         assets = ai_inventory.current_assets(conn, account_id)
         for asset in assets:
             if asset["kind"] == "TOOL":
+                asset["telemetry_fingerprint"] = mcp.telemetry_fingerprint(asset)
                 asset["attestation"] = blueprints.attestation(
                     conn, account_id, asset["asset_id"], asset["content_sha256"])
                 review = asset["attestation"]

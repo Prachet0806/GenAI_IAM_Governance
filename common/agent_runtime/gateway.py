@@ -40,6 +40,10 @@ def upstream_tokens() -> dict[str, dict[str, str]]:
     return tokens
 
 
+class OutcomeUnknown(Exception):
+    """The tool call was sent but gave no usable result, so the tool may have run."""
+
+
 def forward(url: str, account_id: str, tool_name: str, arguments: dict, decision: dict) -> dict:
     # shortcut: one upstream MCP session per call (initialize + tools/call); pool sessions per server
     # if call latency matters.
@@ -59,7 +63,15 @@ def _call_upstream(url: str, account_id: str, tool_name: str, arguments: dict, d
     rpc("initialize", {"protocolVersion": mcp.PROTOCOL_VERSION, "capabilities": {},
                        "clientInfo": {"name": "iam-governance-gateway", "version": "1"}})
     rpc("notifications/initialized", notify=True)
-    return rpc("tools/call", {"name": tool_name, "arguments": arguments})
+    try:
+        result = rpc("tools/call", {"name": tool_name, "arguments": arguments})
+        # The reply is untrusted: one that is not valid JSON text can be neither hashed nor passed on.
+        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return result
+    except mcp.NotSent:
+        raise
+    except Exception as exc:
+        raise OutcomeUnknown from exc
 
 
 def _reply(rpc_id, result=None, error=None) -> dict:
@@ -139,9 +151,13 @@ def _handle(token, server_name, body, session_id, claimed_parent):
         outcome = "TOOL_ERROR" if isinstance(result, dict) and result.get("isError") else "SUCCEEDED"
         reply, error_code = _reply(rpc_id, result), None
     except Exception as exc:  # any failure is recorded; the decision row alone would read as not forwarded
-        outcome, result, error_code = "UPSTREAM_UNAVAILABLE", None, type(exc).__name__
-        reply = _reply(rpc_id, error={"code": UPSTREAM_FAILED, "message": "Upstream MCP server failed",
-                                      "data": summary})
+        unknown = isinstance(exc, OutcomeUnknown)
+        outcome, result = "UNKNOWN" if unknown else "UPSTREAM_UNAVAILABLE", None
+        error_code = type(exc.__cause__ if isinstance(exc, (OutcomeUnknown, mcp.NotSent)) else exc).__name__
+        reply = _reply(rpc_id, error={
+            "code": UPSTREAM_FAILED, "data": {**summary, "outcome": outcome},
+            "message": "Outcome unknown: the tool may have run, so check before retrying" if unknown
+            else "Upstream MCP server failed; the tool was not called"})
     with db.get_connection() as conn:
         policy.record_invocation(conn, decision["request_id"], session_id, outcome,
                                  models.sha256(result) if result is not None else None, error_code,

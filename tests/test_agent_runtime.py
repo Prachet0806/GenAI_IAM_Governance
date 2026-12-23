@@ -1,6 +1,10 @@
 """M5-M7: delegation, credentials, runtime policy decisions, MCP gateway and telemetry."""
 
+import json
+import threading
+import time
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -175,7 +179,7 @@ def test_gateway_decides_stores_and_forwards_only_allowed_calls(database, upstre
         assert [(r["tool_name"], r["decision"], r["outcome"]) for r in reversed(rows)] == [
             ("read_file", "ALLOW", "SUCCEEDED"), ("read_file", "DENY", None), ("read_file", "DENY", None),
             ("read_file", "DENY", None), ("write_file", "DENY", None),
-            ("read_file", "DENY", None), ("read_file", "ALLOW", "UPSTREAM_UNAVAILABLE"),
+            ("read_file", "DENY", None), ("read_file", "ALLOW", "UNKNOWN"),
             ("delete_record", "REQUIRE_APPROVAL", None), ("delete_record", "REQUIRE_APPROVAL", None),
             ("delete_record", "REQUIRE_APPROVAL", None), ("delete_record", "ALLOW", "SUCCEEDED"),
             ("delete_record", "REQUIRE_APPROVAL", None)]
@@ -237,6 +241,105 @@ def test_changes_after_delegation_deny_without_any_write(database, upstream):
     with pytest.raises(gateway.GatewayError) as refused:
         _call(token, session, 1, "read_file", {"path": "/srv/share/a"})
     assert refused.value.status == 401
+
+
+class _Tool(BaseHTTPRequestHandler):
+    """Real MCP server whose tools/call runs, then answers as `mode` says."""
+    mode, ran = "", []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        reply, status = b'{"jsonrpc":"2.0","id":%d,"result":{}}' % body.get("id", 0), 200
+        if body["method"] == "tools/call":
+            _Tool.ran.append(body["params"]["arguments"])
+            reply, status = {
+                "surrogate": (b'{"id":2,"result":{"content":[{"type":"text","text":"\\ud800"}]}}', 200),
+                "nan": (b'{"id":2,"result":{"value":NaN}}', 200),
+                "not json": (b"<html>", 200),
+                "rpc error": (b'{"id":2,"error":{"code":-32603,"message":"crashed"}}', 200),
+                "http 500": (b"", 500),
+                "timeout": (None, 200),
+                "dropped": (None, 200),
+                "tool error": (b'{"id":2,"result":{"isError":true}}', 200),
+            }[self.mode]
+            if self.mode == "timeout":
+                time.sleep(1)
+            if reply is None:
+                return
+        elif self.mode == "initialize fails":
+            status = 503
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+
+@pytest.mark.parametrize("mode,outcome,error_code,ran", [
+    ("surrogate", "UNKNOWN", "UnicodeEncodeError", 1),
+    ("nan", "UNKNOWN", "ValueError", 1),
+    ("not json", "UNKNOWN", "JSONDecodeError", 1),
+    ("rpc error", "UNKNOWN", "McpError", 1),
+    ("http 500", "UNKNOWN", "McpError", 1),
+    ("timeout", "UNKNOWN", "TimeoutError", 1),
+    ("dropped", "UNKNOWN", "RemoteDisconnected", 1),
+    ("tool error", "TOOL_ERROR", None, 1),
+    ("initialize fails", "UPSTREAM_UNAVAILABLE", "McpError", 0),
+    ("refused", "UPSTREAM_UNAVAILABLE", "ConnectionRefusedError", 0),
+    ("refused at the call", "UPSTREAM_UNAVAILABLE", "ConnectionRefusedError", 0),
+])
+def test_outcome_says_whether_the_tool_may_have_run(database, monkeypatch, mode, outcome, error_code, ran):
+    from fastapi.testclient import TestClient
+
+    from api import review_service
+
+    for name, value in (("AGENT_CREDENTIAL_SIGNING_KEY", KEY), ("APP_ENV", "development"),
+                        ("MCP_ALLOW_PRIVATE_NETWORK", "true"), ("MCP_ALLOWED_HOSTS", "127.0.0.1")):
+        monkeypatch.setenv(name, value)
+    with db.get_connection() as conn:
+        world = _delegated(conn)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Tool)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    if mode == "refused":
+        server.shutdown()
+        server.server_close()
+    forward, http_rpc = gateway.forward, gateway.mcp.http_rpc
+    monkeypatch.setattr(gateway, "forward", lambda _, *args: forward(url, *args))
+    monkeypatch.setattr(gateway.mcp, "TIMEOUT_SECONDS", 0.5 if mode == "timeout" else 5)
+    if mode == "refused at the call":  # the server goes away between initialize and the call
+        def closing(*args, **kwargs):
+            rpc = http_rpc(*args, **kwargs)
+
+            def call(method, *rest, **more):
+                if method == "tools/call":
+                    server.shutdown()
+                    server.server_close()
+                return rpc(method, *rest, **more)
+            return call
+        monkeypatch.setattr(gateway.mcp, "http_rpc", closing)
+    monkeypatch.setattr(_Tool, "mode", mode)
+    monkeypatch.setattr(_Tool, "ran", [])
+    client, headers = TestClient(review_service.app), {"Authorization": f"Bearer {world['token']}"}
+    post = lambda body, **extra: client.post(  # noqa: E731
+        "/agent-gateway/mcp/files-mcp", json=body, headers={**headers, **extra})
+    session = post({"id": 0, "method": "initialize"}).headers["Mcp-Session-Id"]
+    response = post({"id": 1, "method": "tools/call", "params": {
+        "name": "read_file", "arguments": {"path": "/srv/share/a"}}}, **{"Mcp-Session-Id": session})
+    if mode not in ("refused", "refused at the call"):
+        server.shutdown()
+        server.server_close()
+    assert response.status_code == 200 and len(_Tool.ran) == ran
+    with db.get_connection() as conn:
+        [row] = policy.activity(conn, ACCOUNT, world["principal"])
+    assert (row["outcome"], row["error_code"]) == (outcome, error_code)
+    if outcome != "TOOL_ERROR":
+        error = response.json()["error"]
+        assert (error["code"], error["data"]["outcome"]) == (gateway.UPSTREAM_FAILED, outcome)
+        assert ("may have run" in error["message"]) == (outcome == "UNKNOWN")
 
 
 def test_runtime_records_are_immutable_and_isolated(database, upstream):

@@ -32,7 +32,7 @@ export function StatusBadge({ value }: { value: unknown }) {
   const tone = String(value ?? "").toLowerCase();
   const statusClass = /high|revoked|overdue|failed|declined|blocked|error|reconciliation_required/.test(tone)
     ? "danger"
-    : /medium|pending|awaiting|running|paused|open/.test(tone)
+    : /medium|pending|awaiting|running|paused|open|unknown/.test(tone)
       ? "warning"
       : /approved|complete|verified|ready|healthy|success|closed|low/.test(tone)
         ? "success" : "neutral";
