@@ -51,6 +51,11 @@ def _read(function, *scopes):
         return function(reader, list(scopes))
 
 
+def _shared(*scopes):
+    return [[(row["account_id"], row["upstream_url"]) for row in group]
+            for group in _read(adapters.shared_credentials, *scopes)]
+
+
 # --- recorder (7.4) ---
 
 def test_only_changes_are_recorded(database, configured):  # noqa: F811
@@ -177,17 +182,17 @@ def test_upstream_identity_needs_a_declaration_and_a_reference(database, configu
     files = _read(adapters.upstream_identities, ACCOUNT)[0]
     assert (files["claim_status"], files["status_reason"]) == ("UNKNOWN", "credential_ref_not_recorded")
     assert _events()[1][2:4] == (None, None)
-    assert _read(adapters.shared_credentials, "*") == []
+    assert _shared("*") == []
 
 
 def test_shared_credentials_compare_within_one_key_and_full_scope(database, configured, monkeypatch):  # noqa: F811
     configured({ACCOUNT: {FILES: "same", MAIL: "same"}, OTHER: {FILES: "cross", MAIL: "own"}})
     _start()
-    assert _read(adapters.shared_credentials, ACCOUNT) == [[(ACCOUNT, FILES), (ACCOUNT, MAIL)]]
+    assert _shared(ACCOUNT) == [[(ACCOUNT, FILES), (ACCOUNT, MAIL)]]
     configured({ACCOUNT: {FILES: "cross"}, OTHER: {FILES: "cross"}})
     _start()
-    assert _read(adapters.shared_credentials, ACCOUNT) == _read(adapters.shared_credentials, OTHER) == []
-    assert _read(adapters.shared_credentials, ACCOUNT, OTHER) == [[(ACCOUNT, FILES), (OTHER, FILES)]]
+    assert _shared(ACCOUNT) == _shared(OTHER) == []
+    assert _shared(ACCOUNT, OTHER) == [[(ACCOUNT, FILES), (OTHER, FILES)]]
     # Another deployment already uses a new key: the same token cannot be compared across key IDs.
     configured({ACCOUNT: {FILES: "cross"}})
     _start()
@@ -196,7 +201,7 @@ def test_shared_credentials_compare_within_one_key_and_full_scope(database, conf
     monkeypatch.setenv("GOVERNANCE_CREDENTIAL_REF_KEY_ID", "k2")
     configured({OTHER: {FILES: "cross"}})
     _start()
-    assert _read(adapters.shared_credentials, "*") == []
+    assert _shared("*") == []
 
 
 # --- correlation headers (7.5) ---

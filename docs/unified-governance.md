@@ -1,6 +1,6 @@
 # Unified governance architecture (v5.2)
 
-Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1 closed with the first CI run on `0dfae86`. UG2 is built behind the same flag, tested against Floci and fakes but not a real Identity Center. UG3 is built: the correlation headers are always sent, and the rest is behind the flag. UG4 onward is authorized but not built. Replaces v4 in full.
+Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1 closed with the first CI run on `0dfae86`. UG2 is built behind the same flag, tested against Floci and fakes but not a real Identity Center. UG3 is built: the correlation headers are always sent, and the rest is behind the flag. UG4 is built behind the flag as an API with no screen. UG5 onward is authorized but not built. Replaces v4 in full.
 Revision 5.1 (2026-12-22) applies an external review of v4; section 20 records each point and what changed.
 Revision 5.2 (2026-12-22) writes the approval conditions and the owner's notes on v5.1 into the contract; section 21 maps each to where it now lives.
 Checked against branch `upgrade` at `89530cf`, migration head `0025`.
@@ -493,6 +493,20 @@ Every producer is evaluated on read against the request time, from current publi
 
 These findings replace the `agent_drift_findings` table planned as M8 in the AI roadmap. Only one is built.
 
+Rules settled while building UG4:
+
+- Two listed findings are not built: "declared identity changed since the last certification" needs UG5, and "configured and verified identities disagree" needs verified evidence, which has no source.
+- Incomplete coverage is reported in two ways: a publication marked incomplete, and each grant whose risk could not be assessed. A source that has never published appears in `GET /governance/freshness`, not as a finding.
+- A tool is reported as unattested only if it is low or medium risk. Riskier tools always need per-call approval, so no attestation is expected.
+- "Expiring" means within 7 days. "Invalid" means the PDP would refuse the delegation even with a valid credential.
+- A revoked identity link is reported only while the owner has no other confirmed link. Otherwise replacing a wrong link would leave a finding that can never clear.
+- `severity` is an object with `scale` and `value`, or null where the producer has none. Filtering by severity without its scale is refused with 422.
+- Each IAM source contributes at most 500 grant findings, worst first; past that the response says `complete: false`.
+- An acknowledgement must name the evidence hash the person reviewed. If the evidence has changed since, it is refused with 409.
+- Rows with no timestamp of their own, such as a delegation, are reported as of the request time.
+- AI discovery does not record failed attempts, so freshness shows no latest attempt for AI sources.
+- Findings apply the PDP's own per-agent rules to rows read for the whole account at once, so the number of queries does not grow with agents or owners. It grows by four per MCP server. On the D13 data set (200 agents, 50 servers, 10,000 grants) the whole list, one finding or an acknowledgement takes about 1.1 s, measured 2026-12-23 over 3 requests, down from about 6 s when each agent was read on its own. No target is set.
+
 ## 11. Activity timeline
 
 A read-time union that keeps each source's own event ID, order and timestamp. It states no global order.
@@ -761,8 +775,8 @@ Tests
 - Findings built from withheld paths are not returned or counted.
 
 **Gate G4**
-- [ ] X1–X8 and the tests above pass.
-- [ ] A person traces one finding of each type to its source rows.
+- [x] X1–X8 and the tests above pass. Run locally on 2026-12-23 on SQLite, Postgres 17 and Floci 2.5.0; CI has not run yet.
+- [ ] A person traces one finding of each type to its source rows. A test does this for all 16 types; a person has not.
 
 ### UG5: certification and activity
 

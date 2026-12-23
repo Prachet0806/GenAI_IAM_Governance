@@ -75,6 +75,14 @@ def for_person(conn, issuer: str, sub: str) -> list[dict]:
     return _select(conn, "human_issuer=? AND human_sub=?", (issuer, sub))
 
 
+def for_people(conn, issuer: str, subs: list[str]) -> dict[str, list[dict]]:
+    found = {sub: [] for sub in subs}
+    if subs:
+        for link in _select(conn, f"human_issuer=? AND human_sub IN ({','.join('?' * len(subs))})", (issuer, *subs)):
+            found[link["human_sub"]].append(link)
+    return found
+
+
 def visible(conn, issuer: str, sub: str, reader_scopes: list[str], limit: int, offset: int) -> list[dict]:
     """A person's own links, plus those found in accounts this reader may see."""
     where, params = "(human_issuer=? AND human_sub=?)", [issuer, sub]

@@ -72,11 +72,22 @@ def load(conn, account_id: str, delegation_id: str) -> dict | None:
     db.execute(cur, f"SELECT {','.join(_DELEGATION_FIELDS)} FROM agent_delegations "
                     "WHERE delegation_id=? AND account_id=?", (delegation_id, account_id))
     row = cur.fetchone()
-    if not row:
-        return None
+    return _delegation(row) if row else None
+
+
+def _delegation(row) -> dict:
     item = dict(zip(_DELEGATION_FIELDS, row))
     item["tools"] = json.loads(item["tools"])
     return item
+
+
+def live(conn, account_id: str, now: str, principal_id: str | None = None) -> list[dict]:
+    """Delegations neither revoked nor expired at this time, newest first, of one principal or the account."""
+    cur = conn.cursor()
+    db.execute(cur, f"""SELECT {','.join(_DELEGATION_FIELDS)} FROM agent_delegations
+        WHERE account_id=? AND status='ACTIVE' AND expires_at>? {'AND principal_id=?' if principal_id else ''}
+        ORDER BY granted_at DESC,delegation_id""", (account_id, now, *([principal_id] if principal_id else [])))
+    return [_delegation(row) for row in cur.fetchall()]
 
 
 def grant(conn, account_id: str, principal_id: str, blueprint_id: str, tools: list[str],
@@ -127,19 +138,30 @@ def grant(conn, account_id: str, principal_id: str, blueprint_id: str, tools: li
     return delegation_id
 
 
-def ownership_matches(conn, grant: dict, principal: dict) -> bool:
-    """Verify that the owner who granted access still holds the same tenure."""
+def owner_acceptances(conn, account_id: str, principal_id: str | None = None) -> dict[str, list[tuple]]:
+    """(seq, owner, time) of each accepted ownership, by principal, for one principal or the account."""
+    cur = conn.cursor()
+    db.execute(cur, f"""SELECT principal_id,seq,owner_sub,recorded_at FROM agent_principal_events
+        WHERE account_id=? AND event='OWNER_ACCEPTED' {'AND principal_id=?' if principal_id else ''}""",
+        (account_id, *([principal_id] if principal_id else [])))
+    found = {}
+    for key, *acceptance in cur.fetchall():
+        found.setdefault(key, []).append(tuple(acceptance))
+    return found
+
+
+def same_tenure(grant: dict, principal: dict, acceptances: list[tuple]) -> bool:
+    """Whether the owner who granted access still holds the same tenure, given the principal's acceptances."""
     if principal["owner_sub"] != grant["granted_by"]:
         return False
-    cur = conn.cursor()
     if grant["owner_event_seq"] is not None:
-        db.execute(cur, """SELECT MAX(seq) FROM agent_principal_events WHERE principal_id=? AND account_id=?
-            AND event='OWNER_ACCEPTED'""", (grant["principal_id"], grant["account_id"]))
-        return cur.fetchone()[0] == grant["owner_event_seq"]
-    db.execute(cur, """SELECT 1 FROM agent_principal_events WHERE principal_id=? AND account_id=?
-        AND event='OWNER_ACCEPTED' AND owner_sub<>? AND recorded_at>=? LIMIT 1""",
-        (grant["principal_id"], grant["account_id"], grant["granted_by"], grant["granted_at"]))
-    return cur.fetchone() is None
+        return max((seq for seq, _, _ in acceptances), default=None) == grant["owner_event_seq"]
+    return not any(owner and owner != grant["granted_by"] and at >= grant["granted_at"] for _, owner, at in acceptances)
+
+
+def ownership_matches(conn, grant: dict, principal: dict) -> bool:
+    return same_tenure(grant, principal, owner_acceptances(
+        conn, grant["account_id"], grant["principal_id"]).get(grant["principal_id"], []))
 
 
 def _may_manage(conn, account_id, delegation, actor_sub, is_admin) -> bool:

@@ -13,7 +13,7 @@ from api.security import current_reviewer, require_account_scope
 from common import auth, logger
 from common.agent_identity import registry as agents
 from common.db import db
-from common.governance import adapters, identity_links, paths, runtime_identity
+from common.governance import adapters, findings, identity_links, paths, runtime_identity
 
 router = APIRouter(prefix="/governance")
 
@@ -37,6 +37,12 @@ class IdentityLinkRequest(BaseModel):
 
 class IdentityLinkAction(BaseModel):
     reason: str = Field(min_length=1, max_length=4000)
+
+
+class FindingAcknowledgement(BaseModel):
+    account_id: str = Field(min_length=12, max_length=12, pattern=r"^\d{12}$")
+    evidence_sha256: str = Field(min_length=64, max_length=64, description="The evidence hash you reviewed")
+    note: str = Field(min_length=1, max_length=4000)
 
 
 def _issuer() -> str:
@@ -91,6 +97,94 @@ def get_paths(
         "paths": len(result["paths"]), "truncated": result["truncated"],
         "hop_counts": dict(Counter(hop["edge_type"] for path in result["paths"] for hop in path["hops"]))})
     return JSONResponse(result)  # already plain JSON data; FastAPI's encoder would walk all of it again
+
+
+# --- findings and freshness (10) ---
+
+def _read(claims: dict, account_id: str, name: str, function):
+    """function(reader) for a governance reader of this account; 503 if the evidence cannot be read."""
+    _require_any(claims, ("GOVERNANCE_ANALYST_GROUP", "AUDITOR_GROUP"), "Governance analyst or auditor")
+    require_account_scope(claims, account_id)
+    started = time.perf_counter()
+    try:
+        with adapters.read_snapshot() as reader:
+            result = function(reader)
+    except Exception as exc:
+        logger.log(name, "error", "Evaluation failed", level="ERROR", details={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Governance evidence is unavailable") from None
+    logger.log(name, "success", "Evaluated", details={
+        "duration_ms": round((time.perf_counter() - started) * 1000)})
+    return result
+
+
+def _finding(claims: dict, account_id: str, finding_key: str) -> dict:
+    def find(reader):
+        found = findings.compute(reader, _issuer(), account_id, auth.identity_summary(claims)["account_scopes"])
+        return findings.with_acknowledgements(
+            reader, [item for item in found["findings"] if item["finding_key"] == finding_key])
+    result = _read(claims, account_id, "governance_finding", find)
+    if not result:  # cleared, never existed, or withheld: the same answer
+        raise HTTPException(status_code=404, detail="Finding not found")
+    return result[0]
+
+
+@router.get("/findings")
+def list_findings(
+    account_id: str = Query(min_length=12, max_length=12),
+    producer: Literal["IAM", "AI", "CROSS_DOMAIN"] | None = Query(default=None),
+    type: str | None = Query(default=None, max_length=64),
+    severity_scale: Literal["IAM_GRANT_SEVERITY", "AI_TOOL_RISK"] | None = Query(default=None),
+    severity: Literal["UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"] | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0),
+    claims: dict = Depends(current_reviewer),
+):
+    if severity and not severity_scale:
+        raise HTTPException(status_code=422, detail="A severity needs its severity_scale; scales are not comparable")
+
+    def evaluate(reader):
+        found = findings.compute(
+            reader, _issuer(), account_id, auth.identity_summary(claims)["account_scopes"], producer)
+        matching = [item for item in found["findings"] if (not type or item["type"] == type) and (
+            not severity_scale or item["severity"] and item["severity"]["scale"] == severity_scale
+            and severity in (None, item["severity"]["value"]))]
+        return {
+            "account_id": account_id, "evaluated_at": reader.now.isoformat(), "notice": paths.NOTICE,
+            "complete": not found["truncated"], "total": len(matching), "limit": limit, "offset": offset,
+            "next_offset": offset + limit if len(matching) > offset + limit else None,
+            "findings": findings.with_acknowledgements(reader, matching[offset:offset + limit]),
+            "unknown": [item for item in found["unknown"] if type in (None, item["type"])]}
+    return JSONResponse(_read(claims, account_id, "governance_findings", evaluate))
+
+
+@router.get("/findings/{finding_key}")
+def get_finding(
+    finding_key: str, account_id: str = Query(min_length=12, max_length=12), claims: dict = Depends(current_reviewer),
+):
+    return JSONResponse(_finding(claims, account_id, finding_key))
+
+
+@router.post("/findings/{finding_key}/acknowledge", status_code=201)
+def acknowledge_finding(
+    finding_key: str, request: FindingAcknowledgement, claims: dict = Depends(current_reviewer),
+):
+    """Record that a person has seen this evidence. It hides nothing and ends when the evidence changes."""
+    _require_any(claims, ("GOVERNANCE_ANALYST_GROUP",), "Governance analyst")
+    finding = _finding(claims, request.account_id, finding_key)
+    if finding["evidence_sha256"] != request.evidence_sha256:
+        raise HTTPException(status_code=409, detail="The finding's evidence changed; review it again")
+    with db.get_connection() as conn:
+        try:
+            findings.acknowledge(conn, finding, claims["sub"], request.note)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+    return {"finding_key": finding_key, "evidence_sha256": finding["evidence_sha256"]}
+
+
+@router.get("/freshness")
+def get_freshness(account_id: str = Query(min_length=12, max_length=12), claims: dict = Depends(current_reviewer)):
+    return _read(claims, account_id, "governance_freshness", lambda reader: {
+        "account_id": account_id, "evaluated_at": reader.now.isoformat(),
+        "sources": findings.freshness(reader, account_id)})
 
 
 # --- identity links (6.4) ---

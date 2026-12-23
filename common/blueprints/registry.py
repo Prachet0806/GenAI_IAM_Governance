@@ -40,16 +40,24 @@ def validate_against_inventory(conn, account_id: str, content: dict) -> list[str
 
 def validated_inventory(conn, account_id: str, content: dict) -> tuple[list[str], dict, set]:
     """Return validation problems and the exact observations inspected."""
+    sightings, provided = _sightings(conn, account_id, sorted({pin["asset_id"] for _, pin in models.pins(content)}))
+    return _problems(content, sightings, provided, lambda tool: attestation(
+        conn, account_id, tool["asset_id"], tool["content_sha256"])), sightings, provided
+
+
+def _sightings(conn, account_id: str, ids: list[str] | None = None) -> tuple[dict, set]:
+    """Current sightings by asset and (server, tool) pairs, for these assets or the whole account."""
+    marks, wanted = ",".join("?" * len(ids or ())), ids or []
+    assets, ends = ("", "") if ids is None else (
+        f"AND a.asset_id IN ({marks})", f"AND r.from_asset_id IN ({marks}) AND r.to_asset_id IN ({marks})")
     cur = conn.cursor()
-    ids = sorted({pin["asset_id"] for _, pin in models.pins(content)})
-    marks = ",".join("?" * len(ids))
     db.execute(cur, f"""SELECT a.asset_id,a.kind,a.content_sha256,a.attributes,a.external_id FROM ai_assets a
-        {inventory.CURRENT.format(t='a')} AND a.asset_id IN ({marks})
+        {inventory.CURRENT.format(t='a')} {assets}
         UNION ALL
         SELECT r.from_asset_id,'PROVIDES_TOOL',r.to_asset_id,NULL,NULL FROM ai_asset_relationships r
         {inventory.CURRENT.format(t='r')} AND r.relation='PROVIDES_TOOL'
-        AND r.from_asset_id IN ({marks}) AND r.to_asset_id IN ({marks})""",
-        [account_id, *ids, account_id, *ids, *ids])
+        {ends}""",
+        [account_id, *wanted, account_id, *wanted, *wanted])
     sightings: dict[str, list] = {}
     provided = set()
     for aid, kind, digest, attributes, external_id in cur.fetchall():
@@ -57,7 +65,11 @@ def validated_inventory(conn, account_id: str, content: dict) -> tuple[list[str]
             provided.add((aid, digest))
         else:
             sightings.setdefault(aid, []).append((kind, digest, {**json.loads(attributes), "_external_id": external_id}))
+    return sightings, provided
 
+
+def _problems(content: dict, sightings: dict, provided: set, latest_review) -> list[str]:
+    """Problems of one Blueprint; latest_review(tool pin) gives the newest attestation of that contract."""
     problems = []
     for kind, pin in models.pins(content):
         seen = sightings.get(pin["asset_id"])
@@ -88,7 +100,7 @@ def validated_inventory(conn, account_id: str, content: dict) -> tuple[list[str]
         if tool["mode"] == "ALLOW" and not (risks and risks <= models.ALLOWABLE_RISKS):
             problems.append(f"Tool {tool['asset_id']} is not low/medium risk and must REQUIRE_APPROVAL")
         elif tool["mode"] == "ALLOW":
-            review = attestation(conn, account_id, tool["asset_id"], tool["content_sha256"])
+            review = latest_review(tool)
             classifications = {(attrs.get("classification_version"), attrs.get("capability")) for _, _, attrs in seen}
             if not attestation_valid(review, classifications):
                 problems.append(f"Tool {tool['asset_id']} has no human attestation of its current contract "
@@ -96,7 +108,7 @@ def validated_inventory(conn, account_id: str, content: dict) -> tuple[list[str]
             elif ((review["disposition"] == "OVERRIDDEN" or "attestation_id" in tool)
                   and tool.get("attestation_id") != review["attestation_id"]):
                 problems.append(f"Tool {tool['asset_id']} must pin its current attestation for ALLOW")
-    return problems, sightings, provided
+    return problems
 
 
 # --- tool attestations ---
@@ -113,13 +125,23 @@ def attestation(conn, account_id: str, tool_asset_id: str, content_sha256: str) 
         WHERE account_id=? AND tool_asset_id=? AND tool_content_sha256=? ORDER BY attested_at DESC, attestation_id DESC LIMIT 1""",
         (account_id, tool_asset_id, content_sha256))
     row = cur.fetchone()
-    if not row:
-        return None
+    return _attestation(row) if row else None
+
+
+def _attestation(row) -> dict:
     result = dict(zip(_ATTESTATION_FIELDS, row))
     if result["disposition"] is None:
         result["disposition"] = ("CONFIRMED" if result["capability"] == result["suggested_capability"]
                                  else "OVERRIDDEN")
     return result
+
+
+def latest_attestations(conn, account_id: str) -> dict[tuple[str, str], dict]:
+    """Latest attestation of every tool contract in the account, by (tool asset, content hash)."""
+    cur = conn.cursor()
+    db.execute(cur, f"""SELECT {','.join(_ATTESTATION_FIELDS)} FROM ai_tool_attestations
+        WHERE account_id=? ORDER BY attested_at,attestation_id""", (account_id,))
+    return {(row[1], row[2]): _attestation(row) for row in cur.fetchall()}
 
 
 def attestation_valid(review: dict | None, classifications: set[tuple]) -> bool:
@@ -378,6 +400,27 @@ def check_effective(conn, account_id: str, blueprint_id: str, *, include_invento
               "effective": not problems, "problems": problems}
     if include_inventory:
         result.update(sightings=sightings, provided=provided)
+    return result
+
+
+def check_all_effective(conn, account_id: str) -> dict[str, dict]:
+    """check_effective for every Blueprint of the account, in three queries."""
+    sightings, provided = _sightings(conn, account_id)
+    reviews = latest_attestations(conn, account_id)
+    cur = conn.cursor()
+    db.execute(cur, """SELECT b.blueprint_id,v.version,v.content,v.content_sha256 FROM blueprints b
+        LEFT JOIN blueprint_versions v ON v.blueprint_id=b.blueprint_id AND v.account_id=b.account_id
+            AND v.status='PUBLISHED'
+        WHERE b.account_id=?""", (account_id,))
+    result = {}
+    for blueprint_id, version, content, digest in cur.fetchall():
+        if version is None:
+            result[blueprint_id] = {"version": None, "effective": False, "problems": ["No published version"]}
+            continue
+        problems = _problems(json.loads(content), sightings, provided,
+                             lambda tool: reviews.get((tool["asset_id"], tool["content_sha256"])))
+        result[blueprint_id] = {"version": version, "content_sha256": digest,
+                                "effective": not problems, "problems": problems}
     return result
 
 

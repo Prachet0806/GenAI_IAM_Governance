@@ -73,7 +73,7 @@ What exists (milestones M1–M7 of the [AI identity and runtime governance roadm
 
 Not built: drift detection (M8), usage/cost attribution (M9), and key rotation for agent credentials. A tool whose Blueprint entry lists no resources has no resource boundary. Network isolation so the gateway is the only path to protected MCP servers is a deployment control this repository does not provide.
 
-**Evidence:** 31 Python test modules cover migrations, auth, remediation, AI controls, AI asset/Blueprint/agent runtime governance, and Floci scenarios, with concurrency tests on SQLite and PostgreSQL. Eight mocked browser journeys cover the five IAM roles, Blueprints, and agents. Audit exports have SHA-256 verification.
+**Evidence:** 32 Python test modules cover migrations, auth, remediation, AI controls, AI asset/Blueprint/agent runtime governance, and Floci scenarios, with concurrency tests on SQLite and PostgreSQL. Eight mocked browser journeys cover the five IAM roles, Blueprints, and agents. Audit exports have SHA-256 verification.
 
 **Not claimed:** real-provider AI quality, real MCP server deployments, or live AWS/OIDC acceptance.
 

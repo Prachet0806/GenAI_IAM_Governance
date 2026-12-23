@@ -2,6 +2,7 @@
 
 import pytest
 
+from common.agent_identity import delegation as delegations
 from common.agent_identity import registry as agents
 from common.ai_assets import registry as inventory
 from common.db import db
@@ -201,3 +202,18 @@ def test_api_roles_ownership_and_scope(database, monkeypatch):
     assert [e["event"] for e in detail["history"]] == ["REGISTERED", "OWNER_ACCEPTED", "SUSPENDED"]
     assert call("GET", "/agents", outsider).json()["agents"] == []
     assert call("GET", "/me", admin).json()["permissions"] == ["agents:manage", "agents:read", "ai_assets:read"]
+
+
+def test_tenure_of_a_delegation_older_than_tenure_tracking():
+    grant = {"granted_by": "alice", "granted_at": "2026-12-02T00:00:00.000000+00:00", "owner_event_seq": None}
+    alice = {"owner_sub": "alice"}
+    first = (2, "alice", "2026-12-01T00:00:00.000000+00:00")
+    frank = (4, "frank", "2026-12-03T00:00:00.000000+00:00")
+    assert delegations.same_tenure(grant, alice, [first])
+    assert delegations.same_tenure(grant, alice, [(1, "frank", "2026-11-01T00:00:00.000000+00:00"), first])
+    assert not delegations.same_tenure(grant, alice, [first, frank])  # left and came back since the grant
+    assert not delegations.same_tenure(grant, {"owner_sub": "frank"}, [first, frank])
+    tracked = {**grant, "owner_event_seq": 2}
+    assert delegations.same_tenure(tracked, alice, [first])
+    assert not delegations.same_tenure(tracked, alice, [first, (6, "alice", first[2])])
+    assert not delegations.same_tenure(tracked, alice, [])

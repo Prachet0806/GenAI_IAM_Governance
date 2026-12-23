@@ -8,7 +8,6 @@ T2: what a person holds. It is never joined to an agent's paths.
 import heapq
 from itertools import islice
 
-from common import evidence
 from common.agent_identity import registry as agents
 from common.ai_assets.models import sha256
 from common.blueprints import registry as blueprints
@@ -105,8 +104,7 @@ def agent_exposure(reader: adapters.Reader, account_id: str, principal_id: str, 
                 configured = adapters.configured_identity(reader, account_id, edge["from"])
                 identity = configured["to"]
                 # A path is shown only if every hop may be seen; nothing hints that one was withheld.
-                if identity and identity["type"] != "NON_AWS" and not adapters.in_scope(
-                        evidence.account_from_arn(identity["label"]), scopes):
+                if adapters.hidden(identity, scopes):
                     continue
                 if not identity or not identity["ref"]:
                     found.add([*start, edge], [[configured]])

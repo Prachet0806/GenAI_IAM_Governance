@@ -32,17 +32,26 @@ def _event(cur, account_id, principal_id, event, actor_sub, owner_sub=None, reas
          reason, _now()))
 
 
-def inventory_agent(conn, account_id: str, agent_asset_id: str) -> dict | None:
-    """The agent as the current inventory reports it, with its USER owners, or None."""
+def inventory_agents(conn, account_id: str, agent_asset_id: str | None = None) -> dict[str, dict]:
+    """One agent, or every agent with a principal, as the current inventory reports it, with its USER owners."""
+    which, params = ("=?", (account_id, agent_asset_id)) if agent_asset_id is not None else (
+        "IN (SELECT agent_asset_id FROM agent_principals WHERE account_id=?)", (account_id, account_id))
     cur = conn.cursor()
-    db.execute(cur, f"""SELECT a.kind FROM ai_assets a {inventory.CURRENT.format(t='a')}
-        AND a.asset_id=?""", (account_id, agent_asset_id))
-    kinds = {row[0] for row in cur.fetchall()}
-    if kinds != {"AGENT"}:
-        return None
-    db.execute(cur, f"""SELECT w.owner_ref FROM ai_asset_owners w {inventory.CURRENT.format(t='w')}
-        AND w.asset_id=? AND w.owner_type='USER'""", (account_id, agent_asset_id))
-    return {"asset_id": agent_asset_id, "user_owners": sorted({row[0] for row in cur.fetchall()})}
+    db.execute(cur, f"""SELECT a.asset_id,a.kind FROM ai_assets a {inventory.CURRENT.format(t='a')}
+        AND a.asset_id {which}""", params)
+    kinds, owners = {}, {}
+    for asset_id, kind in cur.fetchall():
+        kinds.setdefault(asset_id, set()).add(kind)
+    db.execute(cur, f"""SELECT w.asset_id,w.owner_ref FROM ai_asset_owners w {inventory.CURRENT.format(t='w')}
+        AND w.asset_id {which} AND w.owner_type='USER'""", params)
+    for asset_id, owner in cur.fetchall():
+        owners.setdefault(asset_id, set()).add(owner)
+    return {asset_id: {"asset_id": asset_id, "user_owners": sorted(owners.get(asset_id, ()))}
+            for asset_id, found in kinds.items() if found == {"AGENT"}}
+
+
+def inventory_agent(conn, account_id: str, agent_asset_id: str) -> dict | None:
+    return inventory_agents(conn, account_id, agent_asset_id).get(agent_asset_id)
 
 
 def _require_inventory_owner(conn, account_id, agent_asset_id, owner_sub):
@@ -180,15 +189,20 @@ def check_effective(conn, account_id: str, principal_id: str) -> dict:
     principal = load(conn, account_id, principal_id)
     if principal is None:
         return {"effective": False, "problems": ["Agent principal not found"]}
+    problems = principal_problems(principal, inventory_agent(conn, account_id, principal["agent_asset_id"]))
+    return {"effective": not problems, "problems": problems}
+
+
+def principal_problems(principal: dict, agent: dict | None) -> list[str]:
+    """Why this principal may not act, given its agent from the current inventory."""
     problems = []
     if principal["status"] != "ACTIVE":
         problems.append(f"Agent principal is {principal['status']}")
-    agent = inventory_agent(conn, account_id, principal["agent_asset_id"])
     if agent is None:
         problems.append("Agent is not in the current inventory")
     elif principal["owner_sub"] and principal["owner_sub"] not in agent["user_owners"]:
         problems.append("Owner is no longer a USER owner of this agent in the inventory")
-    return {"effective": not problems, "problems": problems}
+    return problems
 
 
 def history(conn, account_id: str, principal_id: str) -> list[dict]:

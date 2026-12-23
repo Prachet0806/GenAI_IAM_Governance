@@ -277,6 +277,10 @@ def test_delegation_status_agrees_with_the_policy_decision_point(world, monkeypa
         principal = agents.load(conn, ACCOUNT, world["principal"])
         grant = delegations.load(conn, ACCOUNT, world["grant"])
         found = adapters.delegation_status(adapters.Reader(conn, now), principal, grant)
+        bulk = adapters.Reader(conn, now)
+        adapters.preload(bulk, ACCOUNT, [principal])
+        adapters.preload_blueprints(bulk, ACCOUNT)
+        assert adapters.delegation_status(bulk, principal, grant) == found
         monkeypatch.setattr(delegations, "_now", lambda: now)
         problems = pdp._authority(conn, world["ident"])[3]
     assert found == expected
@@ -558,7 +562,8 @@ def test_api_roles_and_account_isolation(world, call, capsys):
     assert not any(secret in stored + output for secret in (world["token"], KEY))
     assert log["details"]["paths"] == 1 and _arn() not in json.dumps(log)
     assert call("GET", "/me", ("ann", "analysts", ACCOUNT)).json()["permissions"] == [
-        "governance_paths:read", "identity_links:manage", "identity_links:read"]
+        "governance_findings:acknowledge", "governance_findings:read", "governance_paths:read",
+        "identity_links:manage", "identity_links:read"]
 
 
 def test_api_fails_closed_when_evidence_is_unavailable(world, call, monkeypatch):

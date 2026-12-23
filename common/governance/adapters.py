@@ -33,6 +33,9 @@ class Reader:
             self._cache[key] = load()
         return self._cache[key]
 
+    def put(self, key, value):
+        self._cache.setdefault(key, value)
+
     def rows(self, sql: str, params) -> list:
         cur = self.conn.cursor()
         db.execute(cur, sql, params)
@@ -74,6 +77,38 @@ def publication(reader: Reader, account_id: str, scope: str) -> dict | None:
 
 # --- live authority (5.5) ---
 
+def preload(reader: Reader, account_id: str, principals: list[dict]):
+    """Read all these agents' rows at once. The functions below then find them loaded and apply the same rules."""
+    names = dict(reader.rows(f"""SELECT a.asset_id,a.external_id FROM ai_assets a {inventory.CURRENT.format(t='a')}
+        AND a.asset_id IN (SELECT agent_asset_id FROM agent_principals WHERE account_id=?)""", (account_id, account_id)))
+    listed = agents.inventory_agents(reader.conn, account_id)
+    acceptances = delegations.owner_acceptances(reader.conn, account_id)
+    grants: dict[str, list] = {}
+    for grant in delegations.live(reader.conn, account_id, claims.iso(reader.now)):
+        grants.setdefault(grant["principal_id"], []).append(grant)
+    for principal in principals:
+        key, asset_id = principal["principal_id"], principal["agent_asset_id"]
+        reader.put(("agent", key), [(names[asset_id],)] if asset_id in names else [])
+        reader.put(("listed", key), listed.get(asset_id))
+        reader.put(("acceptances", key), acceptances.get(key, []))
+        reader.put(("delegations", key), grants.get(key, []))
+
+
+def preload_blueprints(reader: Reader, account_id: str):
+    for blueprint_id, state in blueprints.check_all_effective(reader.conn, account_id).items():
+        reader.put(("blueprint", blueprint_id), state)
+
+
+def preload_links(reader: Reader, issuer: str, subs: set[str]):
+    for sub, links in identity_links.for_people(reader.conn, issuer, sorted(subs)).items():
+        reader.put(("links", issuer, sub), links)
+
+
+def _listed(reader: Reader, principal: dict) -> dict | None:
+    return reader.once(("listed", principal["principal_id"]), lambda: agents.inventory_agent(
+        reader.conn, principal["account_id"], principal["agent_asset_id"]))
+
+
 def agent_node(reader: Reader, principal: dict) -> dict:
     names = reader.once(("agent", principal["principal_id"]), lambda: reader.rows(
         f"SELECT a.external_id FROM ai_assets a {inventory.CURRENT.format(t='a')} AND a.asset_id=? LIMIT 1",
@@ -86,7 +121,7 @@ def accountable_owner(reader: Reader, principal: dict) -> dict:
     decommissioned = "principal_decommissioned" if principal["status"] == "DECOMMISSIONED" else None
     if not owner:
         return {**missing("ACCOUNTABLE_OWNER", None, decommissioned or "owner_pending"), "to": agent}
-    listed = agents.inventory_agent(reader.conn, principal["account_id"], principal["agent_asset_id"])
+    listed = _listed(reader, principal)
     status = derive_status(
         invalidated=None if listed and owner in listed["user_owners"] else "owner_not_in_inventory",
         historical=decommissioned)
@@ -97,11 +132,13 @@ def accountable_owner(reader: Reader, principal: dict) -> dict:
 
 def live_delegations(reader: Reader, principal: dict) -> list[dict]:
     """Neither revoked nor expired. Ended ones cannot return, so like removed grants they leave the path."""
-    rows = reader.rows("""SELECT delegation_id FROM agent_delegations
-        WHERE account_id=? AND principal_id=? AND status='ACTIVE' AND expires_at>?
-        ORDER BY granted_at DESC,delegation_id LIMIT ?""",
-        (principal["account_id"], principal["principal_id"], claims.iso(reader.now), MAX_CANDIDATES + 1))
-    return [delegations.load(reader.conn, principal["account_id"], row[0]) for row in rows]
+    return reader.once(("delegations", principal["principal_id"]), lambda: delegations.live(
+        reader.conn, principal["account_id"], claims.iso(reader.now), principal["principal_id"]))
+
+
+def blueprint_state(reader: Reader, account_id: str, blueprint_id: str) -> dict:
+    return reader.once(("blueprint", blueprint_id), lambda: blueprints.check_effective(
+        reader.conn, account_id, blueprint_id))
 
 
 def delegation_status(reader: Reader, principal: dict, grant: dict) -> tuple[str, str | None]:
@@ -109,12 +146,14 @@ def delegation_status(reader: Reader, principal: dict, grant: dict) -> tuple[str
     account_id = grant["account_id"]
     if grant["status"] != "ACTIVE":
         return derive_status(invalidated="delegation_revoked")
-    if not delegations.ownership_matches(reader.conn, grant, principal):
+    key = principal["principal_id"]
+    acceptances = reader.once(("acceptances", key), lambda: delegations.owner_acceptances(
+        reader.conn, account_id, key).get(key, []))
+    if not delegations.same_tenure(grant, principal, acceptances):
         return derive_status(invalidated="owner_changed")
-    if not agents.check_effective(reader.conn, account_id, principal["principal_id"])["effective"]:
+    if agents.principal_problems(principal, _listed(reader, principal)):
         return derive_status(invalidated="principal_not_effective")
-    published = reader.once(("blueprint", grant["blueprint_id"]), lambda: blueprints.check_effective(
-        reader.conn, account_id, grant["blueprint_id"]))
+    published = blueprint_state(reader, account_id, grant["blueprint_id"])
     if (published["version"], published.get("content_sha256")) != (
             grant["blueprint_version"], grant["blueprint_sha256"]):
         return derive_status(invalidated="blueprint_version_replaced")
@@ -320,12 +359,23 @@ def in_scope(account_id: str, scopes: list[str]) -> bool:
     return "*" in scopes or account_id in scopes
 
 
+def hidden(identity: dict | None, scopes: list[str]) -> bool:
+    """Whether a declared identity lies in an account the caller may not see."""
+    return bool(identity) and identity["type"] != "NON_AWS" and not in_scope(
+        evidence.account_from_arn(identity["label"]), scopes)
+
+
 # --- gateway credentials (7.4); never part of an agent or human path ---
 
 def _upstreams(reader: Reader) -> list[dict]:
     # shortcut: a deployment ID that is retired keeps its last state, record its removal if that misleads.
     return reader.once("upstreams", lambda: [
         row for row in gateway_config.latest(reader.conn) if row["event"] == "CONFIGURED"])
+
+
+def upstream_source(row: dict) -> dict:
+    return source("gateway_upstream_config_events", "|".join(
+        str(row[key]) for key in ("deployment_id", "account_id", "upstream_url", "seq")), row["recorded_at"])
 
 
 def upstream_identities(reader: Reader, scopes: list[str]) -> list[dict]:
@@ -341,21 +391,20 @@ def upstream_identities(reader: Reader, scopes: list[str]) -> list[dict]:
                   else "credential_ref_not_recorded" if not row["credential_ref"] else None)
         hops.append({**missing("UPSTREAM_IDENTITY", upstream, reason), "to": service} if reason else hop(
             "UPSTREAM_IDENTITY", upstream, service, derive_status(), provenance="DECLARED",
-            source=source("gateway_upstream_config_events", f"{ref}|{row['seq']}", row["recorded_at"]),
+            source=upstream_source(row),
             pins=(ref, identity, row["credential_ref_key_id"], row["credential_ref"]),
             evidence={"account_id": row["account_id"], "credential_ref_key_id": row["credential_ref_key_id"]}))
     return hops
 
 
-def shared_credentials(reader: Reader, scopes: list[str]) -> list[list[tuple[str, str]]]:
-    """Groups of (account, URL) that use one credential, only where the caller may see every account in the group."""
-    groups: dict[tuple, set] = {}
+def shared_credentials(reader: Reader, scopes: list[str]) -> list[list[dict]]:
+    """Events of upstreams that use one credential, only where the caller may see every account in the group."""
+    groups: dict[tuple, list] = {}
     for row in _upstreams(reader):
         if row["credential_ref"]:
-            groups.setdefault((row["credential_ref_key_id"], row["credential_ref"]), set()).add(
-                (row["account_id"], row["upstream_url"]))
-    return sorted(sorted(group) for group in groups.values()
-                  if len(group) > 1 and all(in_scope(account_id, scopes) for account_id, _ in group))
+            groups.setdefault((row["credential_ref_key_id"], row["credential_ref"]), []).append(row)
+    return [group for group in groups.values() if len({(row["account_id"], row["upstream_url"]) for row in group}) > 1
+            and all(in_scope(row["account_id"], scopes) for row in group)]
 
 
 # --- role trust (8.3) ---
@@ -454,13 +503,17 @@ def human_node(issuer: str, sub: str) -> dict:
     return node("HUMAN", f"{issuer}|{sub}", sub)
 
 
+def visible_links(reader: Reader, issuer: str, sub: str, scopes: list[str]) -> list[dict]:
+    """A person's links in any state. An IAM user belongs to one account; an Identity Center user does not."""
+    return [link for link in reader.once(("links", issuer, sub), lambda: identity_links.for_person(reader.conn, issuer, sub))
+            if link["target_type"] != "IAM_USER" or in_scope(link["account_id"], scopes)]
+
+
 def same_person(reader: Reader, issuer: str, sub: str, scopes: list[str]) -> list[dict]:
     """Confirmed links of one person. Revoked and unconfirmed links produce no edge."""
     hops = []
-    for link in identity_links.for_person(reader.conn, issuer, sub):
-        # An IAM user belongs to one account; an Identity Center user does not.
-        if link["state"] not in ("CONFIRMED", "DISPUTED") or link["target_type"] == "IAM_USER" and not in_scope(
-                link["account_id"], scopes):
+    for link in visible_links(reader, issuer, sub, scopes):
+        if link["state"] not in ("CONFIRMED", "DISPUTED"):
             continue
         confirmed = [event for event in link["events"] if event["event"] == "CONFIRMED"]
         if not confirmed:
@@ -473,6 +526,22 @@ def same_person(reader: Reader, issuer: str, sub: str, scopes: list[str]) -> lis
                           snapshot_id=link["snapshot_id"]),
             evidence={"proposed_by": link["events"][0]["actor_sub"], "confirmed_by": confirmed[0]["actor_sub"]}))
     return hops
+
+
+def directory_user(reader: Reader, principal_id: str, scopes: list[str]) -> dict | None:
+    """An Identity Center user in the newest current directory publication the caller may see."""
+    found = []
+    for account_id in _accounts(reader, evidence.IDENTITY_CENTER_DIRECTORY_SCOPE, scopes):
+        published = publication(reader, account_id, evidence.IDENTITY_CENTER_DIRECTORY_SCOPE)
+        if published["status"][0] == "CURRENT":
+            snapshot_id = published["snapshot_id"]
+            users = reader.once(("directory", snapshot_id), lambda: dict(reader.rows(
+                "SELECT principal_id,user_status FROM identity_center_directory_users WHERE snapshot_id=?",
+                (snapshot_id,))))
+            if principal_id in users:
+                found.append({"user_status": users[principal_id], "snapshot_id": snapshot_id,
+                              "published_at": published["published_at"]})
+    return max(found, key=lambda row: claims.parse_time(row["published_at"]), default=None)
 
 
 def idc_exposure(reader: Reader, user: dict, scopes: list[str]) -> list[tuple[list[dict], dict]]:

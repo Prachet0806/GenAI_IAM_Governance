@@ -779,6 +779,77 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/governance/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Findings */
+        get: operations["list_findings_governance_findings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/governance/findings/{finding_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Finding */
+        get: operations["get_finding_governance_findings__finding_key__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/governance/findings/{finding_key}/acknowledge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Acknowledge Finding
+         * @description Record that a person has seen this evidence. It hides nothing and ends when the evidence changes.
+         */
+        post: operations["acknowledge_finding_governance_findings__finding_key__acknowledge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/governance/freshness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Freshness */
+        get: operations["get_freshness_governance_freshness_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/governance/identity-links": {
         parameters: {
             query?: never;
@@ -1470,6 +1541,18 @@ export interface components {
             account_id?: string | null;
             /** Campaign Id */
             campaign_id?: string | null;
+        };
+        /** FindingAcknowledgement */
+        FindingAcknowledgement: {
+            /** Account Id */
+            account_id: string;
+            /**
+             * Evidence Sha256
+             * @description The evidence hash you reviewed
+             */
+            evidence_sha256: string;
+            /** Note */
+            note: string;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -3299,6 +3382,142 @@ export interface operations {
             };
         };
     };
+    list_findings_governance_findings_get: {
+        parameters: {
+            query: {
+                account_id: string;
+                producer?: ("IAM" | "AI" | "CROSS_DOMAIN") | null;
+                type?: string | null;
+                severity_scale?: ("IAM_GRANT_SEVERITY" | "AI_TOOL_RISK") | null;
+                severity?: ("UNKNOWN" | "LOW" | "MEDIUM" | "HIGH" | "CRITICAL") | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_finding_governance_findings__finding_key__get: {
+        parameters: {
+            query: {
+                account_id: string;
+            };
+            header?: never;
+            path: {
+                finding_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    acknowledge_finding_governance_findings__finding_key__acknowledge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                finding_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FindingAcknowledgement"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_freshness_governance_freshness_get: {
+        parameters: {
+            query: {
+                account_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_identity_links_governance_identity_links_get: {
         parameters: {
             query?: {
@@ -3719,7 +3938,7 @@ export interface operations {
                 limit?: number;
                 offset?: number;
                 status?: "ALL" | "PENDING" | "APPROVED" | "REVOKED";
-                risk_level?: ("LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | "UNKNOWN") | null;
+                risk_level?: ("UNKNOWN" | "LOW" | "MEDIUM" | "HIGH" | "CRITICAL") | null;
                 sort_by?: "due_date" | "risk" | "principal";
                 campaign_id?: string | null;
                 account_id?: string | null;
