@@ -562,7 +562,7 @@ def test_api_roles_and_account_isolation(world, call, capsys):
     assert not any(secret in stored + output for secret in (world["token"], KEY))
     assert log["details"]["paths"] == 1 and _arn() not in json.dumps(log)
     assert call("GET", "/me", ("ann", "analysts", ACCOUNT)).json()["permissions"] == [
-        "governance_findings:acknowledge", "governance_findings:read", "governance_paths:read",
+        "agents:read", "governance_findings:acknowledge", "governance_findings:read", "governance_paths:read",
         "identity_links:manage", "identity_links:read"]
 
 

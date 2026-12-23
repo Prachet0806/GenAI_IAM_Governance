@@ -9,6 +9,8 @@ export type AppIdentity = {
   reviewer_assignment_available: boolean;
   /** Agents this person owns or is proposed to own, within their account scope. */
   agent_ownerships: number;
+  /** False while the feature is off: its screens are hidden and its routes answer 404. */
+  unified_governance?: boolean;
 };
 
 export type ReviewQueueItem = {

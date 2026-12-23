@@ -2,6 +2,7 @@
 
 import os
 import time
+import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Literal
@@ -11,12 +12,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from api.security import current_reviewer, require_account_scope
-from common import auth, logger
+from common import auth, logger, repo
 from common.agent_identity import registry as agents
 from common.db import db
 from common.governance import activity, adapters, certification, findings, identity_links, paths, runtime_identity
 
 router = APIRouter(prefix="/governance")
+owner_router = APIRouter()  # under /agents, hidden with the rest while the feature is off
 
 
 class RuntimeIdentityRequest(BaseModel):
@@ -118,6 +120,26 @@ def get_paths(
         "paths": len(result["paths"]), "truncated": result["truncated"],
         "hop_counts": dict(Counter(hop["edge_type"] for path in result["paths"] for hop in path["hops"]))})
     return JSONResponse(result)  # already plain JSON data; FastAPI's encoder would walk all of it again
+
+
+@owner_router.get("/agents/{principal_id}/runtime-summary")
+def get_runtime_summary(principal_id: str, claims: dict = Depends(current_reviewer)):
+    """For the agent's own owner: each MCP server's declared identity, and the worst severity it could reach."""
+    def read(reader):
+        account_id = agents.principal_account(reader.conn, principal_id)
+        scopes = auth.identity_summary(claims)["account_scopes"]
+        principal = account_id and adapters.in_scope(account_id, scopes) and agents.load(
+            reader.conn, account_id, principal_id)
+        if not principal or principal["owner_sub"] != claims["sub"]:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        return paths.owner_summary(reader, account_id, principal, scopes)
+    servers = _evaluate("agent_runtime_summary", read)
+    with db.get_connection() as conn:  # the answer reveals that an assessed grant exists, so each read is recorded
+        repo.insert_audit_log(
+            conn, str(uuid.uuid4()), datetime.now(timezone.utc), "INFO", "agent_runtime_summary_read", "success",
+            "Agent owner read the declared runtime exposure", entity_type="agent_principal", entity_id=principal_id,
+            details={"actor_sub": claims["sub"]})
+    return {"principal_id": principal_id, "servers": servers}
 
 
 # --- findings and freshness (10) ---

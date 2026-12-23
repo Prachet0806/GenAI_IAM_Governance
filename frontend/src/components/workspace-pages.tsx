@@ -7,28 +7,28 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, toApiError } from "@/lib/api/client";
 import { ApiErrorNotice, ConfirmDialog, displayDate, EmptyState, MetricCard, Pagination, pretty, StatusBadge } from "./workspace-ui";
 
-type Row = Record<string, unknown>;
+export type Row = Record<string, unknown>;
 type List = { [key: string]: unknown; total?: number; limit?: number; offset?: number; has_more?: boolean; next_offset?: number | null };
 const PAGE_SIZE = 25;
-const text = (value: unknown) => value == null || value === "" ? "Not recorded" : String(value);
-const field = (label: string, value: unknown, mono = false) => <div className="evidence-item" key={label}><dt>{label}</dt><dd className={mono ? "mono" : ""}>{text(value)}</dd></div>;
+export const text = (value: unknown) => value == null || value === "" ? "Not recorded" : String(value);
+export const field = (label: string, value: unknown, mono = false) => <div className="evidence-item" key={label}><dt>{label}</dt><dd className={mono ? "mono" : ""}>{text(value)}</dd></div>;
 
-function useData<T>(key: string, path: string, enabled = true) {
+export function useData<T>(key: string, path: string, enabled = true) {
   return useQuery({ queryKey: [key, path], queryFn: () => apiFetch<T>(path), enabled });
 }
 
-function ErrorBox({ error }: { error: unknown }) {
+export function ErrorBox({ error }: { error: unknown }) {
   if (!error) return null;
   return <ApiErrorNotice error={error} />;
 }
 
-function ActionNotice({ message, pending }: { message: string | Error; pending: boolean }) {
+export function ActionNotice({ message, pending }: { message: string | Error; pending: boolean }) {
   if (pending) return <div role="status" className="loading">Saving changes…</div>;
   if (message instanceof Error) return <ApiErrorNotice error={message} />;
   return message ? <div className="notice" role="status">{message}</div> : null;
 }
 
-function useWorkspaceMutation() {
+export function useWorkspaceMutation() {
   const running = useRef(false);
   const [saving, setSaving] = useState(false);
 
@@ -47,11 +47,11 @@ function useWorkspaceMutation() {
   return { save, saving };
 }
 
-function Heading({ eyebrow, heading, subtitle, action }: { eyebrow: string; heading: string; subtitle: string; action?: React.ReactNode }) {
+export function Heading({ eyebrow, heading, subtitle, action }: { eyebrow: string; heading: string; subtitle: string; action?: React.ReactNode }) {
   return <div className="page-heading"><div><div className="eyebrow">{eyebrow}</div><h1>{heading}</h1><p className="subhead">{subtitle}</p></div>{action}</div>;
 }
 
-function SectionTitle({ title, detail, count }: { title: string; detail?: string; count?: unknown }) {
+export function SectionTitle({ title, detail, count }: { title: string; detail?: string; count?: unknown }) {
   return <div className="panel-head"><div><h2>{title}</h2>{detail && <div className="secondary">{detail}</div>}</div>{count !== undefined && <span className="secondary">{text(count)} in scope</span>}</div>;
 }
 

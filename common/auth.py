@@ -217,8 +217,8 @@ def identity_summary(claims: dict) -> dict:
         "blueprint_author": ["blueprints:read", "blueprints:write", "ai_assets:read"],
         "blueprint_approver": ["blueprints:read", "blueprints:approve", "ai_assets:read"],
         "agent_admin": ["agents:read", "agents:manage", "ai_assets:read"],
-        "governance_analyst": ["governance_paths:read", "governance_findings:read", "governance_findings:acknowledge",
-                               "identity_links:read", "identity_links:manage"],
+        "governance_analyst": ["agents:read", "governance_paths:read", "governance_findings:read",
+                               "governance_findings:acknowledge", "identity_links:read", "identity_links:manage"],
         "agent_reviewer": ["certifications:read_assigned", "certifications:decide"],
     }
     if governance:
@@ -272,6 +272,7 @@ def identity_summary(claims: dict) -> dict:
         "permissions": permissions,
         "account_scopes": account_scopes,
         "scope_mode": scope_mode,
+        "unified_governance": governance,
         "reviewer_assignment_available": reviewer_assignment_available(),
         "reviewer_assignment_mode": reviewer_assignment_mode(),
     }

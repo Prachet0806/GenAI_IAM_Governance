@@ -1487,6 +1487,49 @@
         "summary": "Propose Agent Owner"
       }
     },
+    "/agents/{principal_id}/runtime-summary": {
+      "get": {
+        "description": "For the agent's own owner: each MCP server's declared identity, and the worst severity it could reach.",
+        "operationId": "get_runtime_summary_agents__principal_id__runtime_summary_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "principal_id",
+            "required": true,
+            "schema": {
+              "title": "Principal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Runtime Summary"
+      }
+    },
     "/agents/{principal_id}/{action}": {
       "post": {
         "operationId": "agent_status_action_agents__principal_id___action__post",

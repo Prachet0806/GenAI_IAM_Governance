@@ -18,6 +18,14 @@ const workspaceNav = [
   { href: "/blueprints", label: "AI Blueprints", icon: "◇", roles: blueprintRoles },
   { href: "/agents", label: "AI agents", icon: "◎", roles: agentReaderRoles },
 ];
+// The API grants these permissions only while unified governance is on; identity links are open to anyone signed in.
+const governanceNav = [
+  { href: "/access-paths", label: "Access paths", icon: "↦", permissions: ["governance_paths:read"] },
+  { href: "/certifications", label: "Certification", icon: "☑", permissions: ["certifications:read", "certifications:read_assigned"] },
+  { href: "/risk", label: "Risk center", icon: "△", permissions: ["governance_findings:read"] },
+  { href: "/identity-links", label: "Identity explorer", icon: "≈", permissions: [] },
+  { href: "/freshness", label: "Evidence freshness", icon: "◷", permissions: ["governance_findings:read"] },
+];
 
 export function WorkspaceShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -27,15 +35,16 @@ export function WorkspaceShell({ children }: { children: React.ReactNode }) {
   const roles = identity?.roles ?? [];
   // Owners without a reader role still reach their agents; the API shows them only their own.
   const agentAccess = agentReaderRoles.some((role) => roles.includes(role)) || (identity?.agent_ownerships ?? 0) > 0;
-  const visibleNav = workspaceNav.filter((item) => item.href === "/agents" ? agentAccess : item.roles.some((role) => roles.includes(role)));
-  const home = defaultWorkspacePath(roles, identity?.agent_ownerships);
+  const governance = identity?.unified_governance ? governanceNav.filter((item) => !item.permissions.length || item.permissions.some((name) => identity.permissions.includes(name))) : [];
+  const visibleNav = [...workspaceNav.filter((item) => item.href === "/agents" ? agentAccess : item.roles.some((role) => roles.includes(role))), ...governance];
+  const home = defaultWorkspacePath(roles, identity?.agent_ownerships, identity?.unified_governance);
   const requiredRole = pathname.startsWith("/campaigns") ? "campaign_admin"
     : pathname.startsWith("/remediation") ? "remediation_approver"
       : pathname.startsWith("/audit") ? (roles.includes("auditor") || roles.includes("campaign_admin") ? "auditor" : "campaign_admin")
         : pathname.startsWith("/operations") ? "remediation_operator" : "reviewer";
   const campaignEvidenceRead = pathname.startsWith("/reviews/") && roles.includes("campaign_admin");
   const blueprintRead = pathname.startsWith("/blueprints") && blueprintRoles.some((role) => roles.includes(role));
-  const authorized = pathname.startsWith("/agents") ? agentAccess : (!pathname.startsWith("/blueprints")
+  const authorized = governanceNav.some((item) => pathname.startsWith(item.href)) ? governance.some((item) => pathname.startsWith(item.href)) : pathname.startsWith("/agents") ? agentAccess : (!pathname.startsWith("/blueprints")
     ? (requiredRole === "auditor" && roles.includes("campaign_admin")) || roles.includes(requiredRole) || campaignEvidenceRead
     : blueprintRead);
   const name = identity?.display_name || session?.user?.name || session?.user?.email || "Reviewer";
@@ -77,5 +86,5 @@ function titleForPath(path: string) {
   if (path.startsWith("/operations")) return "Platform operations";
   if (path.startsWith("/blueprints")) return "AI Blueprints";
   if (path.startsWith("/agents")) return "AI agents";
-  return "Reviewer";
+  return governanceNav.find((item) => path.startsWith(item.href))?.label ?? "Reviewer";
 }

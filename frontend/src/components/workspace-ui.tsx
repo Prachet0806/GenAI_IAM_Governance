@@ -30,11 +30,11 @@ export function displayDate(value: unknown, includeTime = true): string {
 export function StatusBadge({ value }: { value: unknown }) {
   const text = pretty(value);
   const tone = String(value ?? "").toLowerCase();
-  const statusClass = /high|revoked|overdue|failed|declined|blocked|error|reconciliation_required/.test(tone)
+  const statusClass = /critical|high|revoked|rejected|invalidated|overdue|failed|declined|blocked|error|reconciliation_required/.test(tone)
     ? "danger"
-    : /medium|pending|awaiting|running|paused|open|unknown/.test(tone)
+    : /medium|pending|awaiting|running|paused|open|unknown|stale|disputed|not_current|proposed|possible/.test(tone)
       ? "warning"
-      : /approved|complete|verified|ready|healthy|success|closed|low/.test(tone)
+      : /approved|complete|verified|ready|healthy|success|closed|low|confirmed|^current$/.test(tone)
         ? "success" : "neutral";
   return <span className={`status-badge ${statusClass}`}>{text}</span>;
 }

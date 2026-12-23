@@ -14,5 +14,8 @@ describe("default workspace", () => {
     expect(defaultWorkspacePath([], 0)).toBe("/access-denied");
     expect(defaultWorkspacePath(["reviewer"], 1)).toBe("/reviews");
     expect(defaultWorkspacePath([])).toBe("/access-denied");
+    expect(defaultWorkspacePath(["governance_analyst"], 0, true)).toBe("/access-paths");
+    expect(defaultWorkspacePath(["agent_reviewer"], 0, true)).toBe("/certifications");
+    expect(defaultWorkspacePath([], 0, true)).toBe("/identity-links");
   });
 });

@@ -11,8 +11,9 @@ The Next.js app uses unversioned FastAPI routes through a same-origin BFF. Auth.
 | Operator | Health, integration configuration, recorded jobs/redacted events, and read-only exact-path reconciliation. Worker heartbeat is unavailable. |
 | Blueprints | Blueprint authors draft from the current AI asset inventory; approvers attest tools and approve, reject, deprecate or revoke versions. |
 | Agents | Agent admins register principals and propose owners; owners accept, delegate Blueprint tools, issue credentials, decide tool-call approvals and view activity. |
+| Governance (only with `ENABLE_UNIFIED_GOVERNANCE`) | Analysts and auditors trace access paths, findings and evidence freshness; analysts link people to AWS users; campaign admins create agent certification batches and agent reviewers decide them. Everyone can see and dispute links to themselves. |
 
-The landing page routes to the first available role in that order (agent owners without a role land on Agents); users with none see access denied. Lists use bounded API `limit`/`offset` pages. Confirmation dialogs show impact; bulk assignment covers up to 100 reviews in one request that commits fully or not at all. A review decision concerns **one observed grant path**, not all effective access.
+The landing page routes to the first available role in that order (agent owners without a role land on Agents); users with none see access denied, or their own identity links when unified governance is on. Lists use bounded API `limit`/`offset` pages. Confirmation dialogs show impact; bulk assignment covers up to 100 reviews in one request that commits fully or not at all. A review decision concerns **one observed grant path**, not all effective access.
 
 ## Local development
 
@@ -28,4 +29,4 @@ For the local container stack, fill root `.env` from `.env.example`, including `
 
 ## Checks
 
-Run `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build`, and `pnpm test:e2e`. Install the Playwright Chromium binary with `pnpm exec playwright install chromium` if needed. E2E runs eight role journeys (five IAM, one Blueprint, two agent) with test-only Auth.js sessions, mocked BFF responses, and Axe checks against WCAG 2.2 AA. These checks do not establish real OIDC, backend authorization, AWS behavior, worker execution, or manual assistive-technology acceptance. Keep test secrets out of deployment.
+Run `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build`, and `pnpm test:e2e`. Install the Playwright Chromium binary with `pnpm exec playwright install chromium` if needed. E2E runs eight role journeys (five IAM, one Blueprint, two agent) with test-only Auth.js sessions, mocked BFF responses, and Axe checks against WCAG 2.2 AA. Eight governance journeys use the real API on demo data, so E2E also needs the Python requirements; set `PYTHON` if `python` is not that interpreter. These checks do not establish real OIDC, backend authorization, AWS behavior, worker execution, or manual assistive-technology acceptance. Keep test secrets out of deployment.

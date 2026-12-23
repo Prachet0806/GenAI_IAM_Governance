@@ -64,8 +64,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .avatar { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; color: #075a5e; background: #d9efed; font-weight: 700; }
 .page { max-width: 1440px; margin: 0 auto; padding: 34px clamp(18px, 3vw, 42px) 64px; }
 .page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 25px; }
+.page-heading > div { min-width: 0; }
 .eyebrow { color: var(--teal); font-size: 12px; letter-spacing: .015em; font-weight: 700; }
-h1 { margin: 4px 0 5px; font-size: clamp(25px, 3vw, 32px); line-height: 1.15; letter-spacing: -.02em; color: #142b36; }
+h1 { overflow-wrap: anywhere; margin: 4px 0 5px; font-size: clamp(25px, 3vw, 32px); line-height: 1.15; letter-spacing: -.02em; color: #142b36; }
 h2 { margin: 0; font-size: 17px; letter-spacing: -.015em; }
 h3 { margin: 0; font-size: 14px; }
 .subhead { margin: 0; color: var(--muted); }
@@ -231,6 +232,17 @@ tbody tr:hover { background: #fbfdfd; }
 .bulk-assignment { border-top: 1px solid var(--line); background: #f6f9fa; }
 .selection-label { display: inline-flex; align-items: center; gap: 7px; font-size: 11px; font-weight: 600; }
 input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--teal); }
+.access-path { border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+.access-path > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; cursor: pointer; overflow-wrap: anywhere; }
+.access-path > summary strong { min-width: 0; }
+.access-path[open] > summary { margin-bottom: 16px; }
+.access-path .timeline { margin: 0 0 12px; padding: 0; list-style: none; }
+.hop-edge { color: #5d6d76; font-weight: 400; }
+.hop-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
+.access-path .table-wrap { margin: 16px 0; }
+.align-start { justify-self: start; }
+.hop-status + .timeline { margin-top: 16px; }
+.plain-list { margin: 0; padding: 0; list-style: none; }
 
 @media (max-width: 960px) {
   .shell { grid-template-columns: 205px minmax(0,1fr); }

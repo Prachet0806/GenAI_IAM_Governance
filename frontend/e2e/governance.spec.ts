@@ -1,0 +1,198 @@
+import AxeBuilder from "@axe-core/playwright";
+import { expect, test, type Page } from "@playwright/test";
+import { encode } from "next-auth/jwt";
+import { e2eAuthSecret } from "../playwright.config";
+
+// These run against the real API on demo data (tests/governance_demo.py). Later tests build on what earlier ones
+// changed, so they run in order and are not retried on their own.
+test.describe.configure({ mode: "serial", retries: 0 });
+
+const account = "111111111111";
+
+async function signIn(page: Page, baseURL: string | undefined, sub: string, groups = "staff") {
+  const token = await encode({
+    token: { sub, name: sub, email: `${sub}@example.test`, backendAccessToken: `${sub}|${groups}|${account}`, backendAccessTokenExpiresAt: Date.now() + 3_600_000 },
+    secret: e2eAuthSecret, salt: "authjs.session-token",
+  });
+  await page.context().addCookies([{ name: "authjs.session-token", value: token, url: baseURL! }]);
+}
+
+async function expectAccessible(page: Page) {
+  const audit = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
+  const failures = audit.violations.flatMap((item) => item.nodes.map((node) => `${item.id}: ${node.target.join(" ")}`));
+  expect(failures, failures.join("\n")).toEqual([]);
+  // Nothing may push the page wider than the window.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+}
+
+async function trace(page: Page, template: string, subject: string) {
+  await page.goto(`/access-paths?template=${template}&subject=${encodeURIComponent(subject)}`);
+  await expect(page.locator(".access-path").first()).toBeVisible();
+}
+
+const steps = (page: Page, summary: RegExp | string) => page.locator(".access-path").filter({ hasText: summary }).first();
+
+test("analyst traces what an agent could reach, with and without a trusting role", async ({ page, baseURL }) => {
+  await signIn(page, baseURL, "bea", "analysts");
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/access-paths$/);
+  await expect(page.getByRole("heading", { name: "Access path explorer" })).toBeVisible();
+  await page.getByLabel("Agent", { exact: true }).selectOption({ index: 1 });
+  const agent = await page.getByLabel("Agent", { exact: true }).inputValue();
+  await page.getByRole("button", { name: "Show paths" }).click();
+
+  // E1: six steps, always named as declared exposure and never as standing authority.
+  await expect(page.getByRole("heading", { name: "Declared exposure: ops-agent" })).toBeVisible();
+  const path = page.locator(".access-path").first();
+  await expect(path.locator("summary").first()).toContainText(/Declared exposure.*through files-mcp\//);
+  await expect(path.getByRole("list", { name: "Path steps" }).getByRole("listitem")).toHaveCount(6);
+  for (const step of ["alice Is accountable for ops-agent", "ops-agent Was delegated files-mcp/", "files-mcp Provides the tool files-mcp/", "files-mcp Is configured to use (declared, not verified) arn:aws:iam::111111111111:role/mcp-files", "Holds the policy inline-1", "Allows, by policy statement"]) await expect(path).toContainText(step);
+  await expect(page.getByText(/No source verifies which identity an MCP server really uses/)).toBeVisible();
+  const history = page.getByRole("region", { name: "Exercise history table" });
+  await expect(history.getByRole("row")).toHaveCount(3);
+  await expect(page.getByText("Past use is not proof of current access.")).toBeVisible();
+  await expectAccessible(page);
+
+  // E1 with trust: one more step, into the role that trusts the declared identity.
+  await trace(page, "E1_TRUST", agent);
+  const trusted = page.locator(".access-path").first();
+  await expect(trusted.getByRole("list", { name: "Path steps" }).getByRole("listitem")).toHaveCount(7);
+  await expect(trusted).toContainText(/Is trusted by the role (arn:aws:iam::111111111111:role\/)?deploy/);
+  await expectAccessible(page);
+});
+
+test("analyst traces what a person holds, three ways", async ({ page, baseURL }) => {
+  await signIn(page, baseURL, "bea", "analysts");
+  await trace(page, "T2", "carol");
+  await expect(page.getByRole("heading", { name: "Standing authority: carol" })).toBeVisible();
+  await expect(page.locator(".access-path")).toHaveCount(2);
+  await expect(page.getByText(/Agent standing authority/)).toHaveCount(0);
+  for (const item of await page.locator(".access-path:not([open]) > summary").all()) await item.click();
+  const iam = steps(page, "Holds the policy");
+  await expect(iam.getByRole("list", { name: "Path steps" }).getByRole("listitem")).toHaveCount(3);
+  await expect(iam).toContainText("carol Is the same person as arn:aws:iam::111111111111:user/carol");
+  const direct = steps(page, "Is assigned the permission set");
+  await expect(direct.getByRole("list", { name: "Path steps" }).getByRole("listitem")).toHaveCount(3);
+  await expect(direct).toContainText("Reader");
+  await expectAccessible(page);
+
+  await trace(page, "T2", "alice");
+  const group = steps(page, "Is a member of");
+  await expect(group.getByRole("list", { name: "Path steps" }).getByRole("listitem")).toHaveCount(4);
+  await expect(group).toContainText("Is a member of g-ops");
+  await expectAccessible(page);
+
+  await page.goto("/access-paths?template=T2&subject=nobody");
+  await expect(page.getByText("This path is not current, but the access may still exist.")).toBeVisible();
+});
+
+test("analyst inspects a finding, records a note and follows it to the paths", async ({ page, baseURL }) => {
+  await signIn(page, baseURL, "bea", "analysts");
+  await page.goto("/risk");
+  await expect(page.getByText(/findings match/)).toBeVisible();
+  await expectAccessible(page);
+  await page.getByLabel("Area").selectOption("CROSS_DOMAIN");
+  const disabled = page.locator(".access-path").filter({ hasText: "Identity Center account is disabled" });
+  await disabled.locator("summary").first().click();
+  await expect(disabled).toContainText("identity_center_directory_users");
+  expect((await disabled.innerText()).toLowerCase()).not.toMatch(/inactive|\bleft\b|not accountable|no longer/);
+  await expectAccessible(page);
+  await disabled.getByLabel("Note that you have seen this").fill("Checked with the directory team");
+  await disabled.getByRole("button", { name: "Record note" }).click();
+  await expect(disabled).toContainText("bea noted on");
+  await disabled.getByRole("link", { name: "Show the person's paths" }).click();
+  await expect(page.getByRole("heading", { name: "Standing authority: alice" })).toBeVisible();
+  await page.goto("/risk");
+  await page.getByLabel("Severity").selectOption("AI_TOOL_RISK:CRITICAL");
+  await expect(page.getByText("0 findings match.")).toBeVisible(); // IAM has critical ones, on its own scale
+});
+
+test("a second analyst confirms a link and the linked person disputes it", async ({ page, baseURL }) => {
+  await signIn(page, baseURL, "bea", "analysts");
+  await page.goto("/identity-links");
+  await expect(page.getByRole("heading", { name: "Identity explorer" })).toBeVisible();
+  await expectAccessible(page);
+  const link = page.getByRole("listitem").filter({ has: page.getByRole("heading", { name: "erin is erin" }) });
+  await link.getByLabel("Reason").fill("Matches the HR record");
+  await link.getByRole("button", { name: "Confirm" }).click();
+  await expect(link.getByRole("status")).toContainText("Confirm: recorded.");
+  await expect(link.locator(".status-badge").first()).toHaveText("Confirmed");
+
+  // Someone with no role lands on their own links, and sees nobody else's.
+  await signIn(page, baseURL, "erin");
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/identity-links$/);
+  await expect(page.getByRole("heading", { name: "erin is erin" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /carol/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Confirm" })).toHaveCount(0);
+  await page.getByLabel("Reason").fill("That is not my account");
+  await page.getByRole("button", { name: "Dispute" }).click();
+  await expect(page.getByRole("status")).toContainText("Dispute: recorded.");
+  await expectAccessible(page);
+  await page.goto("/risk");
+  await expect(page.getByRole("heading", { name: "Your role does not include this workspace" })).toBeVisible();
+});
+
+test("anyone who reads findings can see how fresh each source is", async ({ page, baseURL }) => {
+  await signIn(page, baseURL, "aud", "auditors");
+  await page.goto("/freshness");
+  const table = page.getByRole("region", { name: "Evidence sources table" });
+  await expect(table.getByRole("row").filter({ hasText: "MCP: files-mcp" })).toContainText("Current");
+  await expect(table.getByRole("row").filter({ hasText: /identity-center-directory/i })).toContainText("Complete");
+  await expectAccessible(page);
+});
+
+test("agent owner sees two facts per server and nothing about how they were found", async ({ page, baseURL }) => {
+  await signIn(page, baseURL, "alice");
+  await page.goto("/agents");
+  await page.getByRole("region", { name: "Agents table" }).getByRole("link").first().click();
+  const summary = page.getByRole("region", { name: "Declared exposure table" });
+  await expect(summary.getByRole("row")).toHaveCount(2);
+  await expect(summary).toContainText("arn:aws:iam::111111111111:role/mcp-files");
+  await expect(summary).toContainText("Critical");
+  await expect(summary).not.toContainText("inline-");
+  await expectAccessible(page);
+});
+
+test("agent reviewer approves the owner, then rejects the delegation", async ({ page, baseURL }) => {
+  await signIn(page, baseURL, "cara", "campaign-admins");
+  await page.goto("/certifications");
+  await expect(page.getByRole("heading", { name: "Create a batch" })).toBeVisible();
+  await expectAccessible(page);
+  await page.getByRole("row").filter({ hasText: "Agent Ownership" }).getByRole("link", { name: "Open item" }).click();
+  await expect(page.getByText("The access path is shown only to the assigned reviewer and auditors.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+
+  await signIn(page, baseURL, "rita", "agent-reviewers");
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/certifications$/);
+  await page.getByRole("row").filter({ hasText: "Agent Ownership" }).getByRole("link", { name: "Open item" }).click();
+  await expect(page.getByRole("button", { name: "Approve" })).toBeDisabled();
+  await page.getByLabel(/declared, not verified/).check();
+  await expectAccessible(page);
+  await page.getByRole("button", { name: "Approve" }).click();
+  await expect(page.getByRole("dialog")).toContainText("changes nothing else");
+  await page.getByRole("button", { name: "Record approval" }).click();
+  await expect(page.getByRole("status")).toContainText("Your decision is recorded.");
+
+  await page.goto("/certifications");
+  await page.getByRole("row").filter({ hasText: "Agent Delegation" }).getByRole("link", { name: "Open item" }).click();
+  await page.getByLabel(/declared, not verified/).check();
+  await expect(page.getByRole("button", { name: "Reject" })).toBeDisabled();
+  await page.getByLabel(/Reason/).fill("Nobody uses it");
+  await page.getByRole("button", { name: "Reject" }).click();
+  await expect(page.getByRole("dialog")).toContainText("This revokes the delegation now.");
+  await page.getByRole("button", { name: "Revoke delegation" }).click();
+  await expect(page.getByText("Rejected: Delegation Revoked")).toBeVisible();
+});
+
+test("auditor sees the rejection in the activity of each source", async ({ page, baseURL }) => {
+  await signIn(page, baseURL, "aud", "auditors");
+  await page.goto("/audit");
+  await expect(page.getByRole("heading", { name: "Activity by source" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Agent Delegation Events table" })).toContainText("Revoked");
+  await expect(page.getByText("Log: rows can be changed")).toHaveCount(0);
+  await expectAccessible(page);
+  await page.getByLabel("Source", { exact: true }).selectOption("agent_certification_events");
+  await expect(page.getByRole("region", { name: "Agent Certification Events table" }).getByRole("row").filter({ hasText: "rita" })).toHaveCount(2);
+});

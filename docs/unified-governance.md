@@ -1,6 +1,6 @@
 # Unified governance architecture (v5.2)
 
-Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1 closed with the first CI run on `0dfae86`. UG2 is built behind the same flag, tested against Floci and fakes but not a real Identity Center. UG3 is built: the correlation headers are always sent, and the rest is behind the flag. UG4 and UG5 are built behind the flag as an API with no screen. UG6 is authorized but not built. Replaces v4 in full.
+Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1 closed with the first CI run on `0dfae86`. UG2–UG6 are built; the open items are in gates G4 and G6.. UG2 is built behind the same flag, tested against Floci and fakes but not a real Identity Center. UG3 is built: the correlation headers are always sent, and the rest is behind the flag. UG4 and UG5 are built behind the flag as an API with no screen. UG6 is authorized but not built. Replaces v4 in full.
 Revision 5.1 (2026-12-22) applies an external review of v4; section 20 records each point and what changed.
 Revision 5.2 (2026-12-22) writes the approval conditions and the owner's notes on v5.1 into the contract; section 21 maps each to where it now lives.
 Checked against branch `upgrade` at `89530cf`, migration head `0025`.
@@ -629,6 +629,15 @@ Rules for the severity:
 
 This deliberately reveals that an assessed grant exists. Each read is written to the audit log.
 
+Rules settled while building UG6:
+
+- **An identity outside the owner's accounts looks undeclared.** Naming the reason would tell the owner that something exists there.
+- **Analysts can read agents** while the feature is on, so they can choose one to trace. They cannot change one.
+- **People act on links to themselves whatever their account scope**, because the link is about them.
+- **A signed-in person without a role lands on their own identity links** instead of access denied, while the feature is on.
+- **Declaring a runtime identity has no screen.** It is not in the list in section 14; agent admins use the API, and the frontend proxy does not forward it.
+- **Browser tests use the real API on demo data** (`tests/governance_demo.py`), not mocked replies. Only token validation, AWS and the MCP server are stand-ins.
+
 ## 14. API and interface
 
 | Method and path | Milestone |
@@ -770,7 +779,7 @@ Tests
 The fake `http_rpc` in `tests/test_agent_runtime.py` must accept `extra_headers`. No existing assertion should change.
 
 **Gate G3**
-- [x] X1–X8 and the tests above pass. Run locally on 2026-12-22 on SQLite, Postgres 17 and Floci 2.5.0; CI has not run yet.
+- [x] X1–X8 and the tests above pass. Run locally on 2026-12-22 on SQLite, Postgres 17 and Floci 2.5.0; CI passed on `d77d80f`.
 - [x] PDP and gateway decisions are unchanged: every existing assertion in `tests/test_agent_runtime.py` passes as written.
 
 ### UG4: findings and freshness
@@ -788,7 +797,7 @@ Tests
 - Findings built from withheld paths are not returned or counted.
 
 **Gate G4**
-- [x] X1–X8 and the tests above pass. Run locally on 2026-12-23 on SQLite, Postgres 17 and Floci 2.5.0; CI has not run yet.
+- [x] X1–X8 and the tests above pass. Run locally on 2026-12-23 on SQLite, Postgres 17 and Floci 2.5.0; CI passed on `d77d80f`.
 - [ ] A person traces one finding of each type to its source rows. A test does this for all 16 types; a person has not.
 
 ### UG5: certification and activity
@@ -811,7 +820,7 @@ Tests
 - Each activity row matches its source row and integrity class.
 
 **Gate G5**
-- [x] X1–X8 and the tests above pass. Run locally on 2026-12-23 on SQLite, Postgres 17 and Floci 2.5.0; CI has not run yet.
+- [x] X1–X8 and the tests above pass. Run locally on 2026-12-23 on SQLite, Postgres 17 and Floci 2.5.0; CI passed on `d77d80f`.
 - [x] The owner explicitly accepts the reviewer power described in 12.2. Accepted on 2026-12-24.
 
 ### UG6: interface and role completion
@@ -827,10 +836,10 @@ Tests
 - One browser test per new screen. Existing browser tests pass.
 
 **Gate G6: V1 complete**
-- [ ] X1–X8 and the tests above pass.
-- [ ] E1, E1+trust and all three T2 forms are traced in the browser on demo data.
-- [ ] Each row of section 16 has a named test.
-- [ ] The accessibility checks used for existing screens pass on the new ones.
+- [ ] X1–X8 and the tests above pass. Run locally on 2026-12-24 on SQLite, Postgres 17 and Floci 2.5.0; closes with the first CI run that includes UG6.
+- [x] E1, E1+trust and all three T2 forms are traced in the browser on demo data. Playwright does this in `frontend/e2e/governance.spec.ts`.
+- [x] Each row of section 16 has a named test.
+- [x] The accessibility checks used for existing screens pass on the new ones. Axe only; nobody has tried them with a screen reader.
 
 ### Migrations
 
@@ -844,20 +853,20 @@ v4's line counts are dropped. v5 removes the subject, edge, projection-run and f
 
 A reviewer can trace E1 and T2 as in section 9, and the system keeps these apart. The v4 goal of tracing agent *standing authority* (T1) needs verified runtime identity, which is deferred:
 
-| Distinction | Shown by |
-|---|---|
-| Federated and declared identity links | `provenance` |
-| Ownership and inherited permission | Agent and human paths are never joined |
-| Registered, delegated and invoked tools | Separate edge types and queries |
-| Declared exposure and standing authority | `path_kind`, and separate edge types for configured and verified identity |
-| Policy grant and effective access | Statement interpretation and `limitations` |
-| Possible and definite | `interpretation` |
-| Exercised and standing authority | Separate queries |
-| Current, stale, historical, invalidated and disputed | `claim_status` with a reason |
-| Unsupported by evidence and absent | I8, and the notice on every path response |
-| Undeclared and not using AWS | `not_declared` and `NON_AWS` |
+| Distinction | Shown by | Test |
+|---|---|---|
+| Federated and declared identity links | `provenance`; V1 has declared links only | `test_each_human_form_resolves_to_a_statement` |
+| Ownership and inherited permission | Agent and human paths are never joined | `test_complete_path_is_declared_exposure_and_names_every_source_row` |
+| Registered, delegated and invoked tools | Separate edge types and queries | `governance.spec.ts`: "analyst traces what an agent could reach" |
+| Declared exposure and standing authority | `path_kind`, and separate edge types for configured and verified identity | `test_complete_path_is_declared_exposure_and_names_every_source_row` |
+| Policy grant and effective access | Statement interpretation and `limitations` | `test_deny_is_a_limitation_and_downgrades_nothing` |
+| Possible and definite | `interpretation` | `test_statement_interpretation` |
+| Exercised and standing authority | Separate queries | `governance.spec.ts`: "analyst traces what an agent could reach" |
+| Current, stale, historical, invalidated and disputed | `claim_status` with a reason | `test_status_precedence_and_reasons` |
+| Unsupported by evidence and absent | I8, and the notice on every path response | `governance.spec.ts`: "analyst traces what a person holds" |
+| Undeclared and not using AWS | `not_declared` and `NON_AWS` | `test_not_declared_and_non_aws_are_different` |
 
-It also shows that enforcement, IAM review and remediation work with governance code failing and AI disabled.
+It also shows that enforcement, IAM review and remediation work with governance code failing (`test_gateway_decides_the_same_when_every_governance_function_raises`) and AI disabled (X4).
 
 ## 17. Corrections to the v4 review
 

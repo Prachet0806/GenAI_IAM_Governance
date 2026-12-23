@@ -127,6 +127,37 @@ def agent_exposure(reader: adapters.Reader, account_id: str, principal_id: str, 
                         account_id=account_id, standing_authority=STANDING_AUTHORITY)
 
 
+def owner_summary(reader: adapters.Reader, account_id: str, principal: dict, scopes: list[str]) -> list[dict]:
+    """Two facts per MCP server this agent has delegated tools on (13.1), and nothing about how they were found."""
+    exposure = agent_exposure(reader, account_id, principal["principal_id"], scopes)
+    servers = {}
+    for grant in adapters.live_delegations(reader, principal):
+        content = blueprints.load_version(
+            reader.conn, account_id, grant["blueprint_id"], grant["blueprint_version"])["content"]
+        provided = adapters.providers(
+            reader, account_id, [server["asset_id"] for server in content["mcp_servers"]], grant["tools"])
+        servers.update({edge["from"]["ref"]: edge["from"] for edges in provided.values() for edge in edges})
+    result = []
+    for ref, server in sorted(servers.items(), key=lambda item: (item[1]["label"], item[0])):
+        declared = adapters.configured_identity(reader, account_id, server)["to"]
+        if adapters.hidden(declared, scopes):
+            declared = None  # the same answer as an undeclared one
+        found = [path for path in exposure["paths"] if any(
+            hop["edge_type"] == "PROVIDES_TOOL" and (hop["from"] or {}).get("ref") == ref for hop in path["hops"])]
+        ranks = [SEVERITY_ORDER.get(path["hops"][-1]["evidence"].get("grant_severity"), 0)
+                 for path in found if path["status"] == "CURRENT"]
+        worst = max(ranks, default=0)
+        # Anything missing could hide something worse, so only HIGH and CRITICAL stand on partial evidence.
+        partial = exposure["truncated"] or len(ranks) < len(found) or 0 in ranks
+        if partial and worst < SEVERITY_ORDER["HIGH"]:
+            worst = 0
+        result.append({
+            "server": server["label"],
+            "declared_runtime_identity": declared and {"type": declared["type"], "declared": declared["label"]},
+            "declared_identity_exposure": next(name for name, rank in SEVERITY_ORDER.items() if rank == worst)})
+    return result
+
+
 def human_authority(reader: adapters.Reader, issuer: str, sub: str, scopes: list[str]) -> dict:
     """T2: what one person holds through the IAM and Identity Center users confirmed as theirs.
 

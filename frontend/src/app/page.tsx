@@ -23,7 +23,7 @@ export default function Home() {
       return;
     }
     if (identity.data) {
-      router.replace(defaultWorkspacePath(identity.data.roles, identity.data.agent_ownerships));
+      router.replace(defaultWorkspacePath(identity.data.roles, identity.data.agent_ownerships, identity.data.unified_governance));
       return;
     }
     if (identity.error instanceof ApiError && identity.error.status === 401) {

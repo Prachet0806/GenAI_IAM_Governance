@@ -52,6 +52,7 @@ app = FastAPI(
     openapi_url="/openapi.json", lifespan=lifespan,
 )
 app.include_router(governance.router)
+app.include_router(governance.owner_router)
 
 
 class DecisionRequest(BaseModel):
@@ -176,7 +177,8 @@ async def limit_gateway_body(request: Request, call_next):
 @app.middleware("http")
 async def hide_disabled_governance(request: Request, call_next):
     # Before routing, parsing and authentication, so a disabled route looks like an unknown path.
-    if request.url.path.startswith("/governance/") and not config.unified_governance_enabled():
+    path = request.url.path
+    if (path.startswith("/governance/") or path.endswith("/runtime-summary")) and not config.unified_governance_enabled():
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
     return await call_next(request)
 
@@ -2124,7 +2126,8 @@ def blueprint_action(
 
 def _agent_reader(claims: dict) -> bool:
     return any(auth.has_group(claims, os.getenv(name, "")) for name in (
-        "AGENT_ADMIN_GROUP", "BLUEPRINT_AUTHOR_GROUP", "BLUEPRINT_APPROVER_GROUP", "AUDITOR_GROUP"))
+        "AGENT_ADMIN_GROUP", "BLUEPRINT_AUTHOR_GROUP", "BLUEPRINT_APPROVER_GROUP", "AUDITOR_GROUP",
+        *(("GOVERNANCE_ANALYST_GROUP",) if config.unified_governance_enabled() else ())))
 
 
 def _agent_scope(conn, claims: dict, principal_id: str) -> tuple[str, dict]:

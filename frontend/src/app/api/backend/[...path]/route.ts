@@ -27,7 +27,8 @@ function allowed(path: string[], method: string): boolean {
       /^blueprints\/[^/]+\/versions\/\d+$/,
       /^blueprints\/[^/]+\/compare\/\d+\/\d+$/,
       "agents",
-      /^agents\/agt_[0-9a-f]{32}(\/(delegations|delegable|approvals|activity))?$/,
+      /^agents\/agt_[0-9a-f]{32}(\/(delegations|delegable|approvals|activity|runtime-summary))?$/,
+      /^governance\/(paths|findings(\/[^/]+)?|freshness|identity-links|certifications(\/[^/]+)?|activity)$/,
       /^reviews\/[^/]+$/,
       /^reviews\/[^/]+\/history$/,
       /^campaigns\/[^/]+$/,
@@ -50,6 +51,9 @@ function allowed(path: string[], method: string): boolean {
       /^ai-assets\/[0-9a-f]{64}\/attestations$/,
       /^agents(\/agt_[0-9a-f]{32}\/(owner|accept-ownership|suspend|reactivate|decommission|delegations))?$/,
       /^agents\/agt_[0-9a-f]{32}\/(delegations\/[0-9a-f-]{36}\/(revoke|credentials)|credentials\/[0-9a-f-]{36}\/revoke|approvals\/[0-9a-f-]{36}\/(approve|deny))$/,
+      /^governance\/findings\/[^/]+\/acknowledge$/,
+      /^governance\/identity-links(\/[^/]+\/(confirm|resolve|dispute|revoke))?$/,
+      /^governance\/certifications\/(batches|[^/]+\/(assign|decision))$/,
     ].some((route) => route.test(joined));
   }
   if (method === "DELETE") return /^campaigns\/[^/]+\/reviewers$/.test(joined);
