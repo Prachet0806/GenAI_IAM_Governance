@@ -34,12 +34,13 @@ from common.agent_runtime import gateway
 from common.agent_runtime import policy as agent_policy
 from common.blueprints import registry as blueprints
 from common.db import db
-from common.governance import gateway_config
+from common.governance import certification, gateway_config
 
 @asynccontextmanager
 async def lifespan(_app):
     auth.validate_account_scope_configuration()
     config.mcp_loopback_enabled()
+    config.separation_of_duties_bypassed()
     gateway.upstream_tokens()
     if config.unified_governance_enabled():
         gateway_config.start_recorder()
@@ -1708,10 +1709,14 @@ def request_audit_export(request: ExportRequest, claims: dict = Depends(current_
                 raise HTTPException(status_code=422, detail="Campaign is outside the selected account")
             scopes = [campaign["account_id"]] if campaign["account_id"] else scopes
     try:
+        agent_items = None
+        if config.unified_governance_enabled() and not request.campaign_id:
+            with db.get_connection() as conn:
+                agent_items = certification.export_items(conn, scopes)
         from reports.export_audit import export_audit_report
         result = export_audit_report(
             campaign_id=request.campaign_id, account_scopes=scopes,
-            requested_by=claims["sub"], max_rows=5000,
+            requested_by=claims["sub"], max_rows=5000, agent_certifications=agent_items,
         )
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from None

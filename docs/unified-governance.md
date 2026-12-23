@@ -1,6 +1,6 @@
 # Unified governance architecture (v5.2)
 
-Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1 closed with the first CI run on `0dfae86`. UG2 is built behind the same flag, tested against Floci and fakes but not a real Identity Center. UG3 is built: the correlation headers are always sent, and the rest is behind the flag. UG4 is built behind the flag as an API with no screen. UG5 onward is authorized but not built. Replaces v4 in full.
+Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1 closed with the first CI run on `0dfae86`. UG2 is built behind the same flag, tested against Floci and fakes but not a real Identity Center. UG3 is built: the correlation headers are always sent, and the rest is behind the flag. UG4 and UG5 are built behind the flag as an API with no screen. UG6 is authorized but not built. Replaces v4 in full.
 Revision 5.1 (2026-12-22) applies an external review of v4; section 20 records each point and what changed.
 Revision 5.2 (2026-12-22) writes the approval conditions and the owner's notes on v5.1 into the contract; section 21 maps each to where it now lives.
 Checked against branch `upgrade` at `89530cf`, migration head `0025`.
@@ -495,7 +495,7 @@ These findings replace the `agent_drift_findings` table planned as M8 in the AI 
 
 Rules settled while building UG4:
 
-- Two listed findings are not built: "declared identity changed since the last certification" needs UG5, and "configured and verified identities disagree" needs verified evidence, which has no source.
+- Two listed findings are not built: "declared identity changed since the last certification" is possible since UG5 but not yet built, and "configured and verified identities disagree" needs verified evidence, which has no source.
 - Incomplete coverage is reported in two ways: a publication marked incomplete, and each grant whose risk could not be assessed. A source that has never published appears in `GET /governance/freshness`, not as a finding.
 - A tool is reported as unattested only if it is low or medium risk. Riskier tools always need per-call approval, so no attestation is expected.
 - "Expiring" means within 7 days. "Invalid" means the PDP would refuse the delegation even with a valid credential.
@@ -527,9 +527,9 @@ A read-time union that keeps each source's own event ID, order and timestamp. It
 
 ### 12.1 Records
 
-- `agent_certification_items`: type (`AGENT_OWNERSHIP` or `AGENT_DELEGATION`), target, batch, assigned reviewer, due date, and the path's `path_sha256` and kind when created.
-- `agent_certification_decision_events`: append-only.
-- A read-only union with `access_reviews` serves queues and exports.
+- `agent_certification_items`: type (`AGENT_OWNERSHIP` or `AGENT_DELEGATION`), target, batch, due date, and the path's `path_sha256` and kind when created. Never changed.
+- `agent_certification_events`: append-only. Assignments and the decision share one numbered order per item, so a reassignment and a decision cannot both win.
+- A read-only union with `access_reviews`, done in a query rather than a database view, serves the queue.
 
 Campaign admins create batches and assign reviewers. They cannot decide.
 
@@ -573,6 +573,19 @@ If nobody assigned is eligible, the item shows `NO_ELIGIBLE_REVIEWER` to the cam
 ### 12.5 Bypass
 
 A separation-of-duties bypass works only when `APP_ENV=development`. Any other value, or none, refuses to start with it enabled. Each bypassed decision stores `sod_bypassed = true`, which exports always show.
+
+Rules settled while building UG5:
+
+- A batch covers the whole account: every owned agent that is not decommissioned and every live delegation, except those with an open item. It holds at most 200 items; `more_to_certify` says when to create another.
+- The item's path hash covers the owner, every path in the item's own account, and whether the list was cut off. A reviewer with a wider account scope sees more paths, so they are asked to acknowledge the difference.
+- To acknowledge a changed path the reviewer sends the current hash, so a path that changes again after they looked is refused with 409.
+- An ownership item is about all of the agent's live delegations, so everyone excluded by any of them is excluded.
+- The declarer of a server's identity is excluded even if that hop is hidden from the reviewer. The refusal names only the caller's own role.
+- `sod_bypassed` is true only when a real conflict was bypassed, not whenever the setting is on.
+- The queue shows IAM reviews assigned to the reviewer by name. Unassigned ones stay in the existing review queue.
+- Agent items go into the evidence bundle of an account export, not a campaign export, and the CSV and JSON keep their format. No access path is exported.
+- An activity response groups events by source and pages one source at a time. `audit_logs` has no account column, so only rows about a campaign or review appear, without message or details.
+- On the D13 data set, measured once on 2026-12-23: a decision takes about 0.3 s, a 200-row queue 0.2 s, activity 0.1 s and a full 200-item batch about 5.4 s. No target is set.
 
 ## 13. Authorization
 
@@ -626,7 +639,7 @@ This deliberately reveals that an assessed grant exists. Each read is written to
 | `GET /governance/findings`, `GET …/{key}`, `POST …/{key}/acknowledge` | UG4 |
 | `GET /governance/freshness` | UG4 |
 | `GET /governance/activity` | UG5 |
-| `GET /governance/certifications`, `POST …/batches`, `POST …/{id}/decision` | UG5 |
+| `GET /governance/certifications`, `GET …/{id}`, `POST …/batches`, `POST …/{id}/{assign,decision}` | UG5 |
 | `GET /agents/{id}/runtime-summary` (owner summary) | UG6 |
 
 Routes live in a new `api/governance.py` router, not in the 2,363-line `api/review_service.py`.
@@ -780,7 +793,7 @@ Tests
 
 ### UG5: certification and activity
 
-1. Migration: certification items and events; union view.
+1. Migration: certification items and events.
 2. Batch, assignment and decision endpoints; group parameter on reviewer verification.
 3. Separation of duties, acknowledgements, bypass rule.
 4. Activity union and certification exports.
@@ -798,8 +811,8 @@ Tests
 - Each activity row matches its source row and integrity class.
 
 **Gate G5**
-- [ ] X1–X8 and the tests above pass.
-- [ ] The owner explicitly accepts the reviewer power described in 12.2.
+- [x] X1–X8 and the tests above pass. Run locally on 2026-12-23 on SQLite, Postgres 17 and Floci 2.5.0; CI has not run yet.
+- [x] The owner explicitly accepts the reviewer power described in 12.2. Accepted on 2026-12-24.
 
 ### UG6: interface and role completion
 

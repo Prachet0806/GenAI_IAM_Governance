@@ -30,7 +30,9 @@ def _spreadsheet_safe(value):
 def export_audit_report(*, campaign_id: str | None = None,
                         account_scopes: list[str] | None = None,
                         requested_by: str | None = None,
-                        max_rows: int | None = None):
+                        max_rows: int | None = None,
+                        agent_certifications: list[dict] | None = None):
+    """agent_certifications go into the evidence artifact; the access review artifacts keep their format."""
     ts = datetime.now(timezone.utc)
     date_part = ts.strftime("%Y-%m-%d")
     run_id = str(uuid.uuid4())
@@ -91,10 +93,10 @@ def export_audit_report(*, campaign_id: str | None = None,
                     "eligibility_checked_at": ts.isoformat() if pinned else None,
                 }
 
-        if max_rows is not None and len(rows) > max_rows:
+        if max_rows is not None and max(len(rows), len(agent_certifications or ())) > max_rows:
             raise ValueError(f"Export exceeds the {max_rows} record limit")
 
-        if not rows:
+        if not rows and not agent_certifications:
             raise LookupError(
                 "No access review records to export (blocking empty artifact)."
             )
@@ -254,6 +256,7 @@ def export_audit_report(*, campaign_id: str | None = None,
                 if item is not None
             },
             "review_manifests": review_manifests,
+            **({} if agent_certifications is None else {"agent_certifications": agent_certifications}),
         }
         with open(filename_evidence, "w", encoding="utf-8") as ef:
             json.dump(evidence_bundle, ef, ensure_ascii=False, indent=2, sort_keys=True)
@@ -270,6 +273,7 @@ def export_audit_report(*, campaign_id: str | None = None,
             "export_run_id": run_id,
             "generated_at": ts.isoformat(),
             "record_count": len(rows),
+            **({} if agent_certifications is None else {"agent_certification_count": len(agent_certifications)}),
             "effective_access_evaluated": False,
             "schema_version": config.SCHEMA_VERSION,
             "scope": {"campaign_id": campaign_id,

@@ -75,16 +75,18 @@ class _Paths:
 
 
 def agent_exposure(reader: adapters.Reader, account_id: str, principal_id: str, scopes: list[str],
-                   trust: bool = False) -> dict | None:
+                   trust: bool = False, delegation_id: str | None = None) -> dict | None:
     """Every E1 path of one agent that the caller may see in full, or None if they may not see the agent.
 
     With trust, each path takes one more step: into a role that trusts the configured identity.
+    With a delegation, only the paths through that one.
     """
     principal = agents.load(reader.conn, account_id, principal_id) if adapters.in_scope(account_id, scopes) else None
     if principal is None:
         return None
     owner = adapters.accountable_owner(reader, principal)
-    grants = adapters.live_delegations(reader, principal)
+    grants = [grant for grant in adapters.live_delegations(reader, principal)
+              if delegation_id in (None, grant["delegation_id"])]
     found = _Paths("DECLARED_EXPOSURE")
     found.truncated = len(grants) > adapters.MAX_CANDIDATES
     for grant in grants[:adapters.MAX_CANDIDATES]:

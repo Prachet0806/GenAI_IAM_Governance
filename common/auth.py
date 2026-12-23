@@ -36,7 +36,7 @@ class ReviewerDirectoryUnavailable(Exception):
 _directory_http = urllib3.PoolManager()
 
 
-def _reviewer_directory():
+def _reviewer_directory(group: str = "REVIEWER_GROUP"):
     endpoint = os.getenv("OIDC_REVIEWER_DIRECTORY_URL", "").strip()
     token = os.getenv("OIDC_REVIEWER_DIRECTORY_TOKEN", "").strip()
     try:
@@ -46,7 +46,7 @@ def _reviewer_directory():
         return None
     if (parsed.scheme == "https" and parsed.hostname and parsed.username is None
             and parsed.password is None and not parsed.query and not parsed.fragment
-            and token and os.getenv("OIDC_ISSUER", "").strip() and os.getenv("REVIEWER_GROUP", "").strip()
+            and token and os.getenv("OIDC_ISSUER", "").strip() and os.getenv(group, "").strip()
             and os.getenv("OIDC_ACCOUNT_SCOPE_CLAIM", "").strip()):
         return endpoint, token
     return None
@@ -72,8 +72,9 @@ def reviewer_assignment_available() -> bool:
     return reviewer_assignment_mode() != "unavailable"
 
 
-def require_verified_reviewer_assignment(subject: str, account_id: str) -> None:
-    configuration = _reviewer_directory()
+def require_verified_reviewer_assignment(subject: str, account_id: str, group: str = "REVIEWER_GROUP") -> None:
+    """group names the setting that holds the group a reviewer of this kind of item must be in."""
+    configuration = _reviewer_directory(group)
     if not configuration:
         if reviewer_assignment_mode() == "development":
             return
@@ -109,7 +110,7 @@ def require_verified_reviewer_assignment(subject: str, account_id: str) -> None:
     if (record.get("sub") != subject or record.get("active") is not True
             or record.get("iss") != os.environ["OIDC_ISSUER"].strip()
             or not isinstance(scopes, list) or account_id not in scopes
-            or not has_group(record, os.environ["REVIEWER_GROUP"].strip())):
+            or not has_group(record, os.environ[group].strip())):
         raise AuthorizationError("Reviewer is not eligible for this account")
 
 
@@ -218,10 +219,12 @@ def identity_summary(claims: dict) -> dict:
         "agent_admin": ["agents:read", "agents:manage", "ai_assets:read"],
         "governance_analyst": ["governance_paths:read", "governance_findings:read", "governance_findings:acknowledge",
                                "identity_links:read", "identity_links:manage"],
-        "agent_reviewer": [],  # certification arrives in UG5
+        "agent_reviewer": ["certifications:read_assigned", "certifications:decide"],
     }
     if governance:
-        permissions_by_role["auditor"] += ["governance_paths:read", "governance_findings:read", "identity_links:read"]
+        permissions_by_role["auditor"] += ["governance_paths:read", "governance_findings:read", "identity_links:read",
+                                           "certifications:read", "activity:read"]
+        permissions_by_role["campaign_admin"] += ["certifications:read", "certifications:manage"]
         permissions_by_role["agent_admin"].append("runtime_identities:declare")
     permissions = sorted({
         permission

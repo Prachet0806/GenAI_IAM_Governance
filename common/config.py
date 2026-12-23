@@ -57,6 +57,13 @@ def mcp_loopback_enabled() -> bool:
     return enabled and environment == "development"
 
 
+def separation_of_duties_bypassed() -> bool:
+    enabled = os.getenv("GOVERNANCE_SOD_BYPASS", "").strip().lower() == "true"
+    if enabled and os.getenv("APP_ENV", "").strip().lower() != "development":
+        raise ValueError("GOVERNANCE_SOD_BYPASS is allowed only with APP_ENV=development")
+    return enabled
+
+
 # --- Runtime getters (avoid import-time freezing for Lambda) ---
 def iam_source_mode() -> str:
     """MOCK_IAM=false routes SDK calls to Floci; true uses live AWS."""

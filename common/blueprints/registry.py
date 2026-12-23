@@ -144,6 +144,17 @@ def latest_attestations(conn, account_id: str) -> dict[tuple[str, str], dict]:
     return {(row[1], row[2]): _attestation(row) for row in cur.fetchall()}
 
 
+def override_attesters(conn, account_id: str) -> dict[tuple[str, str], set[str]]:
+    """Everyone who ever overrode the suggested classification, by (tool asset, content hash)."""
+    cur = conn.cursor()
+    db.execute(cur, f"SELECT {','.join(_ATTESTATION_FIELDS)} FROM ai_tool_attestations WHERE account_id=?", (account_id,))
+    found: dict[tuple[str, str], set[str]] = {}
+    for review in map(_attestation, cur.fetchall()):
+        if review["disposition"] == "OVERRIDDEN":
+            found.setdefault((review["tool_asset_id"], review["tool_content_sha256"]), set()).add(review["attested_by"])
+    return found
+
+
 def attestation_valid(review: dict | None, classifications: set[tuple]) -> bool:
     return bool(review and classifications == {(mcp.CLASSIFICATION_VERSION, review["suggested_capability"])}
                 and review["classification_version"] == mcp.CLASSIFICATION_VERSION
