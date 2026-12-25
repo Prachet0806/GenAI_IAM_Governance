@@ -156,7 +156,7 @@ test("campaign administrator checks a snapshot and creates a campaign", async ({
   await page.getByRole("button", { name: "Assign selected (1)" }).click();
   await expect(page.getByRole("dialog")).toContainText("in one operation");
   await page.getByRole("button", { name: "Confirm change" }).click();
-  await expect(page.getByRole("status")).toContainText("1 review processed");
+  await expect(page.getByRole("status").filter({ hasText: "1 review processed" })).toBeVisible();
 });
 
 test("remediation approver inspects blockers and records independent approval", async ({ page }) => {
@@ -171,7 +171,7 @@ test("remediation approver inspects blockers and records independent approval", 
   await page.getByRole("button", { name: "Review approved decision" }).click();
   await expect(page.getByRole("dialog")).toContainText("Jordan Lee");
   await page.getByRole("button", { name: "Record decision" }).click();
-  await expect(page.getByRole("status")).toContainText("Independent approved decision recorded");
+  await expect(page.getByRole("status").filter({ hasText: "Independent approved decision recorded" })).toBeVisible();
 });
 
 test("auditor investigates an event and requests a verifiable export", async ({ page }) => {
@@ -185,9 +185,9 @@ test("auditor investigates an event and requests a verifiable export", async ({ 
   await page.getByRole("link", { name: "← Audit and exports" }).click();
   await page.getByLabel("Event type").fill("DECISION_RECORDED");
   await page.getByRole("button", { name: "Generate export" }).click();
-  await expect(page.getByRole("status")).toContainText("Export created");
+  await expect(page.getByRole("status").filter({ hasText: "Export created" })).toBeVisible();
   await page.getByRole("button", { name: "Verify artifacts" }).click();
-  await expect(page.getByRole("status")).toContainText("verified");
+  await expect(page.getByRole("status").filter({ hasText: "verified" })).toBeVisible();
 });
 
 test("operator requests a safe exact path reconciliation", async ({ page }) => {
@@ -200,7 +200,7 @@ test("operator requests a safe exact path reconciliation", async ({ page }) => {
   await page.getByRole("button", { name: "Review recheck request" }).click();
   await expect(page.getByRole("dialog")).toContainText("does not perform a destructive action");
   await page.getByRole("button", { name: "Request recheck" }).click();
-  await expect(page.getByRole("status")).toContainText("RECHECK-1");
+  await expect(page.getByRole("status").filter({ hasText: "RECHECK-1" })).toBeVisible();
 });
 
 
@@ -233,7 +233,7 @@ test("blueprint author drafts from inventory and approver publishes", async ({ p
   await page.getByLabel("Evidence for files-mcp/list_files").fill("Read the server source; it only lists files.");
   await page.getByRole("listitem").filter({ hasText: "files-mcp/list_files" })
     .getByRole("button", { name: "Attest read-only" }).click();
-  await expect(page.getByRole("status")).toContainText("Attested files-mcp/list_files as READ");
+  await expect(page.getByRole("status").filter({ hasText: "Attested files-mcp/list_files as READ" })).toBeVisible();
   await page.goto("/blueprints/BP-1");
   await expect(page.getByText("files-mcp/read_file")).toBeVisible();
   await expect(page.getByText('{"path":{"pattern":"/srv/.*"}}')).toBeVisible();
@@ -241,7 +241,7 @@ test("blueprint author drafts from inventory and approver publishes", async ({ p
   await page.getByRole("button", { name: "Approve and publish" }).click();
   await expect(page.getByRole("dialog")).toContainText("deprecates the previous published version");
   await page.getByRole("dialog").getByRole("button", { name: "Approve and publish" }).click();
-  await expect(page.getByRole("status")).toContainText("Approve and publish recorded");
+  await expect(page.getByRole("status").filter({ hasText: "Approve and publish recorded" })).toBeVisible();
 });
 
 test("agent admin registers an agent and its owner accepts ownership", async ({ page }) => {
@@ -264,7 +264,7 @@ test("agent admin registers an agent and its owner accepts ownership", async ({ 
   await expect(page.getByText("Agent principal is PENDING")).toBeVisible();
   await expectAccessible(page);
   await page.getByRole("button", { name: "Accept ownership" }).click();
-  await expect(page.getByRole("status")).toContainText("You now own this agent");
+  await expect(page.getByRole("status").filter({ hasText: "You now own this agent" })).toBeVisible();
 });
 
 test("agent owner delegates tools, issues a credential and approves one call", async ({ page }) => {
@@ -277,10 +277,11 @@ test("agent owner delegates tools, issues a credential and approves one call", a
   await page.getByLabel("files-mcp/read_file").check();
   await page.getByLabel(/files-mcp\/delete_record/).check();
   await page.getByRole("button", { name: "Grant delegation" }).click();
-  await expect(page.getByRole("status")).toContainText("Delegation granted");
+  await expect(page.getByRole("status").filter({ hasText: "Delegation granted" })).toBeVisible();
   await page.getByRole("button", { name: "Issue credential" }).click();
   await expect(page.getByLabel("Credential")).toHaveValue("agent-token-value");
+  await expect(page.getByRole("status").filter({ hasText: "Credential issued" })).toBeVisible(); // until then, other actions are ignored
   await expect(page.getByText("files-mcp/delete_record", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Approve this call" }).click();
-  await expect(page.getByRole("status")).toContainText("Call approved");
+  await expect(page.getByRole("status").filter({ hasText: "Call approved" })).toBeVisible();
 });

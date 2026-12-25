@@ -182,7 +182,7 @@ test("a second analyst confirms a link and the linked person disputes it", async
   await expect(page.getByRole("button", { name: "Confirm" })).toHaveCount(0);
   await page.getByLabel("Reason").fill("That is not my account");
   await page.getByRole("button", { name: "Dispute" }).click();
-  await expect(page.getByRole("status")).toContainText("Dispute: recorded.");
+  await expect(page.getByRole("status").filter({ hasText: "Dispute: recorded." })).toBeVisible();
   await expectAccessible(page);
   await page.goto("/risk");
   await expect(page.getByRole("heading", { name: "Your role does not include this workspace" })).toBeVisible();
@@ -228,7 +228,7 @@ test("agent reviewer approves the owner, then rejects the delegation", async ({ 
   await page.getByRole("button", { name: "Approve" }).click();
   await expect(page.getByRole("dialog")).toContainText("changes nothing else");
   await page.getByRole("button", { name: "Record approval" }).click();
-  await expect(page.getByRole("status")).toContainText("Your decision is recorded.");
+  await expect(page.getByRole("status").filter({ hasText: "Your decision is recorded." })).toBeVisible();
 
   await page.goto("/certifications");
   await page.getByRole("row").filter({ hasText: "Agent Delegation" }).getByRole("link", { name: "Open item" }).click();

@@ -8,6 +8,9 @@ export const e2eAuthSecret = "iam-governance-browser-tests-only-secret-change-th
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
+  // The dev server compiles each page on its first visit, which takes longer than the default 5 s on a slow machine.
+  timeout: 60_000,
+  expect: { timeout: 20_000 },
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
   reporter: "list",
