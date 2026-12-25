@@ -77,6 +77,30 @@ def _require_any(claims: dict, names: tuple[str, ...], label: str):
         raise HTTPException(status_code=403, detail=f"{label} group membership required")
 
 
+@router.get("/runtime-identities")
+def list_runtime_identities(account_id: str = Query(pattern=r"^\d{12}$"), claims: dict = Depends(current_reviewer)):
+    """For agent admins: each MCP server and what is declared for it. Like declaring, never says if the ARN resolved."""
+    _require_any(claims, ("AGENT_ADMIN_GROUP",), "Agent admin")
+    require_account_scope(claims, account_id)
+    scopes = auth.identity_summary(claims)["account_scopes"]
+    with db.get_connection() as conn:
+        servers = runtime_identity.declared_servers(conn, account_id)
+    result = []
+    for server in servers:
+        claim, declaration = server["declaration"], None
+        if claim:
+            withheld = adapters.hidden({"type": claim["target_type"], "label": claim["target_ref"]}, scopes)
+            declaration = {
+                # Say that something is declared, so it is not replaced by accident, but not where it points.
+                "withheld": withheld, **{key: None if withheld else claim[key] for key in (
+                    "target_type", "target_ref", "reason")},
+                "declared_by": claim["declared_by"], "declared_at": claim["declared_at"],
+                "server_moved": server["urls"] != {claim["pinned_server_url"]}}
+        result.append({"server_asset_id": server["server_asset_id"], "name": server["name"],
+                       "urls": sorted(filter(None, server["urls"])), "declaration": declaration})
+    return {"servers": result}
+
+
 @router.post("/runtime-identities", status_code=201)
 def declare_runtime_identity(request: RuntimeIdentityRequest, claims: dict = Depends(current_reviewer)):
     _require_any(claims, ("AGENT_ADMIN_GROUP",), "Agent admin")

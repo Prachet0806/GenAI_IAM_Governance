@@ -78,7 +78,8 @@ def access_path(reader, item: dict, scopes: list[str]) -> dict:
     """The agent's paths in these accounts, limited to the item's delegation, and one hash over them."""
     exposure = paths.agent_exposure(reader, item["account_id"], item["principal_id"], scopes,
                                     delegation_id=item["delegation_id"])
-    owner = adapters.accountable_owner(reader, agents.load(reader.conn, item["account_id"], item["principal_id"]))
+    owner = adapters.accountable_owner(
+        reader, adapters.principal_row(reader, item["account_id"], item["principal_id"]))
     exposure["path_sha256"] = sha256([
         owner["evidence_sha256"], owner["claim_status"], owner["status_reason"], exposure["truncated"],
         sorted(path["path_sha256"] for path in exposure["paths"])])
@@ -156,11 +157,11 @@ def _open_targets(conn, account_id: str) -> set:
 
 def plan_batch(reader, account_id: str) -> tuple[list[dict], bool]:
     """Items for every owned agent and live delegation that has none open, and whether more remain."""
-    # shortcut: about 8 queries per item, so 5 s for a full batch; read the paths in bulk if batches grow.
     principals = [principal for principal in agents.list_principals(reader.conn, None, account_id=account_id)
                   if principal["status"] != "DECOMMISSIONED" and principal["owner_sub"]]
     adapters.preload(reader, account_id, principals)
     adapters.preload_blueprints(reader, account_id)
+    adapters.preload_delegated(reader, account_id)
     targets = [(principal["principal_id"], delegation_id) for principal in principals for delegation_id in (
         None, *(grant["delegation_id"] for grant in adapters.live_delegations(reader, principal)))]
     already = _open_targets(reader.conn, account_id)

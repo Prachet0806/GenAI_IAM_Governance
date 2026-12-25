@@ -3,7 +3,7 @@ import { encode } from "next-auth/jwt";
 import AxeBuilder from "@axe-core/playwright";
 import { e2eAuthSecret } from "../playwright.config";
 
-const baseURL = "http://127.0.0.1:3100";
+const baseURL = "http://localhost:3100";
 const roleGroups: Record<string, string[]> = {
   reviewer: ["reviewer"],
   campaign_admin: ["campaign_admin"],

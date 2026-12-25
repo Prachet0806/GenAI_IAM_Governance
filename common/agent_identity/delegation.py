@@ -32,7 +32,7 @@ class CredentialRejected(ValueError):
 
 
 class SigningKeyMissing(RuntimeError):
-    """AGENT_CREDENTIAL_SIGNING_KEY is not configured."""
+    """AGENT_CREDENTIAL_SIGNING_KEY is not configured, or a configured key is too short."""
 
 
 def _now() -> datetime:
@@ -51,12 +51,28 @@ def parse_time(value: str) -> datetime:
     return moment.astimezone(timezone.utc)
 
 
-def _signing_key() -> bytes:
-    # shortcut: one static key without rotation, add a key id and a second key when rotating.
-    key = os.getenv("AGENT_CREDENTIAL_SIGNING_KEY", "").encode()
-    if len(key) < 32:
+def _keys() -> list[bytes]:
+    """The key that signs, then the one that is only accepted while keys are being rotated, if set."""
+    keys = [os.getenv("AGENT_CREDENTIAL_SIGNING_KEY", "").encode()]
+    if other := os.getenv("AGENT_CREDENTIAL_SECONDARY_KEY", "").encode():
+        keys.append(other)
+    if min(map(len, keys)) < 32:
         raise SigningKeyMissing("Agent credential signing key is not configured (32+ bytes)")
-    return key
+    return keys
+
+
+def _decode(token: str) -> dict:
+    import jwt
+
+    for key in _keys():
+        try:
+            return jwt.decode(token, key, algorithms=["HS256"], audience=AUDIENCE, issuer=ISSUER,
+                              options={"require": ["exp", "iat", "jti", "sub", "aud", "iss"]})
+        except jwt.InvalidSignatureError:
+            continue  # perhaps signed with the other key
+        except jwt.PyJWTError:
+            break
+    raise CredentialRejected("Invalid agent credential")
 
 
 def _event(cur, account_id, delegation_id, event, actor_sub, jti=None, reason=None):
@@ -189,7 +205,7 @@ def issue_credential(conn, account_id: str, delegation_id: str, actor_sub: str,
     """Mint a token for the agent runtime; the token itself is returned once and never stored."""
     import jwt
 
-    key = _signing_key()
+    key = _keys()[0]
     delegation = load(conn, account_id, delegation_id)
     if delegation is None:
         raise ValueError("Delegation not found")
@@ -235,13 +251,7 @@ def revoke_credential(conn, account_id: str, jti: str, actor_sub: str, *, is_adm
 
 def verify_credential(conn, token: str) -> dict:
     """Identity behind a token: valid signature and expiry, issued here, not revoked."""
-    import jwt
-
-    try:
-        claims = jwt.decode(token, _signing_key(), algorithms=["HS256"], audience=AUDIENCE, issuer=ISSUER,
-                            options={"require": ["exp", "iat", "jti", "sub", "aud", "iss"]})
-    except jwt.PyJWTError:
-        raise CredentialRejected("Invalid agent credential") from None
+    claims = _decode(token)
     cur = conn.cursor()
     db.execute(cur, """SELECT delegation_id,principal_id,account_id,expires_at,revoked_at
         FROM agent_credentials WHERE jti=?""", (str(claims["jti"]),))

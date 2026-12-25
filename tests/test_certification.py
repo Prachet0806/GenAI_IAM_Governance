@@ -117,6 +117,33 @@ def test_a_batch_larger_than_the_cap_continues_with_the_next_one(world, api, mon
     assert [(b["items"], b["more_to_certify"]) for b in (first, second)] == [(1, True), (1, False)]
 
 
+def test_a_batch_reads_in_bulk_what_single_items_would(world, monkeypatch):  # noqa: F811
+    execute, count = db.execute, []
+
+    def plan(bulk=True):
+        count.clear()
+        with monkeypatch.context() as patch:
+            for name in () if bulk else ("preload", "preload_blueprints", "preload_delegated"):
+                patch.setattr(adapters, name, lambda *_: None)
+            patch.setattr(db, "execute", lambda *args: count.append(1) or execute(*args))
+            with adapters.read_snapshot() as reader:
+                return certification.plan_batch(reader, ACCOUNT)
+
+    assert plan() == plan(bulk=False)
+    plan()
+    before = len(count)
+    _second_agent()
+    assert len(plan()[0]) == 4 and len(count) == before  # more agents, the same number of queries
+    unchanged = plan()
+    assert unchanged == plan(bulk=False)
+    with db.get_connection() as conn:  # a disputed tool, and a delegation of a version no longer published
+        tool = _pins(conn)["files-mcp/read_file"]["asset_id"]
+        bp.attest_tool(conn, ACCOUNT, tool, "READ", "Looked again", "dana", disputed=True, override_reason="It writes")
+        bp.revoke(conn, ACCOUNT, world["blueprint"], 1, "sec", "Incident")
+    changed = plan()
+    assert changed == plan(bulk=False) and changed != unchanged
+
+
 def test_approval_needs_the_declaration_acknowledged_and_changes_nothing(world, api):  # noqa: F811
     item_id = _created(api)
     shown = api("GET", f"{URL}/{item_id}", RITA).json()

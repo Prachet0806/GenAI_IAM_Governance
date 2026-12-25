@@ -2,7 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 const port = Number(process.env.E2E_PORT ?? 3100);
 const apiPort = port + 1;
-const baseURL = `http://127.0.0.1:${port}`;
+const baseURL = `http://localhost:${port}`; // Next.js turns 127.0.0.1 into this, and the sign-in cookies must match
 export const e2eAuthSecret = "iam-governance-browser-tests-only-secret-change-this-value";
 
 export default defineConfig({
@@ -17,7 +17,7 @@ export default defineConfig({
     url: baseURL,
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,
-    env: { AUTH_SECRET: e2eAuthSecret, AUTH_OIDC_ISSUER: "", AUTH_CLIENT_ID: "", AUTH_CLIENT_SECRET: "", IAM_API_BASE_URL: `http://127.0.0.1:${apiPort}`, FRONTEND_ORIGIN: baseURL },
+    env: { AUTH_SECRET: e2eAuthSecret, AUTH_OIDC_ISSUER: `http://127.0.0.1:${apiPort}/demo-sign-in`, AUTH_CLIENT_ID: "demo", AUTH_CLIENT_SECRET: "demo", AUTH_URL: baseURL, IAM_API_BASE_URL: `http://127.0.0.1:${apiPort}`, FRONTEND_ORIGIN: baseURL },
   }, {
     // The real API on demo data; only governance.spec.ts reaches it, the other tests answer their own requests.
     command: `"${process.env.PYTHON ?? "python"}" -m tests.governance_demo ${apiPort}`,

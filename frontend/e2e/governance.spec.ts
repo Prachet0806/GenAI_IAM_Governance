@@ -8,10 +8,11 @@ import { e2eAuthSecret } from "../playwright.config";
 test.describe.configure({ mode: "serial", retries: 0 });
 
 const account = "111111111111";
+const messyAccount = "222222222222"; // one finding of every type
 
-async function signIn(page: Page, baseURL: string | undefined, sub: string, groups = "staff") {
+async function signIn(page: Page, baseURL: string | undefined, sub: string, groups = "staff", scope = account) {
   const token = await encode({
-    token: { sub, name: sub, email: `${sub}@example.test`, backendAccessToken: `${sub}|${groups}|${account}`, backendAccessTokenExpiresAt: Date.now() + 3_600_000 },
+    token: { sub, name: sub, email: `${sub}@example.test`, backendAccessToken: `${sub}|${groups}|${scope}`, backendAccessTokenExpiresAt: Date.now() + 3_600_000 },
     secret: e2eAuthSecret, salt: "authjs.session-token",
   });
   await page.context().addCookies([{ name: "authjs.session-token", value: token, url: baseURL! }]);
@@ -31,6 +32,60 @@ async function trace(page: Page, template: string, subject: string) {
 }
 
 const steps = (page: Page, summary: RegExp | string) => page.locator(".access-path").filter({ hasText: summary }).first();
+
+test("a person signs in through the identity provider and out again", async ({ page }) => {
+  await page.goto("/login");
+  await page.getByRole("button", { name: "Continue with your organization" }).click();
+  await expect(page.getByRole("heading", { name: "Demo sign-in" })).toBeVisible();
+  await expectAccessible(page);
+  await page.getByRole("link", { name: "bea" }).click();
+  await expect(page).toHaveURL(/\/access-paths$/);
+  await page.goto("/risk");
+  await page.getByLabel("AWS account").selectOption(messyAccount);
+  await expect(page.getByText("21 findings match.")).toBeVisible();
+  await page.locator(".profile-menu > summary").click();
+  await page.getByRole("button", { name: /sign out/i }).click();
+  await expect(page.getByRole("button", { name: "Continue with your organization" })).toBeVisible();
+});
+
+test("analyst opens a finding of every type down to its source rows", async ({ page, baseURL }) => {
+  await signIn(page, baseURL, "bea", "analysts", messyAccount);
+  await page.goto("/risk");
+  await expect(page.getByText("21 findings match.")).toBeVisible();
+  const titles = [
+    "Grant assessed as high or critical risk", "Role trust policy assessed as high or critical risk", "Grant whose risk could not be assessed", "Published evidence is stale or invalidated",
+    "Tool has no valid human attestation of its current contract", "Tool classification is disputed", "Published Blueprint does not match the current inventory", "Delegation expires within 7 days", "Delegation is active but the gateway would refuse it", "Agent owner no longer matches the inventory or the delegation",
+    "MCP server is declared to use a high-severity AWS identity", "MCP server has no usable declared runtime identity", "One gateway credential is used for several MCP servers", "Owner of a delegated agent has no confirmed identity link in scope", "Owner's identity link was revoked while delegations are live", "Owner's linked Identity Center account is disabled",
+  ];
+  for (const title of titles) {
+    const finding = page.locator(".access-path").filter({ has: page.locator("summary").getByText(title, { exact: true }) }).first();
+    await finding.locator("summary").first().click();
+    // A header and at least one row naming where the evidence is.
+    expect(await finding.getByRole("region", { name: "Source rows" }).getByRole("row").count(), title).toBeGreaterThan(1);
+  }
+  await expectAccessible(page);
+});
+
+test("agent admin declares the identity a server uses", async ({ page, baseURL }) => {
+  await signIn(page, baseURL, "adam", "agent-admins", messyAccount);
+  await page.goto("/server-identities");
+  await expect(page.getByRole("heading", { name: "Server identities" })).toBeVisible();
+  const server = (name: string) => page.locator("li.panel").filter({ has: page.getByRole("heading", { name }) });
+  await expect(server("billing-mcp")).toContainText("arn:aws:iam::222222222222:role/billing-mcp");
+  const notes = server("notes-mcp");
+  await expect(notes).toContainText("Nothing is declared.");
+  await expectAccessible(page);
+  await notes.getByLabel("The server signs in as").selectOption("IAM_USER");
+  await notes.getByLabel("User ARN").fill("arn:aws:iam::222222222222:role/notes");
+  await notes.getByLabel("How you know").fill("Deployment manifest");
+  await notes.getByRole("button", { name: "Declare identity" }).click();
+  await expect(notes.getByRole("alert")).toContainText("Target must be the ARN of one IAM_USER");
+  await notes.getByLabel("The server signs in as").selectOption("IAM_ROLE");
+  await notes.getByRole("button", { name: "Declare identity" }).click();
+  await expect(notes.getByRole("status")).toContainText("Declared.");
+  await expect(notes).toContainText("adam");
+  await expect(notes.getByRole("button", { name: "Replace declaration" })).toBeVisible();
+});
 
 test("analyst traces what an agent could reach, with and without a trusting role", async ({ page, baseURL }) => {
   await signIn(page, baseURL, "bea", "analysts");

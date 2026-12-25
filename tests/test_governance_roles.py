@@ -33,6 +33,7 @@ _EXPORTER = {"campaign_admin": 200, "auditor": 200}
 _LINK = {"analyst": 200, "auditor": 403}
 # endpoint: (status by role, status for every other role, status for the same allowed roles in another account)
 TABLE = {
+    "GET /governance/runtime-identities": ({"agent_admin": 200}, 403, 403),
     "POST /governance/runtime-identities": ({"agent_admin": 201}, 403, 403),
     "GET /governance/paths": (_READER, 403, 404),
     "GET /governance/findings": (_READER, 403, 403),
@@ -102,12 +103,12 @@ def scene(world, api, monkeypatch, tmp_path):  # noqa: F811
                     "reason": "HR record"}
         elif path.endswith("/identity-links"):
             _link(user, "IAM_USER")
-        elif path.endswith("/runtime-identities"):
+        elif path.endswith("/runtime-identities") and method == "POST":
             body = {"account_id": ACCOUNT, "server_asset_id": world["p"]["files-mcp"]["asset_id"],
                     "target_type": "IAM_ROLE", "target_ref": _arn(), "reason": "Manifest"}
         elif path.endswith("/paths"):
             query = f"?template=E1&subject={world['principal']}"
-        elif path.endswith(("/findings", "/freshness", "/activity")):
+        elif path.endswith(("/findings", "/freshness", "/activity", "/runtime-identities")):
             query = f"?account_id={ACCOUNT}"
         elif "{finding_key}" in path:
             found = api("GET", f"/governance/findings?account_id={ACCOUNT}", auditor).json()["findings"][0]
@@ -200,6 +201,23 @@ def test_analysts_read_agents_only_while_the_feature_is_on(world, api, monkeypat
     owner = (*ROLES["owner"], ACCOUNT)
     hidden = api("GET", f"/agents/{world['principal']}/runtime-summary", owner)
     assert (hidden.status_code, hidden.json()) == (404, api("GET", "/no-such-route").json())
+
+
+def test_agent_admins_see_what_is_declared_but_not_whether_it_resolved(world, api):  # noqa: F811
+    def listed():
+        [server] = api("GET", f"/governance/runtime-identities?account_id={ACCOUNT}",
+                       (*ROLES["agent_admin"], ACCOUNT)).json()["servers"]
+        assert (server["name"], server["urls"]) == ("files-mcp", ["https://files"])
+        return server["declaration"]
+
+    first = listed()
+    assert {key: first[key] for key in ("target_type", "target_ref", "declared_by", "withheld", "server_moved")} == {
+        "target_type": "IAM_ROLE", "target_ref": _arn(), "declared_by": "adam", "withheld": False, "server_moved": False}
+    _declare(world["p"], _arn("no-such-role"))
+    assert listed().keys() == first.keys() and "no-such-role" in listed()["target_ref"]  # nothing says it is unknown
+    _declare(world["p"], _arn(account=OTHER))
+    hidden = listed()
+    assert (hidden["withheld"], hidden["target_type"], hidden["target_ref"], hidden["reason"]) == (True, None, None, None)
 
 
 # --- agent owner summary (13.1) ---

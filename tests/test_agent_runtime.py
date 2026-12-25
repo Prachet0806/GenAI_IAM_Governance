@@ -72,6 +72,35 @@ def upstream(monkeypatch):
     return calls
 
 
+def test_signing_key_rotation(database, monkeypatch):
+    def keys(signing, secondary=""):
+        monkeypatch.setenv("AGENT_CREDENTIAL_SIGNING_KEY", signing)
+        monkeypatch.setenv("AGENT_CREDENTIAL_SECONDARY_KEY", secondary)
+
+    def accepted(issued):
+        try:
+            return delegations.verify_credential(conn, issued["token"])["jti"] == issued["jti"]
+        except delegations.CredentialRejected:
+            return False
+
+    new = "n" * 40
+    with db.get_connection() as conn:
+        p, blueprint, principal = _world(conn)
+        grant = delegations.grant(conn, ACCOUNT, principal, blueprint, _tool_ids(p), _soon(), "alice")
+        keys(KEY)
+        before = delegations.issue_credential(conn, ACCOUNT, grant, "alice")
+        keys(KEY, new)  # every instance accepts the new key before any signs with it
+        assert accepted(delegations.issue_credential(conn, ACCOUNT, grant, "alice"))
+        keys(new, KEY)
+        after = delegations.issue_credential(conn, ACCOUNT, grant, "alice")
+        assert accepted(before) and accepted(after)
+        keys(new)
+        assert accepted(after) and not accepted(before)
+        keys(new, "short")
+        with pytest.raises(delegations.SigningKeyMissing):
+            delegations.verify_credential(conn, after["token"])
+
+
 def test_only_the_owner_delegates_blueprint_tools_and_credentials_revoke(database, monkeypatch):
     with db.get_connection() as conn:
         p, blueprint, principal = _world(conn)

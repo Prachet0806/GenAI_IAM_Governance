@@ -24,6 +24,7 @@ const governanceNav = [
   { href: "/certifications", label: "Certification", icon: "☑", permissions: ["certifications:read", "certifications:read_assigned"] },
   { href: "/risk", label: "Risk center", icon: "△", permissions: ["governance_findings:read"] },
   { href: "/identity-links", label: "Identity explorer", icon: "≈", permissions: [] },
+  { href: "/server-identities", label: "Server identities", icon: "⚿", permissions: ["runtime_identities:declare"] },
   { href: "/freshness", label: "Evidence freshness", icon: "◷", permissions: ["governance_findings:read"] },
 ];
 

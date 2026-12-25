@@ -280,6 +280,7 @@ def test_delegation_status_agrees_with_the_policy_decision_point(world, monkeypa
         bulk = adapters.Reader(conn, now)
         adapters.preload(bulk, ACCOUNT, [principal])
         adapters.preload_blueprints(bulk, ACCOUNT)
+        adapters.preload_delegated(bulk, ACCOUNT)
         assert adapters.delegation_status(bulk, principal, grant) == found
         monkeypatch.setattr(delegations, "_now", lambda: now)
         problems = pdp._authority(conn, world["ident"])[3]

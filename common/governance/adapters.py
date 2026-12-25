@@ -88,6 +88,7 @@ def preload(reader: Reader, account_id: str, principals: list[dict]):
         grants.setdefault(grant["principal_id"], []).append(grant)
     for principal in principals:
         key, asset_id = principal["principal_id"], principal["agent_asset_id"]
+        reader.put(("principal", key), principal)
         reader.put(("agent", key), [(names[asset_id],)] if asset_id in names else [])
         reader.put(("listed", key), listed.get(asset_id))
         reader.put(("acceptances", key), acceptances.get(key, []))
@@ -99,9 +100,33 @@ def preload_blueprints(reader: Reader, account_id: str):
         reader.put(("blueprint", blueprint_id), state)
 
 
+def preload_delegated(reader: Reader, account_id: str):
+    """What every live delegation needs: Blueprint contents, and the tools each server provides."""
+    for blueprint_id, version, content in reader.rows("""SELECT blueprint_id,version,content FROM blueprint_versions
+            WHERE account_id=? AND status='PUBLISHED'""", (account_id,)):
+        reader.put(("content", blueprint_id, version), json.loads(content))
+    provided: dict[str, list] = {}
+    for row in _provided_rows(reader, account_id):
+        provided.setdefault(row[1], []).append(row)
+    disputes = {key for key, review in blueprints.latest_attestations(reader.conn, account_id).items()
+                if review["disposition"] == "DISPUTED"}
+    reader.put(("provided", account_id), (provided, disputes))
+
+
 def preload_links(reader: Reader, issuer: str, subs: set[str]):
     for sub, links in identity_links.for_people(reader.conn, issuer, sorted(subs)).items():
         reader.put(("links", issuer, sub), links)
+
+
+def principal_row(reader: Reader, account_id: str, principal_id: str) -> dict | None:
+    return reader.once(("principal", principal_id), lambda: agents.load(reader.conn, account_id, principal_id))
+
+
+def blueprint_content(reader: Reader, grant: dict) -> dict:
+    """The Blueprint version a delegation names."""
+    key = (grant["blueprint_id"], grant["blueprint_version"])
+    return reader.once(("content", *key), lambda: blueprints.load_version(
+        reader.conn, grant["account_id"], *key)["content"])
 
 
 def _listed(reader: Reader, principal: dict) -> dict | None:
@@ -174,20 +199,30 @@ def delegated(reader: Reader, principal: dict, grant: dict, status, tool: dict, 
 
 # --- AI inventory ---
 
-def providers(reader: Reader, account_id: str, server_ids: list[str], tool_ids: list[str]) -> dict[str, list[dict]]:
-    """PROVIDES_TOOL hops by tool, only from servers the delegated Blueprint pins."""
-    if not server_ids or not tool_ids:
-        return {}
-    current = inventory.CURRENT
-    rows = reader.rows(f"""SELECT r.from_asset_id,r.to_asset_id,sv.external_id,sv.content_sha256,
+def _provided_rows(reader: Reader, account_id: str, where: str = "", params=()) -> list:
+    """Sightings of tools at servers, newest first."""
+    return reader.rows(f"""SELECT r.from_asset_id,r.to_asset_id,sv.external_id,sv.content_sha256,
             tl.external_id,tl.content_sha256,o.observation_id,o.observed_at,o.observation_sha256
         FROM ai_asset_relationships r
         JOIN ai_assets sv ON sv.observation_id=r.observation_id AND sv.asset_id=r.from_asset_id
         JOIN ai_assets tl ON tl.observation_id=r.observation_id AND tl.asset_id=r.to_asset_id
-        {current.format(t='r')} AND r.relation='PROVIDES_TOOL'
-        AND r.from_asset_id IN ({_marks(server_ids)}) AND r.to_asset_id IN ({_marks(tool_ids)})
-        ORDER BY o.observed_at DESC,o.observation_id""", [account_id, *server_ids, *tool_ids])
-    disputes = _disputed_tools(reader, account_id, {(row[1], row[5]) for row in rows})
+        {inventory.CURRENT.format(t='r')} AND r.relation='PROVIDES_TOOL' {where}
+        ORDER BY o.observed_at DESC,o.observation_id""", [account_id, *params])
+
+
+def providers(reader: Reader, account_id: str, server_ids: list[str], tool_ids: list[str]) -> dict[str, list[dict]]:
+    """PROVIDES_TOOL hops by tool, only from servers the delegated Blueprint pins."""
+    if not server_ids or not tool_ids:
+        return {}
+    loaded = reader.once(("provided", account_id), lambda: None)
+    if loaded:
+        by_tool, disputes = loaded
+        rows = [row for tool_id in tool_ids for row in by_tool.get(tool_id, []) if row[0] in server_ids]
+    else:
+        rows = _provided_rows(
+            reader, account_id, f"AND r.from_asset_id IN ({_marks(server_ids)}) AND r.to_asset_id IN ({_marks(tool_ids)})",
+            [*server_ids, *tool_ids])
+        disputes = _disputed_tools(reader, account_id, {(row[1], row[5]) for row in rows})
     result: dict[str, list[dict]] = {}
     seen = set()
     for server_id, tool_id, server, server_sha, tool, tool_sha, observation, observed_at, digest in rows:

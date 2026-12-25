@@ -585,7 +585,7 @@ Rules settled while building UG5:
 - The queue shows IAM reviews assigned to the reviewer by name. Unassigned ones stay in the existing review queue.
 - Agent items go into the evidence bundle of an account export, not a campaign export, and the CSV and JSON keep their format. No access path is exported.
 - An activity response groups events by source and pages one source at a time. `audit_logs` has no account column, so only rows about a campaign or review appear, without message or details.
-- On the D13 data set, measured once on 2026-12-23: a decision takes about 0.3 s, a 200-row queue 0.2 s, activity 0.1 s and a full 200-item batch about 5.4 s. No target is set.
+- On the D13 data set, measured once on 2026-12-25: a decision takes about 0.2 s, a 200-row queue 0.2 s, activity 0.1 s and a full 200-item batch about 2.6 s. No target is set.
 
 ## 13. Authorization
 
@@ -635,14 +635,14 @@ Rules settled while building UG6:
 - **Analysts can read agents** while the feature is on, so they can choose one to trace. They cannot change one.
 - **People act on links to themselves whatever their account scope**, because the link is about them.
 - **A signed-in person without a role lands on their own identity links** instead of access denied, while the feature is on.
-- **Declaring a runtime identity has no screen.** It is not in the list in section 14; agent admins use the API, and the frontend proxy does not forward it.
+- **Agent admins declare server identities on their own screen**, added on 2026-12-25. It lists what is declared and never says whether the ARN resolved. A declaration that points outside the admin's accounts is shown as existing, without its target, so nobody replaces it by accident.
 - **Browser tests use the real API on demo data** (`tests/governance_demo.py`), not mocked replies. Only token validation, AWS and the MCP server are stand-ins.
 
 ## 14. API and interface
 
 | Method and path | Milestone |
 |---|---|
-| `POST /governance/runtime-identities` | UG1 |
+| `POST /governance/runtime-identities`, `GET …` | UG1, UG6 |
 | `GET /governance/paths?template=&subject=` | UG1 |
 | `GET /governance/identity-links`, `POST …`, `POST …/self`, `POST …/{id}/{confirm,revoke,dispute,resolve}` | UG2 |
 | `GET /governance/findings`, `GET …/{key}`, `POST …/{key}/acknowledge` | UG4 |
@@ -798,7 +798,7 @@ Tests
 
 **Gate G4**
 - [x] X1–X8 and the tests above pass. Run locally on 2026-12-23 on SQLite, Postgres 17 and Floci 2.5.0; CI passed on `d77d80f`.
-- [ ] A person traces one finding of each type to its source rows. A test does this for all 16 types; a person has not.
+- [ ] A person traces one finding of each type to its source rows. Tests do this for all 16 types, in Python and in the browser; a person has not. `python -m tests.governance_demo` has one of each in account 222222222222.
 
 ### UG5: certification and activity
 

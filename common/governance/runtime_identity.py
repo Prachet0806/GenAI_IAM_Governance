@@ -53,6 +53,24 @@ def active_claim(conn, account_id: str, edge_type: str, server_asset_id: str) ->
     return dict(zip(_FIELDS, row)) if row else None
 
 
+def declared_servers(conn, account_id: str) -> list[dict]:
+    """Every MCP server in the current inventory, with its addresses and its active upstream declaration."""
+    cur = conn.cursor()
+    db.execute(cur, f"""SELECT a.asset_id,a.external_id,a.attributes FROM ai_assets a
+        {inventory.CURRENT.format(t='a')} AND a.kind='MCP_SERVER' ORDER BY a.external_id,a.asset_id""", (account_id,))
+    servers: dict[str, dict] = {}
+    for asset_id, name, attributes in cur.fetchall():
+        server = servers.setdefault(asset_id, {
+            "server_asset_id": asset_id, "name": name, "urls": set(), "declaration": None})
+        server["urls"].add(json.loads(attributes).get("url"))
+    db.execute(cur, f"""SELECT {','.join(_FIELDS)} FROM governance_runtime_identity_claims
+        WHERE account_id=? AND edge_type=? AND superseded_at IS NULL""", (account_id, EDGE_TYPES[0]))
+    for claim in (dict(zip(_FIELDS, row)) for row in cur.fetchall()):
+        if claim["server_asset_id"] in servers:
+            servers[claim["server_asset_id"]]["declaration"] = claim
+    return list(servers.values())
+
+
 def exclusive(conn, key: str):
     """Serialize writers of one key until the transaction ends."""
     if not db._is_sqlite_now():

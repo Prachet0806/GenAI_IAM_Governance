@@ -4705,6 +4705,48 @@
       }
     },
     "/governance/runtime-identities": {
+      "get": {
+        "description": "For agent admins: each MCP server and what is declared for it. Like declaring, never says if the ARN resolved.",
+        "operationId": "list_runtime_identities_governance_runtime_identities_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "pattern": "^\\d{12}$",
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Runtime Identities"
+      },
       "post": {
         "operationId": "declare_runtime_identity_governance_runtime_identities_post",
         "requestBody": {

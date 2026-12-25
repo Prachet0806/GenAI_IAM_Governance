@@ -1097,7 +1097,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * List Runtime Identities
+         * @description For agent admins: each MCP server and what is declared for it. Like declaring, never says if the ARN resolved.
+         */
+        get: operations["list_runtime_identities_governance_runtime_identities_get"];
         put?: never;
         /** Declare Runtime Identity */
         post: operations["declare_runtime_identity_governance_runtime_identities_post"];
@@ -4140,6 +4144,37 @@ export interface operations {
             query: {
                 template: "E1" | "E1_TRUST" | "T2";
                 subject: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_runtime_identities_governance_runtime_identities_get: {
+        parameters: {
+            query: {
+                account_id: string;
             };
             header?: never;
             path?: never;

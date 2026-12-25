@@ -8,9 +8,7 @@ T2: what a person holds. It is never joined to an agent's paths.
 import heapq
 from itertools import islice
 
-from common.agent_identity import registry as agents
 from common.ai_assets.models import sha256
-from common.blueprints import registry as blueprints
 from common.governance import adapters, claims
 from common.policy_assessment import SEVERITY_ORDER
 
@@ -81,7 +79,8 @@ def agent_exposure(reader: adapters.Reader, account_id: str, principal_id: str, 
     With trust, each path takes one more step: into a role that trusts the configured identity.
     With a delegation, only the paths through that one.
     """
-    principal = agents.load(reader.conn, account_id, principal_id) if adapters.in_scope(account_id, scopes) else None
+    principal = adapters.principal_row(reader, account_id, principal_id) if adapters.in_scope(
+        account_id, scopes) else None
     if principal is None:
         return None
     owner = adapters.accountable_owner(reader, principal)
@@ -90,8 +89,7 @@ def agent_exposure(reader: adapters.Reader, account_id: str, principal_id: str, 
     found = _Paths("DECLARED_EXPOSURE")
     found.truncated = len(grants) > adapters.MAX_CANDIDATES
     for grant in grants[:adapters.MAX_CANDIDATES]:
-        content = blueprints.load_version(
-            reader.conn, account_id, grant["blueprint_id"], grant["blueprint_version"])["content"]
+        content = adapters.blueprint_content(reader, grant)
         modes = {tool["asset_id"]: tool["mode"] for tool in content["tools"]}
         status = adapters.delegation_status(reader, principal, grant)
         provided = adapters.providers(
@@ -132,8 +130,7 @@ def owner_summary(reader: adapters.Reader, account_id: str, principal: dict, sco
     exposure = agent_exposure(reader, account_id, principal["principal_id"], scopes)
     servers = {}
     for grant in adapters.live_delegations(reader, principal):
-        content = blueprints.load_version(
-            reader.conn, account_id, grant["blueprint_id"], grant["blueprint_version"])["content"]
+        content = adapters.blueprint_content(reader, grant)
         provided = adapters.providers(
             reader, account_id, [server["asset_id"] for server in content["mcp_servers"]], grant["tools"])
         servers.update({edge["from"]["ref"]: edge["from"] for edges in provided.values() for edge in edges})

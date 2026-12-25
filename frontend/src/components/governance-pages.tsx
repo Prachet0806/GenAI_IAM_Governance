@@ -379,6 +379,50 @@ export function IdentityExplorer() {
   </>;
 }
 
+// --- Server identities ---
+
+const TARGETS = [
+  { value: "IAM_ROLE", label: "IAM role", hint: "Role ARN" },
+  { value: "IAM_USER", label: "IAM user", hint: "User ARN" },
+  { value: "NON_AWS", label: "Something outside AWS", hint: "Short description" },
+];
+
+function ServerIdentity({ server, account }: { server: Row; account: string }) {
+  const { message, saving, run } = useAction();
+  const [type, setType] = useState("IAM_ROLE");
+  const [target, setTarget] = useState("");
+  const [reason, setReason] = useState("");
+  const declared = server.declaration as Row | null;
+  const urls = server.urls as string[];
+  const id = text(server.server_asset_id);
+  const hint = TARGETS.find((item) => item.value === type)!.hint;
+  return <li className="panel"><SectionTitle title={text(server.name)} detail={urls.join(", ") || "No address recorded"}/><div className="panel-body">
+    {!declared ? <p className="subhead">Nothing is declared. Paths through this server stop here.</p> : declared.withheld
+      ? <div className="notice warning">{text(declared.declared_by)} declared an identity on {displayDate(declared.declared_at)}, in an account you cannot see. Declaring again replaces it.</div>
+      : <dl className="evidence-list compact-evidence">{field("Declared identity", declared.target_ref, true)}{field("Kind", TARGETS.find((item) => item.value === declared.target_type)?.label)}{field("Declared by", `${text(declared.declared_by)}, ${displayDate(declared.declared_at)}`)}{field("Reason", declared.reason)}</dl>}
+    {Boolean(declared?.server_moved) && <div className="notice warning"><strong>The server&apos;s address changed after this was declared.</strong> The declaration is not used until someone declares it again.</div>}
+    {urls.length === 1 ? <form className="form-space" onSubmit={(event) => { event.preventDefault(); void run("governance/runtime-identities", { account_id: account, server_asset_id: id, target_type: type, target_ref: target.trim(), reason: reason.trim() }, "Declared.", () => { setTarget(""); setReason(""); }); }}>
+      <div className="form-grid"><div className="field"><label htmlFor={`type-${id}`}>The server signs in as</label><select id={`type-${id}`} className="select" value={type} onChange={(e) => setType(e.target.value)}>{TARGETS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select></div>
+        <div className="field"><label htmlFor={`target-${id}`}>{hint}</label><input id={`target-${id}`} className="input" value={target} maxLength={640} onChange={(e) => setTarget(e.target.value)}/></div></div>
+      <div className="field form-space"><label htmlFor={`why-${id}`}>How you know</label><input id={`why-${id}`} className="input" value={reason} maxLength={4000} onChange={(e) => setReason(e.target.value)}/></div>
+      <button className="button primary form-space" disabled={saving || !target.trim() || !reason.trim()}>{declared ? "Replace declaration" : "Declare identity"}</button></form>
+      : <p className="secondary">An identity can be declared only while the inventory shows exactly one address.</p>}
+    <ActionNotice message={message} pending={saving}/></div></li>;
+}
+
+export function ServerIdentities() {
+  const { account, setAccount, scopes, ready } = useAccount();
+  const list = useData<Row>("runtime-identities", `governance/runtime-identities?account_id=${account}`, ready);
+  const rows = rowsOf(list.data, "servers");
+  return <>
+    <Heading eyebrow="Configuration, not proof" heading="Server identities" subtitle="Declare which identity each MCP server is configured to use. Nothing checks that the server really uses it, or that the ARN exists."/>
+    <section className="panel"><div className="filters"><AccountField id="server-account" account={account} setAccount={setAccount} scopes={scopes}/></div><ErrorBox error={list.error}/>
+      {list.isLoading && <div className="loading" role="status">Loading servers…</div>}
+      {list.data && rows.length === 0 && <EmptyState title="No MCP servers in the inventory"/>}</section>
+    {rows.length > 0 && <div className="create-panel"><ul className="stack plain-list">{rows.map((server) => <ServerIdentity server={server} account={account} key={text(server.server_asset_id)}/>)}</ul></div>}
+  </>;
+}
+
 // --- Freshness ---
 
 export function FreshnessWorkspace() {
