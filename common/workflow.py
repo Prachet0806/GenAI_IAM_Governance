@@ -419,6 +419,14 @@ def change_campaign_field(conn, campaign_id: str, field: str, value: str, actor_
     )
     if cur.rowcount != 1:
         return "conflict"
+    if field == "due_at":
+        # Reviews copy the campaign deadline; one that was given its own date keeps it.
+        db.execute(
+            cur, """UPDATE access_reviews SET due_at=?
+                 WHERE campaign_id=? AND status='PENDING'
+                   AND (due_at=? OR (due_at IS NULL AND ? IS NULL))""",
+            (value, campaign_id, previous, previous),
+        )
     record_event(
         conn, campaign_id,
         "CAMPAIGN_OWNER_CHANGED" if field == "owner_sub" else "CAMPAIGN_DEADLINE_CHANGED",

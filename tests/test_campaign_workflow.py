@@ -255,6 +255,30 @@ def test_exception_blocks_decision_and_campaign_close_until_resolved(tmp_path, m
             raise AssertionError("Workflow history was mutable")
 
 
+def test_campaign_deadline_moves_only_reviews_that_follow_it(tmp_path, monkeypatch):
+    client, _ = _setup(tmp_path, monkeypatch)
+    with db.get_connection() as conn:
+        for index in (3, 4):
+            repo.insert_role(conn, f"R{index}", f"Policy{index}", "HIGH")
+            repo.create_review(conn, f"REV{index}", "C1", "U1", f"R{index}", "2026-01-01T00:00:00+00:00")
+        db.execute(conn.cursor(), "UPDATE access_reviews SET status='APPROVED' WHERE review_id='REV4'")
+
+    def dates():
+        with db.get_connection() as conn:
+            cur = conn.cursor()
+            db.execute(cur, "SELECT review_id,due_at FROM access_reviews ORDER BY review_id")
+            return {review_id: due and str(due)[:10] for review_id, due in cur.fetchall()}
+
+    def move(path, day):
+        assert _request(client, "POST", path, "admin", {"due_at": f"{day}T00:00:00+00:00"}).status_code == 200
+
+    move("/campaigns/C1/deadline", "2090-01-01")
+    move("/reviews/REV3/deadline", "2090-01-05")
+    move("/campaigns/C1/deadline", "2090-02-01")
+    # REV3 has its own date, REV4 is decided and REV2 belongs to another campaign.
+    assert dates() == {"REV1": "2090-02-01", "REV2": None, "REV3": "2090-01-05", "REV4": None}
+
+
 def test_campaign_ownership_scope_deadlines_and_invalid_transitions(tmp_path, monkeypatch):
     client, _ = _setup(tmp_path, monkeypatch)
     assert _request(client, "POST", "/campaigns/C1/state", "admin", {"state": "OPEN"}).status_code == 409

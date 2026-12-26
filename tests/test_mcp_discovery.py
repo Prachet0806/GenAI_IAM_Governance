@@ -3,6 +3,7 @@
 import json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -308,6 +309,37 @@ def test_refuses_redirects(local_dev):
             rpc("initialize")
     finally:
         server.shutdown()
+
+
+@pytest.mark.parametrize("scheme,start", [
+    ("http", b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\n\r\n"),
+    ("http", b"HTTP/1.1 200 OK\r\nX-Slow: "),
+    ("https", b"\x16\x03\x03\x40\x00"),  # a TLS record that never ends
+], ids=["body", "headers", "handshake"])
+def test_slow_server_cannot_hold_a_call_past_the_time_limit(local_dev, monkeypatch, scheme, start):
+    monkeypatch.setattr(mcp, "OPERATION_SECONDS", 1)
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def drip():
+        peer, _ = listener.accept()
+        with peer:
+            peer.recv(65536)
+            try:
+                peer.sendall(start)
+                while True:  # always sooner than the socket timeout
+                    peer.sendall(b" ")
+                    time.sleep(0.05)
+            except OSError:
+                pass
+
+    threading.Thread(target=drip, daemon=True).start()
+    rpc = mcp.http_rpc(f"{scheme}://127.0.0.1:{listener.getsockname()[1]}/")
+    started = time.monotonic()
+    with listener, pytest.raises(Exception):
+        rpc("initialize")
+    assert time.monotonic() - started < 5
+    with pytest.raises(mcp.NotSent):  # the limit covers later requests too
+        rpc("tools/list")
 
 
 def test_connection_falls_back_before_sending_any_rpc(local_dev, fake_server, monkeypatch):

@@ -88,9 +88,9 @@ def source_manifest(conn, snapshot_id: str) -> dict | None:
 
 
 def review_manifest(conn, review_id: str, *, source: dict | None = None,
-                    source_cache: dict | None = None) -> dict | None:
+                    source_cache: dict | None = None, binding: dict | None = None) -> dict | None:
     """Build a review manifest, optionally reusing database reads within one export."""
-    binding = repo.review_evidence_binding(conn, review_id)
+    binding = binding or repo.review_evidence_binding(conn, review_id)
     if binding is None:
         return None
     cache = {} if source_cache is None else source_cache
@@ -113,18 +113,6 @@ def review_manifest(conn, review_id: str, *, source: dict | None = None,
                 "grant_id", "policy_sha256", "policy_version", "source_id", "attachment_id", "evidence_status",
             ))):
         raise ValueError("Review evidence does not match its published source manifest")
-    cur = conn.cursor()
-    db.execute(
-        cur,
-        """SELECT gra.policy_assessment_id,gra.rule_version
-           FROM grant_risk_assessments gra
-           JOIN policy_risk_assessments pra ON pra.assessment_id=gra.policy_assessment_id
-           WHERE gra.assessment_id=? AND gra.observation_id=? AND pra.snapshot_id=?""",
-        (binding["risk_assessment_id"], binding["observation_id"], binding["snapshot_id"]),
-    )
-    assessment = cur.fetchone()
-    if assessment is None:
-        return None
     body = {
         "schema_version": SCHEMA_VERSION,
         "kind": "REVIEW",
@@ -136,8 +124,8 @@ def review_manifest(conn, review_id: str, *, source: dict | None = None,
         "grant_id": binding["grant_id"],
         "observation_id": binding["observation_id"],
         "grant_assessment_id": binding["risk_assessment_id"],
-        "policy_assessment_id": assessment[0],
-        "rule_version": assessment[1],
+        "policy_assessment_id": binding["policy_assessment_id"],
+        "rule_version": binding["rule_version"],
         "source_id": binding["source_id"],
         "attachment_id": binding["attachment_id"],
         "policy_version": binding["policy_version"],

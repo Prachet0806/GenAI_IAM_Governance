@@ -94,16 +94,15 @@ describe("ReviewWorkspace", () => {
     expect(apiFetch).not.toHaveBeenCalledWith("reviews/review-1/decision", expect.anything());
   });
 
-  it("blocks decisions when the bound snapshot is no longer eligible", async () => {
+  it("warns about a newer scan but still allows a decision", async () => {
     apiFetch.mockImplementation((path: string) => {
       if (path === "me") return Promise.resolve({ subject: "oidc|reviewer", roles: ["reviewer"] });
       if (path.startsWith("reviews/review-1/history")) return Promise.resolve({ events: [] });
       return Promise.resolve({ ...review, snapshot_current_eligible: false });
     });
     renderReview();
-    expect(await screen.findByRole("alert")).toHaveTextContent("Evidence is no longer current");
-    expect(screen.getByRole("button", { name: "Approve grant path" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Revoke grant path" })).toBeDisabled();
+    expect(await screen.findByText("A newer scan exists, or this one is old.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve grant path" })).toBeEnabled();
   });
 
   it("lets a campaign-pool reviewer act when the review has no individual assignee", async () => {

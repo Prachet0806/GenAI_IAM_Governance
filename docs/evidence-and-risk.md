@@ -20,7 +20,7 @@ Legacy `discovery_runs.status` combines these axes. A pre-`0012` `INCOMPLETE`/`s
 
 ## Frozen evidence and claims
 
-A `SINGLE_SOURCE` evidence-set manifest binds account, scope version, published snapshot, observation window, coverage, missing references, schema version, and hash. A review manifest pins that source manifest, grant, observation, attachment, policy version/hash, policy and grant assessments, and rule version. Current eligibility and invalidation are separate projections. Cross-source path inference requires a separately reviewed temporal comparison and skew threshold.
+A `SINGLE_SOURCE` evidence-set manifest binds account, scope version, published snapshot, observation window, coverage, missing references, schema version, and hash. A review manifest pins that source manifest, grant, observation, attachment, policy version/hash, policy and grant assessments, and rule version. Current eligibility and invalidation are separate projections. A reviewer decides on the campaign's pinned snapshot even after a newer scan or past `MAX_DISCOVERY_AGE_HOURS`, but not once it is invalidated; removal still needs the grant in the current eligible snapshot. A new campaign waits until pending reviews of the same grants are decided. Cross-source path inference requires a separately reviewed temporal comparison and skew threshold.
 
 Canonical manifest bytes use sorted JSON object keys, UTF-8, SHA-256, defined null/number/timestamp forms, stable-ID order for set-like arrays, and original order for statements. Reject duplicate IDs and duplicate JSON keys. Keep fixed hash vectors for Unicode, missing/null, array ordering, and equivalent serializations. Do not silently change existing stable IDs or rewrite an old review binding.
 

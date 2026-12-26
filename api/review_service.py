@@ -47,6 +47,8 @@ async def lifespan(_app):
     yield
 
 
+MAX_EXPORT_RECORDS = 25_000  # above the 20,000 grants an account is tested with
+
 app = FastAPI(
     title="IAM Access Review API", docs_url=None, redoc_url=None,
     openapi_url="/openapi.json", lifespan=lifespan,
@@ -704,15 +706,13 @@ def decide_review(
                 status_code=409, detail="Review has already been decided"
             )
         binding = repo.review_evidence_binding(conn, review_id)
-        if binding:
-            eligible = repo.eligible_published_snapshot(
-                conn, binding["account_id"], binding["source_scope"]
+        # A newer scan does not block the decision, or an open campaign could never finish.
+        # Removal still requires the grant to be in the current snapshot.
+        if binding and repo.list_evidence_invalidations(conn, binding["snapshot_id"]):
+            raise HTTPException(
+                status_code=409,
+                detail="The review evidence snapshot was invalidated and cannot support a decision",
             )
-            if not eligible or eligible["snapshot_id"] != binding["snapshot_id"]:
-                raise HTTPException(
-                    status_code=409,
-                    detail="The review evidence snapshot is no longer eligible; refresh evidence before deciding",
-                )
         now = datetime.now(timezone.utc)
         cur = conn.cursor()
         db.execute(
@@ -1718,7 +1718,7 @@ def request_audit_export(request: ExportRequest, claims: dict = Depends(current_
         from reports.export_audit import export_audit_report
         result = export_audit_report(
             campaign_id=request.campaign_id, account_scopes=scopes,
-            requested_by=claims["sub"], max_rows=5000, agent_certifications=agent_items,
+            requested_by=claims["sub"], max_rows=MAX_EXPORT_RECORDS, agent_certifications=agent_items,
         )
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from None

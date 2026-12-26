@@ -836,7 +836,7 @@ Tests
 - One browser test per new screen. Existing browser tests pass.
 
 **Gate G6: V1 complete**
-- [ ] X1–X8 and the tests above pass. Run locally on 2026-12-24 on SQLite, Postgres 17 and Floci 2.5.0; closes with the first CI run that includes UG6.
+- [x] X1–X8 and the tests above pass. Run locally on 2026-12-24 on SQLite, Postgres 17 and Floci 2.5.0; CI passed on `7eb3efe`.
 - [x] E1, E1+trust and all three T2 forms are traced in the browser on demo data. Playwright does this in `frontend/e2e/governance.spec.ts`.
 - [x] Each row of section 16 has a named test.
 - [x] The accessibility checks used for existing screens pass on the new ones. Axe only; nobody has tried them with a screen reader.

@@ -33,6 +33,8 @@ def export_audit_report(*, campaign_id: str | None = None,
                         max_rows: int | None = None,
                         agent_certifications: list[dict] | None = None):
     """agent_certifications go into the evidence artifact; the access review artifacts keep their format."""
+    if max_rows is not None and len(agent_certifications or ()) > max_rows:
+        raise ValueError(f"Export exceeds the {max_rows} record limit")
     ts = datetime.now(timezone.utc)
     date_part = ts.strftime("%Y-%m-%d")
     run_id = str(uuid.uuid4())
@@ -56,7 +58,7 @@ def export_audit_report(*, campaign_id: str | None = None,
         with db.get_connection() as conn:
             rows = repo.fetch_reviews_for_export(
                 conn, campaign_id=campaign_id, account_scopes=account_scopes,
-                max_rows=max_rows + 1 if max_rows is not None else None,
+                max_rows=max_rows,
             )
             annotations = {}
             source_manifests = {}
@@ -64,8 +66,12 @@ def export_audit_report(*, campaign_id: str | None = None,
             eligibility = {}
             invalidations = {}
             source_cache = {}
+            bindings = repo.review_evidence_bindings(conn, [row[0] for row in rows])
+            assessments = repo.review_assessment_payloads(conn, bindings)
             for row in rows:
-                pinned = evidence_manifest.review_manifest(conn, row[0], source_cache=source_cache)
+                binding = bindings.get(row[0])
+                pinned = evidence_manifest.review_manifest(
+                    conn, row[0], source_cache=source_cache, binding=binding) if binding else None
                 if row[15] and row[15] not in source_manifests:
                     cached = source_cache.get(row[15])
                     source_manifests[row[15]] = cached[0] if cached else evidence_manifest.source_manifest(conn, row[15])
@@ -73,7 +79,6 @@ def export_audit_report(*, campaign_id: str | None = None,
                     review_manifests[row[0]] = pinned
                 if row[15] and row[15] not in invalidations:
                     invalidations[row[15]] = repo.list_evidence_invalidations(conn, row[15])
-                assessment = repo.review_assessment_payload(conn, row[0])
                 eligible = None
                 if pinned:
                     body = pinned["manifest"]
@@ -83,7 +88,7 @@ def export_audit_report(*, campaign_id: str | None = None,
                         eligibility[key] = bool(current and current["snapshot_id"] == key[2])
                     eligible = eligibility[key]
                 annotations[row[0]] = {
-                    "assessment": assessment,
+                    "assessment": assessments.get(row[0]),
                     "source_manifest_sha256": (
                         pinned["manifest"]["source_manifest_sha256"] if pinned else None
                     ),
@@ -92,9 +97,6 @@ def export_audit_report(*, campaign_id: str | None = None,
                     "current_snapshot_eligible_at_export": eligible,
                     "eligibility_checked_at": ts.isoformat() if pinned else None,
                 }
-
-        if max_rows is not None and max(len(rows), len(agent_certifications or ())) > max_rows:
-            raise ValueError(f"Export exceeds the {max_rows} record limit")
 
         if not rows and not agent_certifications:
             raise LookupError(

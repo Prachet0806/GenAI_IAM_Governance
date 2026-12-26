@@ -696,11 +696,17 @@ def list_assessed_grants(conn, snapshot_id: str, rule_version: str):
 
 
 def active_campaign_for_snapshot(conn, snapshot_id: str) -> str | None:
+    """A campaign that must end first: it uses this snapshot, or still has a pending review of one of its grants."""
     cur = conn.cursor()
     db.execute(cur, """SELECT campaign_id FROM campaigns
         WHERE snapshot_id=? AND state IN ('OPEN','PAUSED')
         ORDER BY created_at,campaign_id LIMIT 1""", (snapshot_id,))
     row = cur.fetchone()
+    if not row:
+        db.execute(cur, """SELECT r.campaign_id FROM access_reviews r
+            JOIN grant_observations go ON go.grant_id=r.grant_id
+            WHERE go.snapshot_id=? AND r.status='PENDING' LIMIT 1""", (snapshot_id,))
+        row = cur.fetchone()
     return row[0] if row else None
 
 
@@ -748,16 +754,33 @@ def create_pinned_review(
     return cur.rowcount == 1
 
 
-def review_evidence_binding(conn, review_id: str):
+def rows_for_reviews(conn, sql: str, review_ids) -> list:
+    """Run one query for many reviews; {ids} in sql takes the placeholders. Row order holds within a review."""
+    review_ids = list(review_ids)
     cur = conn.cursor()
-    db.execute(
-        cur,
+    rows = []
+    for start in range(0, len(review_ids), 1000):  # below every driver's parameter limit
+        batch = review_ids[start:start + 1000]
+        db.execute(cur, sql.format(ids=",".join("?" for _ in batch)), batch)
+        rows.extend(cur.fetchall())
+    return rows
+
+
+def review_evidence_binding(conn, review_id: str):
+    return review_evidence_bindings(conn, [review_id]).get(review_id)
+
+
+def review_evidence_bindings(conn, review_ids) -> dict[str, dict]:
+    """Pinned evidence by review ID. A review with a missing or inconsistent pin is left out."""
+    rows = rows_for_reviews(
+        conn,
         """SELECT r.snapshot_id,r.grant_id,r.observation_id,r.risk_assessment_id,
         gp.account_id,ps.source_scope,gp.grant_type,gp.policy_id,
         gp.principal_id,go.principal_arn,gp.attachment_id,
         go.policy_sha256,go.policy_version,go.evidence_status,
         go.principal_name,go.policy_name,gp.source_id,
-        go.source_name,go.observed_at,cr.collected_at
+        go.source_name,go.observed_at,cr.collected_at,
+        gra.policy_assessment_id,gra.rule_version,r.review_id
         FROM access_reviews r
         JOIN grant_paths gp ON gp.grant_id=r.grant_id
         JOIN published_snapshots ps ON ps.snapshot_id=r.snapshot_id AND ps.account_id=gp.account_id
@@ -772,13 +795,14 @@ def review_evidence_binding(conn, review_id: str):
             AND pra.policy_sha256=go.policy_sha256
         JOIN campaigns c ON c.campaign_id=r.campaign_id
             AND c.snapshot_id=r.snapshot_id AND c.account_id=gp.account_id
-        WHERE r.review_id=? AND r.user_id=gp.principal_id
+        WHERE r.review_id IN ({ids}) AND r.user_id=gp.principal_id
           AND r.role_id=gp.policy_id""",
-        (review_id,),
+        review_ids,
     )
-    row = cur.fetchone()
-    if not row or not all(row[:7]):
-        return None
+    return {row[-1]: _evidence_binding(row) for row in rows if all(row[:7])}
+
+
+def _evidence_binding(row) -> dict:
     return {
         "snapshot_id": row[0], "grant_id": row[1], "observation_id": row[2],
         "risk_assessment_id": row[3], "account_id": row[4],
@@ -790,6 +814,7 @@ def review_evidence_binding(conn, review_id: str):
         "source_id": row[16], "source_name": row[17],
         "observed_at": str(row[18]) if row[18] else None,
         "collected_at": str(row[19]) if row[19] else None,
+        "policy_assessment_id": row[20], "rule_version": row[21],
     }
 
 
@@ -819,28 +844,30 @@ def _grant_assessment_matches(payload: dict, binding: dict, policy_document: dic
 
 
 def review_assessment_payload(conn, review_id: str) -> dict | None:
-    binding = review_evidence_binding(conn, review_id)
-    if binding is None:
-        return None
-    cur = conn.cursor()
-    db.execute(
-        cur,
-        """SELECT gra.evidence,go.policy_document FROM access_reviews r
+    return review_assessment_payloads(conn, review_evidence_bindings(conn, [review_id])).get(review_id)
+
+
+def review_assessment_payloads(conn, bindings: dict[str, dict]) -> dict[str, dict]:
+    """Pinned grant assessments by review ID, each checked against its binding."""
+    payloads = {}
+    for review_id, evidence_json, policy_document in rows_for_reviews(
+        conn,
+        """SELECT r.review_id,gra.evidence,go.policy_document FROM access_reviews r
            JOIN grant_risk_assessments gra
              ON gra.assessment_id=r.risk_assessment_id
             AND gra.observation_id=r.observation_id
            JOIN grant_observations go ON go.observation_id=r.observation_id
              AND go.snapshot_id=r.snapshot_id AND go.grant_id=r.grant_id
-           WHERE r.review_id=?""",
-        (review_id,),
-    )
-    row = cur.fetchone()
-    if not row or not row[0]:
-        return None
-    payload = json.loads(row[0])
-    if not _grant_assessment_matches(payload, binding, json.loads(row[1])):
-        raise RuntimeError("Grant assessment does not match pinned evidence")
-    return payload
+           WHERE r.review_id IN ({ids})""",
+        bindings,
+    ):
+        if not evidence_json:
+            continue
+        payload = json.loads(evidence_json)
+        if not _grant_assessment_matches(payload, bindings[review_id], json.loads(policy_document)):
+            raise RuntimeError("Grant assessment does not match pinned evidence")
+        payloads[review_id] = payload
+    return payloads
 
 
 def is_current_grant_for_review(conn, review_id: str) -> bool:
@@ -1630,14 +1657,17 @@ def fetch_legacy_ai_explanation(conn, review_id: str) -> dict:
 
     The validated-artifact projection calls this only when no artifact exists.
     """
+    return fetch_legacy_ai_explanations(conn, [review_id])[review_id]
+
+
+def fetch_legacy_ai_explanations(conn, review_ids) -> dict[str, dict]:
+    summaries = dict(rows_for_reviews(
+        conn, "SELECT review_id,ai_risk_summary FROM access_reviews WHERE review_id IN ({ids})", review_ids))
+    return {review_id: _legacy_ai_explanation(conn, review_id, summaries.get(review_id)) for review_id in review_ids}
+
+
+def _legacy_ai_explanation(conn, review_id: str, summary: str | None) -> dict:
     cur = conn.cursor()
-    db.execute(
-        cur,
-        "SELECT ai_risk_summary FROM access_reviews WHERE review_id=?",
-        (review_id,),
-    )
-    row = cur.fetchone()
-    summary = row[0] if row else None
     result = {
         "status": "missing" if not summary else "available",
         "authority": "legacy_compatibility",
@@ -1767,7 +1797,7 @@ def fetch_reviews_for_export(conn, *, campaign_id: str | None = None,
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
     limit_sql = " LIMIT ?" if max_rows is not None else ""
     if max_rows is not None:
-        values.append(max_rows)
+        values.append(max_rows + 1)  # one more, to notice that the limit is exceeded
     db.execute(
         cur,
         f"""
@@ -1812,23 +1842,25 @@ def fetch_reviews_for_export(conn, *, campaign_id: str | None = None,
         values,
     )
     raw_rows = cur.fetchall()
-    # Load per-review event tables once, not once per exported review.
+    if max_rows is not None and len(raw_rows) > max_rows:
+        raise ValueError(f"Export exceeds the {max_rows} record limit")
+    # Load per-review tables once, not once per exported review.
     decisions_by_review: dict = {}
-    workflow_by_campaign: dict = {}
+    # Events by campaign and review; a None review is an event of the whole campaign.
+    workflow_events_by: dict = {}
     review_ids = [raw[0] for raw in raw_rows]
     campaign_ids = sorted({raw[1] for raw in raw_rows if raw[1] is not None})
-    if review_ids:
-        db.execute(
-            cur,
-            """SELECT review_id,event_id,decision,reviewer_sub,reviewer_comment,
-                      decided_at,ai_artifact_id,snapshot_id,grant_id,
-                      observation_id,risk_assessment_id,decision_origin
-               FROM review_decision_events WHERE review_id IN ("""
-            + ",".join("?" for _ in review_ids) + ") ORDER BY decided_at,event_id",
-            review_ids,
-        )
-        for review_id, *event in cur.fetchall():
-            decisions_by_review.setdefault(review_id, []).append(event)
+    for review_id, *event in rows_for_reviews(
+        conn,
+        """SELECT review_id,event_id,decision,reviewer_sub,reviewer_comment,
+                  decided_at,ai_artifact_id,snapshot_id,grant_id,
+                  observation_id,risk_assessment_id,decision_origin
+           FROM review_decision_events WHERE review_id IN ({ids}) ORDER BY decided_at,event_id""",
+        review_ids,
+    ):
+        decisions_by_review.setdefault(review_id, []).append(event)
+    ai_by_review = ai_artifacts.projections(conn, review_ids)
+    bindings = review_evidence_bindings(conn, review_ids)
     if campaign_ids:
         db.execute(
             cur,
@@ -1838,14 +1870,19 @@ def fetch_reviews_for_export(conn, *, campaign_id: str | None = None,
             + ",".join("?" for _ in campaign_ids) + ") ORDER BY created_at,event_id",
             campaign_ids,
         )
-        for campaign, *event in cur.fetchall():
-            workflow_by_campaign.setdefault(campaign, []).append(event)
+        for order, (campaign, review_id, event_id, kind, actor, created_at, previous, new, details) in enumerate(
+                cur.fetchall()):
+            workflow_events_by.setdefault((campaign, review_id), []).append((order, {
+                "event_id": event_id, "event_type": kind,
+                "actor_sub": actor, "created_at": str(created_at),
+                "previous_value": previous, "new_value": new,
+                "details": json.loads(details)}))
     no_remediation = {"approval_events": [], "action_events": [],
                       "reconciliation_events": []}
     results = []
     for raw in raw_rows:
         row = list(raw)
-        ai = ai_artifacts.projection(conn, row[0])
+        ai = ai_by_review[row[0]]
         row[7] = ai.get("summary")
         row[11] = ai.get("source")
         row[12] = ai.get("model")
@@ -1864,15 +1901,9 @@ def fetch_reviews_for_export(conn, *, campaign_id: str | None = None,
                 assessment_id, origin
             in decisions_by_review.get(row[0], [])
         ]
-        workflow_events = [
-            {"event_id": event_id, "event_type": kind,
-             "actor_sub": actor, "created_at": str(created_at),
-             "previous_value": previous, "new_value": new,
-             "details": json.loads(details)}
-            for event_review, event_id, kind, actor, created_at, previous, new, details
-            in workflow_by_campaign.get(row[1], [])
-            if event_review is None or event_review == row[0]
-        ]
+        workflow_events = [event for _, event in sorted(
+            workflow_events_by.get((row[1], None), []) + workflow_events_by.get((row[1], row[0]), []),
+            key=lambda item: item[0])]
         # Approvals, declines and actions all require a REVOKED decision.
         remediation = (remediation_history(conn, row[0]) if row[5] == "REVOKED"
                        else no_remediation)
@@ -1884,7 +1915,7 @@ def fetch_reviews_for_export(conn, *, campaign_id: str | None = None,
             json.dumps(workflow_events, sort_keys=True),
             json.dumps(remediation["approval_events"], sort_keys=True),
             json.dumps(remediation["action_events"], sort_keys=True),
-            (review_evidence_binding(conn, row[0]) or {}).get("principal_arn"),
+            (bindings.get(row[0]) or {}).get("principal_arn"),
             json.dumps(remediation["reconciliation_events"], sort_keys=True),
             ai.get("provider_provenance_state"),
             ai.get("approval_version"),

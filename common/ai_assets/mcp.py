@@ -5,6 +5,7 @@ metadata. It is size-limited, stored and hashed; descriptions are never interpre
 and server annotations can only raise a tool's risk, never lower it.
 """
 
+import contextlib
 import hashlib
 import http.client
 import ipaddress
@@ -13,6 +14,8 @@ import os
 import re
 import socket
 import ssl
+import threading
+import time
 import urllib.parse
 from datetime import datetime, timezone
 
@@ -28,7 +31,8 @@ MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 MAX_TOOLS = 1000
 MAX_PAGES = 50
 MAX_CURSOR_LENGTH = 1024
-TIMEOUT_SECONDS = 10
+TIMEOUT_SECONDS = 10  # one wait on the network
+OPERATION_SECONDS = 60  # every request made through one http_rpc() together
 
 # Highest-risk match wins; a name with no known verb is treated as high risk.
 CAPABILITY_RISK = {
@@ -135,7 +139,10 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
     def connect(self):
         sock = socket.create_connection((self._address, self.port), self.timeout)
         try:
-            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+            # Keep the socket before the handshake, so the time limit covers the handshake too.
+            self.peer = self.sock = self._context.wrap_socket(
+                sock, server_hostname=self.host, do_handshake_on_connect=False)
+            self.sock.do_handshake()
         except OSError:
             sock.close()
             raise
@@ -147,7 +154,7 @@ class _PinnedHTTP(http.client.HTTPConnection):
         self._address = address
 
     def connect(self):
-        self.sock = socket.create_connection((self._address, self.port), self.timeout)
+        self.peer = self.sock = socket.create_connection((self._address, self.port), self.timeout)
 
 
 _RESERVED_HEADERS = {"authorization", "host", "content-type", "accept", "mcp-session-id", "mcp-protocol-version"}
@@ -158,6 +165,7 @@ def http_rpc(url: str, bearer_token: str | None = None, extra_headers: dict[str,
 
     The URL is checked and resolved before any request, so a bearer token is only ever
     sent to an approved host at the address validated here. Redirects are not followed.
+    All requests together get OPERATION_SECONDS, however slowly the server keeps sending.
     """
     extra_headers = extra_headers or {}
     if any(name.lower() in _RESERVED_HEADERS for name in extra_headers):
@@ -166,6 +174,7 @@ def http_rpc(url: str, bearer_token: str | None = None, extra_headers: dict[str,
     connection = _PinnedHTTPS if parts.scheme == "https" else _PinnedHTTP
     target = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
     state = {"session": None, "id": 0, "address": None}
+    deadline = time.monotonic() + OPERATION_SECONDS
 
     def rpc(method: str, params: dict | None = None, notify: bool = False):
         body = {"jsonrpc": "2.0", "method": method, "params": params or {}}
@@ -181,17 +190,30 @@ def http_rpc(url: str, bearer_token: str | None = None, extra_headers: dict[str,
         if method != "initialize":
             headers["MCP-Protocol-Version"] = PROTOCOL_VERSION
         candidates = (state["address"],) if state["address"] else addresses
-        for address in candidates:
-            conn = connection(parts.hostname, parts.port, address, TIMEOUT_SECONDS)
-            try:
-                conn.connect()
-                break
-            except OSError as exc:
-                conn.close()
-                if address == candidates[-1]:
-                    raise NotSent(f"Cannot connect to MCP server: {exc}") from exc
-        state["address"] = address
+        conn, late = None, threading.Event()
+
+        def expire():
+            # A socket timeout restarts with every byte; ending the connection stops the wait for good.
+            late.set()
+            with contextlib.suppress(AttributeError, OSError):  # not connected yet, or already closed
+                conn.peer.shutdown(socket.SHUT_RDWR)
+
+        timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
+        timer.daemon = True
+        timer.start()
         try:
+            for address in candidates:
+                conn = connection(parts.hostname, parts.port, address, TIMEOUT_SECONDS)
+                try:
+                    conn.connect()
+                    if late.is_set():
+                        raise TimeoutError("time limit reached")
+                    break
+                except OSError as exc:
+                    conn.close()
+                    if address == candidates[-1] or late.is_set():
+                        raise NotSent(f"Cannot connect to MCP server: {exc}") from exc
+            state["address"] = address
             conn.request("POST", target, json.dumps(body).encode(), headers)
             response = conn.getresponse()
             if not 200 <= response.status < 300:
@@ -199,7 +221,10 @@ def http_rpc(url: str, bearer_token: str | None = None, extra_headers: dict[str,
             state["session"] = response.getheader("Mcp-Session-Id") or state["session"]
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             kind = response.headers.get_content_type()
+            if late.is_set():
+                raise McpError("MCP server did not finish within the time limit")
         finally:
+            timer.cancel()
             conn.close()
         if notify:
             return None

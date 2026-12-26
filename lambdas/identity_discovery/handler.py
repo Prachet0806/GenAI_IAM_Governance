@@ -201,13 +201,17 @@ def _inline_policy(iam_client, operation: str, principal: str, getter: str):
     return items
 
 
-def _user_entitlements(iam_client, user):
-    """Return direct policies plus policies inherited through IAM groups."""
+def _user_entitlements(iam_client, user, cache=None):
+    """Return direct policies plus policies inherited through IAM groups.
+
+    cache keeps the policies and groups already read in this scan, so users who share them cost no more calls.
+    """
+    cache = {} if cache is None else cache
     user_name = user["UserName"]
     user_id = user["UserId"]
     policies = []
     for policy in _list_all_attached_policies(iam_client, user_name):
-        document, version = _get_policy_document(iam_client, policy["PolicyArn"])
+        document, version = _get_policy_document(iam_client, policy["PolicyArn"], cache)
         policies.append({
             **policy, "Document": document, "PolicyVersion": version,
             "GrantType": "DIRECT_MANAGED", "SourceId": user_id,
@@ -222,30 +226,43 @@ def _user_entitlements(iam_client, user):
     for group in _list_all(
         iam_client, "list_groups_for_user", "Groups", UserName=user_name
     ):
-        group_name = group["GroupName"]
-        group_id = group["GroupId"]
-        for policy in _list_all_attached_policies(iam_client, group_name, "group"):
-            document, version = _get_policy_document(iam_client, policy["PolicyArn"])
-            policies.append({
-                **policy, "Document": document, "PolicyVersion": version,
-                "GrantType": "GROUP_MANAGED", "SourceId": group_id,
-                "SourceName": group_name, "AttachmentId": policy["PolicyArn"],
-                "ObservedAt": datetime.now(timezone.utc).isoformat(),
-            })
-        for policy in _inline_policy(
-            iam_client, "list_group_policies", "GroupName", group_name
-        ):
-            policies.append({
-                **policy, "GrantType": "GROUP_INLINE", "SourceId": group_id,
-                "SourceName": group_name, "AttachmentId": policy["InlineName"],
-            })
+        if group["GroupId"] not in cache:
+            cache[group["GroupId"]] = _group_entitlements(iam_client, group, cache)
+        policies.extend(cache[group["GroupId"]])
     unique = {
         (p["GrantType"], p["SourceId"], p["AttachmentId"]): p for p in policies
     }
     return list(unique.values())
 
 
-def _get_policy_document(iam_client, policy_arn: str):
+def _group_entitlements(iam_client, group, cache):
+    group_name = group["GroupName"]
+    group_id = group["GroupId"]
+    policies = []
+    for policy in _list_all_attached_policies(iam_client, group_name, "group"):
+        document, version = _get_policy_document(iam_client, policy["PolicyArn"], cache)
+        policies.append({
+            **policy, "Document": document, "PolicyVersion": version,
+            "GrantType": "GROUP_MANAGED", "SourceId": group_id,
+            "SourceName": group_name, "AttachmentId": policy["PolicyArn"],
+            "ObservedAt": datetime.now(timezone.utc).isoformat(),
+        })
+    for policy in _inline_policy(
+        iam_client, "list_group_policies", "GroupName", group_name
+    ):
+        policies.append({
+            **policy, "GrantType": "GROUP_INLINE", "SourceId": group_id,
+            "SourceName": group_name, "AttachmentId": policy["InlineName"],
+        })
+    return policies
+
+
+def _get_policy_document(iam_client, policy_arn: str, cache=None):
+    """Read a policy and its version. Only a scan passes a cache; a removal must always read live."""
+    if cache is not None:
+        if policy_arn not in cache:
+            cache[policy_arn] = _get_policy_document(iam_client, policy_arn)
+        return cache[policy_arn]
     policy = iam_client.get_policy(PolicyArn=policy_arn).get("Policy", {})
     version_id = policy.get("DefaultVersionId")
     if not version_id:
@@ -289,12 +306,13 @@ def _iter_identities():
             yield entry
     else:
         iam_client = _iam_client()
+        cache = {}
         paginator = iam_client.get_paginator("list_users")
         for page in paginator.paginate():
             if page.get("IsTruncated") and not page.get("Marker"):
                 raise RuntimeError("IAM ListUsers page is truncated without a continuation marker")
             for user in page["Users"]:
-                policies = _user_entitlements(iam_client, user)
+                policies = _user_entitlements(iam_client, user, cache)
                 yield {**user, "Policies": policies}
 
 

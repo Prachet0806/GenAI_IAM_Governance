@@ -416,26 +416,31 @@ def _resolved_citations(binding: dict, ids: list[str]):
 
 def projection(conn, review_id: str):
     """Attach the authorization scope to every explanation status and source."""
-    return {**_projection(conn, review_id), "effective_access_evaluated": False}
+    return projections(conn, [review_id])[review_id]
 
 
-def _projection(conn, review_id: str):
-    cur = conn.cursor()
-    db.execute(
-        cur,
-        """SELECT artifact_id,source,provider,model,prompt_version,schema_version,
+def projections(conn, review_ids) -> dict[str, dict]:
+    """The explanation of each review: its newest valid artifact, or the stored legacy summary."""
+    artifacts: dict = {}
+    for review_id, *row in repo.rows_for_reviews(
+        conn,
+        """SELECT review_id,artifact_id,source,provider,model,prompt_version,schema_version,
                   input_sha256,output_sha256,output_json,evidence_refs,created_at,
                   snapshot_id,observation_id,risk_assessment_id,
                   approval_version,provider_region,prompt_sha256,
                   provider_input_sha256,input_classes
-           FROM ai_artifacts WHERE review_id=? AND validation_status='VALIDATED'
-           ORDER BY created_at DESC,artifact_id DESC LIMIT 20""",
-        (review_id,),
-    )
-    artifacts = cur.fetchall()
-    if not artifacts:
-        return repo.fetch_legacy_ai_explanation(conn, review_id)
-    binding = repo.review_evidence_binding(conn, review_id)
+           FROM ai_artifacts WHERE review_id IN ({ids}) AND validation_status='VALIDATED'
+           ORDER BY created_at DESC,artifact_id DESC""",
+        review_ids,
+    ):
+        artifacts.setdefault(review_id, []).append(row)
+    bindings = repo.review_evidence_bindings(conn, artifacts)
+    result = repo.fetch_legacy_ai_explanations(conn, [item for item in review_ids if item not in artifacts])
+    result.update((item, _artifact_projection(rows[:20], bindings.get(item))) for item, rows in artifacts.items())
+    return {item: {**value, "effective_access_evaluated": False} for item, value in result.items()}
+
+
+def _artifact_projection(artifacts: list, binding: dict | None) -> dict:
     for row in artifacts:
         try:
             (artifact_id, source, provider, model, prompt, schema, input_hash,

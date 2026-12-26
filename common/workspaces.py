@@ -221,7 +221,7 @@ def snapshot_readiness(conn, snapshot_id: str, scopes: list[str] | None):
         blockers.append({"code": "NO_REVIEWABLE_GRANTS", "message": "No assessed grant paths are available for certification."})
     active = repo.active_campaign_for_snapshot(conn, snapshot_id)
     if active:
-        blockers.append({"code": "ACTIVE_CAMPAIGN_EXISTS", "message": "An open or paused campaign already uses this snapshot."})
+        blockers.append({"code": "ACTIVE_CAMPAIGN_EXISTS", "message": "An open or paused campaign already uses this snapshot or still has pending reviews of its grants. Finish that campaign first."})
     return {
         "snapshot_id": row[0], "account_id": row[1], "source_scope": row[2],
         "published_at": str(row[3]), "users_seen": row[4], "coverage": coverage,

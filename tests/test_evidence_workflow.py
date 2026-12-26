@@ -715,30 +715,114 @@ def test_invalidation_is_scoped_and_does_not_rewrite_historical_evidence(
     assert exported["evidence_invalidations"][0]["reason_code"] == "EVIDENCE_DEFECT"
 
 
-def test_reviewer_decision_rejects_stale_bound_snapshot(sqlite_evidence_db, monkeypatch):
-    from fastapi import HTTPException
-    from api import review_service
+def test_campaign_can_finish_after_a_new_scan_but_not_on_invalidated_evidence(sqlite_evidence_db, monkeypatch):
+    from fastapi.testclient import TestClient
+    from api.review_service import app
+    from common import auth
 
-    _publish()
-    evaluate_risk(None, None)
-    campaign = generate_campaign({"account_id": ACCOUNT_A}, None)
-    with db.get_connection() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT review_id FROM access_reviews WHERE campaign_id=? LIMIT 1",
-                    (campaign["campaign_id"],))
-        review_id = cur.fetchone()[0]
-        repo.assign_campaign_reviewer(conn, campaign["campaign_id"], "reviewer", "admin")
-    _attempt(ACCOUNT_A, "FAILED")
     monkeypatch.setenv("REVIEWER_GROUP", "reviewers")
+    monkeypatch.setenv("CAMPAIGN_ADMIN_GROUP", "admins")
+    monkeypatch.setattr(auth, "verify_access_token", lambda token: {"sub": token, "groups": [f"{token}s"]})
+    client = TestClient(app)
 
-    with pytest.raises(HTTPException) as exc:
-        review_service.decide_review(
-            review_id,
-            review_service.DecisionRequest(decision="APPROVED"),
-            {"sub": "reviewer", "groups": ["reviewers"]},
-        )
-    assert exc.value.status_code == 409
-    assert "snapshot" in exc.value.detail.lower()
+    def post(path, token, **body):
+        return client.post(path, json=body, headers={"Authorization": f"Bearer {token}"})
+
+    def start(snapshot):
+        created = post("/campaigns", "admin", snapshot_id=snapshot, name="Quarterly review")
+        if created.status_code == 201:
+            with db.get_connection() as conn:
+                repo.assign_campaign_reviewer(conn, created.json()["campaign_id"], "reviewer", "admin")
+        return created
+
+    def reviews(campaign_id):
+        with db.get_connection() as conn:
+            return [row[0] for row in conn.execute(
+                "SELECT review_id FROM access_reviews WHERE campaign_id=?", (campaign_id,))]
+
+    first, _ = _publish()
+    evaluate_risk(None, None)
+    campaign = start(first).json()["campaign_id"]
+    second, _ = _publish()
+    evaluate_risk(None, None)
+
+    blocked = start(second)  # its grants still have pending reviews
+    assert blocked.status_code == 409
+    [blocker] = blocked.json()["error"]["details"]["blockers"]
+    assert blocker["code"] == "ACTIVE_CAMPAIGN_EXISTS"
+    assert generate_campaign({"account_id": ACCOUNT_A}, None)["campaign_id"] == campaign
+
+    for review_id in reviews(campaign):
+        decided = post(f"/reviews/{review_id}/decision", "reviewer", decision="APPROVED")
+        assert decided.status_code == 200, decided.text
+    assert post(f"/campaigns/{campaign}/state", "admin", state="CLOSED").status_code == 200
+
+    following = start(second)
+    assert following.status_code == 201, following.text
+    assert post(f"/snapshots/{second}/invalidate", "admin",
+                reason_code="EVIDENCE_DEFECT", detail="Policy evidence was incomplete").status_code == 201
+    refused = post(f"/reviews/{reviews(following.json()['campaign_id'])[0]}/decision", "reviewer", decision="APPROVED")
+    assert refused.status_code == 409
+    assert "invalidated" in refused.json()["error"]["message"]
+
+
+def test_scan_reads_shared_groups_and_policies_once():
+    from collections import Counter
+    from lambdas.identity_discovery.handler import _user_entitlements
+
+    calls = Counter()
+
+    class FakeIam:
+        def __getattr__(self, operation):
+            def call(**kwargs):
+                calls[operation] += 1
+                return {
+                    "get_policy": {"Policy": {"DefaultVersionId": "v1"}},
+                    "get_policy_version": {"PolicyVersion": {"Document": READ_POLICY}},
+                }.get(operation, {"AttachedPolicies": [{"PolicyArn": POLICY_ARN, "PolicyName": "Reader"}]})
+            return call
+
+        def get_paginator(self, operation):
+            class Paginator:
+                def paginate(self, **kwargs):
+                    return [{"Groups": [{"GroupId": "G-A", "GroupName": "group-a"}], "PolicyNames": []}]
+            return Paginator()
+
+    cache = {}
+    for name in ("alice", "bob"):
+        paths = _user_entitlements(FakeIam(), {**_user(), "UserId": f"U-{name}", "UserName": name}, cache)
+        assert {(path["GrantType"], path["SourceId"]) for path in paths} == {
+            ("DIRECT_MANAGED", f"U-{name}"), ("GROUP_MANAGED", "G-A")}
+    assert calls == {"list_attached_user_policies": 2, "list_attached_group_policies": 1,
+                     "get_policy": 2, "get_policy_version": 1}
+
+
+def test_export_queries_do_not_grow_with_reviews_and_the_limit_stops_early(
+    sqlite_evidence_db, tmp_path, monkeypatch
+):
+    from reports.export_audit import export_audit_report
+
+    monkeypatch.chdir(tmp_path)
+    executed = []
+    execute = db.execute
+    monkeypatch.setattr(db, "execute", lambda cur, sql, params=(): (executed.append(sql), execute(cur, sql, params))[1])
+
+    def export(count):
+        _publish(policies=[{**_policies()[0], "AttachmentId": f"{POLICY_ARN}-{n}"} for n in range(count)])
+        evaluate_risk(None, None)
+        campaign = generate_campaign({"account_id": ACCOUNT_A}, None)["campaign_id"]
+        executed.clear()
+        assert export_audit_report(campaign_id=campaign)["record_count"] == count
+        queries = len(executed)
+        executed.clear()
+        with pytest.raises(ValueError, match="record limit"):
+            export_audit_report(campaign_id=campaign, max_rows=count - 1)
+        assert len(executed) == 1  # refused before any other work
+        with db.get_connection() as conn:
+            conn.execute("UPDATE access_reviews SET status='APPROVED'")
+        return queries
+
+    assert export(2) == export(12)
 
 
 def test_direct_path_remediation_does_not_claim_group_access_removed(

@@ -24,7 +24,7 @@ def _document(value):
     return value
 
 
-def role_principal(iam_client, role: dict):
+def role_principal(iam_client, role: dict, cache=None):
     role_id = role["RoleId"]
     role_name = role["RoleName"]
     role_arn = role["Arn"]
@@ -43,7 +43,7 @@ def role_principal(iam_client, role: dict):
         iam_client, "list_attached_role_policies", "AttachedPolicies",
         RoleName=role_name,
     ):
-        document, version = _get_policy_document(iam_client, policy["PolicyArn"])
+        document, version = _get_policy_document(iam_client, policy["PolicyArn"], cache)
         policies.append({
             **policy, "Document": document, "PolicyVersion": version,
             "GrantType": "ROLE_MANAGED", "SourceId": role_id,
@@ -87,8 +87,9 @@ def _iter_roles(account_id: str):
     if _source_account_id() != account_id:
         raise RuntimeError("AWS credentials do not match AWS_ACCOUNT_ID")
     client = _iam_client()
+    cache = {}
     for role in _list_all(client, "list_roles", "Roles"):
-        yield role_principal(client, role)
+        yield role_principal(client, role, cache)
 
 
 def discover_roles(event, context):
