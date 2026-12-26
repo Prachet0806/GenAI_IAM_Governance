@@ -50,3 +50,25 @@ it("sends one atomic assignment and retains the selection on conflict", async ()
   expect(screen.getByRole("checkbox", { name: "Select review r1" })).toBeChecked();
   expect(screen.getByRole("checkbox", { name: "Select review r2" })).toBeChecked();
 });
+
+it("offers to cancel only when the campaign's scan was invalidated", async () => {
+  let campaign = { state: "OPEN", evidence_invalidated: false };
+  apiFetch.mockReset();
+  apiFetch.mockImplementation((path: string) => {
+    if (path === "campaigns/c1/state") campaign = { ...campaign, state: "CANCELLED" };
+    return Promise.resolve(path === "campaigns/c1" ? campaign : {});
+  });
+  const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><CampaignWorkspace campaignId="c1" /></QueryClientProvider>);
+  show();
+  await waitFor(() => expect(screen.getByLabelText("Lifecycle state")).toHaveValue("OPEN"));
+  expect(screen.queryByRole("button", { name: "Cancel campaign" })).not.toBeInTheDocument();
+  cleanup();
+
+  campaign = { state: "OPEN", evidence_invalidated: true };
+  show();
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel campaign" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm change" }));
+  await waitFor(() => expect(screen.getByLabelText("Lifecycle state")).toHaveValue("CANCELLED"));
+  expect(apiFetch).toHaveBeenCalledWith("campaigns/c1/state", { method: "POST", body: JSON.stringify({ state: "CANCELLED" }) });
+  expect(screen.queryByRole("button", { name: "Cancel campaign" })).not.toBeInTheDocument();
+});

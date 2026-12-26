@@ -715,7 +715,7 @@ def test_invalidation_is_scoped_and_does_not_rewrite_historical_evidence(
     assert exported["evidence_invalidations"][0]["reason_code"] == "EVIDENCE_DEFECT"
 
 
-def test_campaign_can_finish_after_a_new_scan_but_not_on_invalidated_evidence(sqlite_evidence_db, monkeypatch):
+def test_campaign_can_finish_after_a_new_scan_and_be_cancelled_only_on_invalidated_evidence(sqlite_evidence_db, monkeypatch):
     from fastapi.testclient import TestClient
     from api.review_service import app
     from common import auth
@@ -759,11 +759,33 @@ def test_campaign_can_finish_after_a_new_scan_but_not_on_invalidated_evidence(sq
 
     following = start(second)
     assert following.status_code == 201, following.text
+    campaign = following.json()["campaign_id"]
+    kept, *undecided = reviews(campaign)
+    assert undecided
+    assert post(f"/reviews/{kept}/decision", "reviewer", decision="APPROVED").status_code == 200
+    refused = post(f"/campaigns/{campaign}/state", "admin", state="CANCELLED")
+    assert (refused.status_code, refused.json()["error"]["message"]) == (409, "evidence_not_invalidated")
     assert post(f"/snapshots/{second}/invalidate", "admin",
                 reason_code="EVIDENCE_DEFECT", detail="Policy evidence was incomplete").status_code == 201
-    refused = post(f"/reviews/{reviews(following.json()['campaign_id'])[0]}/decision", "reviewer", decision="APPROVED")
+    refused = post(f"/reviews/{undecided[0]}/decision", "reviewer", decision="APPROVED")
     assert refused.status_code == 409
     assert "invalidated" in refused.json()["error"]["message"]
+
+    third, _ = _publish()
+    evaluate_risk(None, None)
+    assert start(third).status_code == 409  # still blocked by the undecided reviews
+    assert post(f"/campaigns/{campaign}/state", "reviewer", state="CANCELLED").status_code == 403
+    assert post(f"/campaigns/{campaign}/state", "admin", state="CANCELLED").status_code == 200
+    headers = {"Authorization": "Bearer admin"}
+    item = client.get(f"/campaigns/{campaign}", headers=headers).json()
+    assert (item["state"], item["evidence_invalidated"], bool(item["closed_at"])) == ("CANCELLED", True, True)
+    progress = client.get(f"/campaigns/{campaign}/progress", headers=headers).json()
+    assert (progress["approved"], progress["cancelled"], progress["pending"]) == (1, len(undecided), 0)
+    last = client.get(f"/campaigns/{campaign}/events", headers=headers).json()["events"][0]
+    assert (last["new_value"], last["details"]) == ("CANCELLED", {"cancelled_reviews": len(undecided)})
+    assert post(f"/campaigns/{campaign}/state", "admin", state="OPEN").status_code == 409
+    assert post(f"/reviews/{undecided[0]}/decision", "reviewer", decision="APPROVED").status_code == 409
+    assert start(third).status_code == 201
 
 
 def test_scan_reads_shared_groups_and_policies_once():

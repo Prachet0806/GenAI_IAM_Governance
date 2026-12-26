@@ -1,0 +1,1 @@
+-- A campaign whose snapshot was invalidated can be cancelled with its pending reviews. Per-engine files widen the checks.

@@ -75,7 +75,7 @@ class BulkReviewerAssignmentRequest(ReviewerAssignmentRequest):
 
 
 class CampaignStateRequest(BaseModel):
-    state: Literal["OPEN", "PAUSED", "CLOSED"]
+    state: Literal["OPEN", "PAUSED", "CLOSED", "CANCELLED"]
 
 
 class CampaignOwnerRequest(BaseModel):
@@ -348,7 +348,7 @@ def _workflow_result(result: str):
         raise HTTPException(status_code=404, detail="Resource not found")
     if result == "not_in_pool":
         raise HTTPException(status_code=422, detail="Reviewer is not in the campaign pool")
-    if result in {"not_open", "invalid_transition", "incomplete", "conflict"}:
+    if result in {"not_open", "invalid_transition", "incomplete", "conflict", "evidence_not_invalidated"}:
         raise HTTPException(status_code=409, detail=result)
     return result
 
@@ -380,7 +380,7 @@ def reviewer_summary(claims: dict = Depends(current_reviewer)):
 def reviewer_queue(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    status: Literal["ALL", "PENDING", "APPROVED", "REVOKED"] = "PENDING",
+    status: Literal["ALL", "PENDING", "APPROVED", "REVOKED", "CANCELLED"] = "PENDING",
     risk_level: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL", "UNKNOWN"] | None = None,
     sort_by: Literal["due_date", "risk", "principal"] = "due_date",
     campaign_id: str | None = Query(default=None, max_length=128),
@@ -420,7 +420,7 @@ def reviewer_queue(
 def list_campaigns(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    state: Literal["OPEN", "PAUSED", "CLOSED"] | None = None,
+    state: Literal["OPEN", "PAUSED", "CLOSED", "CANCELLED"] | None = None,
     claims: dict = Depends(current_reviewer),
 ):
     require_auditor_or_campaign_admin(claims)
@@ -935,7 +935,7 @@ def assign_reviewer(
         if not campaign_row:
             raise HTTPException(status_code=404, detail="Campaign not found")
         require_account_scope(claims, campaign_row["account_id"])
-        if campaign_row["state"] == "CLOSED":
+        if campaign_row["state"] not in workflow.ACTIVE_STATES:
             raise HTTPException(status_code=409, detail="Campaign is closed")
         _verify_assignment(reviewer_sub, campaign_row["account_id"])
         created = repo.assign_campaign_reviewer(
@@ -1004,7 +1004,7 @@ def delete_campaign_reviewer(
 @app.get("/campaigns/{campaign_id}/reviews")
 def get_campaign_reviews(
     campaign_id: str,
-    status: Literal["PENDING", "APPROVED", "REVOKED"] | None = None,
+    status: Literal["PENDING", "APPROVED", "REVOKED", "CANCELLED"] | None = None,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     claims: dict = Depends(current_reviewer),
@@ -1037,6 +1037,7 @@ def get_campaign(campaign_id: str, claims: dict = Depends(current_reviewer)):
             require_reviewer_group(claims)
             require_campaign_assignment(conn, campaign_id, claims["sub"])
             require_account_scope(claims, item["account_id"])
+        item["evidence_invalidated"] = bool(repo.list_evidence_invalidations(conn, item["snapshot_id"]))
         return item
 
 

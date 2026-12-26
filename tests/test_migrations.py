@@ -62,7 +62,7 @@ def test_sqlite_fresh_install_and_rerun(tmp_path, monkeypatch):
     migrate.apply_sqlite()
     migrate.apply_sqlite()
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 31
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 32
         assert {"approval_version", "provider_region", "prompt_sha256",
                 "provider_input_sha256", "input_classes"}.issubset({
                     row[1] for row in conn.execute("PRAGMA table_info(ai_artifacts)")
@@ -90,7 +90,7 @@ def test_sqlite_legacy_upgrade_preserves_data(tmp_path, monkeypatch):
             assert column in {
                 row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')
             }
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 31
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 32
 
 
 def test_sqlite_upgrade_from_committed_pr1_ledger(tmp_path, monkeypatch):
@@ -107,7 +107,7 @@ def test_sqlite_upgrade_from_committed_pr1_ledger(tmp_path, monkeypatch):
     monkeypatch.setattr(migrate, "MIGRATIONS_DIR", source)
     migrate.apply_sqlite()
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone() == (31,)
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone() == (32,)
         assert conn.execute("SELECT role_name FROM roles WHERE role_id='R1'").fetchone() == ("Reader",)
 
 
@@ -137,7 +137,7 @@ def test_sqlite_upgrade_from_pr3_with_existing_grant_evidence(tmp_path, monkeypa
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("SELECT grant_type FROM grant_paths WHERE grant_id='G1'").fetchone() == ("DIRECT_MANAGED",)
         assert conn.execute("SELECT evidence_status FROM grant_observations WHERE observation_id='O1'").fetchone() == ("COMPLETE",)
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone() == (31,)
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone() == (32,)
         assert conn.execute("SELECT principal_arn FROM grant_observations WHERE observation_id='O1'").fetchone() == (None,)
 
 
@@ -147,7 +147,7 @@ def test_sqlite_migration_failure_rolls_back_and_detects_drift(tmp_path, monkeyp
     monkeypatch.setattr(migrate, "MIGRATIONS_DIR", files)
     path = tmp_path / "rollback.db"
     _set_sqlite(monkeypatch, path)
-    (files / "0032_bad.sql").write_text(
+    (files / "0033_bad.sql").write_text(
         "CREATE TABLE should_rollback (id INTEGER); INSERT INTO absent VALUES (1);",
         encoding="utf-8",
     )
@@ -155,7 +155,7 @@ def test_sqlite_migration_failure_rolls_back_and_detects_drift(tmp_path, monkeyp
         migrate.apply_sqlite()
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
-    (files / "0032_bad.sql").unlink()
+    (files / "0033_bad.sql").unlink()
     migrate.apply_sqlite()
     baseline = files / "0001_baseline.sql"
     baseline.write_text(
@@ -290,6 +290,7 @@ def test_postgres_fresh_install_and_concurrent_migration(postgres_schema):
             ("0029_unknown_tool_outcome", 64),
             ("0030_finding_acknowledgements", 64),
             ("0031_agent_certification", 64),
+            ("0032_cancelled_campaigns", 64),
         ]
         cur.execute("SELECT COUNT(*) FROM governance_mutex")
         assert cur.fetchone() == (1,)
@@ -375,6 +376,35 @@ def test_sqlite_outcome_rebuild_keeps_recorded_invocations(tmp_path, monkeypatch
             conn.execute("DELETE FROM agent_tool_invocations")
 
 
+def test_sqlite_review_rebuild_keeps_rows_indexes_and_triggers(tmp_path, monkeypatch):
+    from lambdas.generate_reviews.handler import generate_campaign
+    from lambdas.risk_evaluation.handler import evaluate_risk
+    from tests.test_evidence_workflow import ACCOUNT_A, _publish
+
+    files = tmp_path / "migrations"
+    shutil.copytree(migrate.MIGRATIONS_DIR, files, ignore=lambda _, names: [name for name in names if name >= "0032"])
+    real = migrate.MIGRATIONS_DIR
+    monkeypatch.setattr(migrate, "MIGRATIONS_DIR", files)
+    path = tmp_path / "reviews.db"
+    _set_sqlite(monkeypatch, path)
+    migrate.apply_sqlite()
+    _publish()
+    evaluate_risk(None, None)
+    assert generate_campaign({"account_id": ACCOUNT_A}, None)["reviews_created"] > 1
+
+    def contents():
+        with sqlite3.connect(path) as conn:
+            return [conn.execute(sql).fetchall() for sql in (
+                "SELECT * FROM campaigns", "SELECT * FROM access_reviews ORDER BY review_id",
+                "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE type IN ('index','trigger') ORDER BY name",
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+
+    before = contents()
+    monkeypatch.setattr(migrate, "MIGRATIONS_DIR", real)
+    migrate.apply_sqlite()
+    assert contents() == before
+
+
 def test_postgres_legacy_upgrade_and_claim_contention(postgres_schema):
     import psycopg2
 
@@ -425,7 +455,7 @@ def test_postgres_upgrade_from_committed_pr1_ledger(postgres_schema, tmp_path, m
     migrate.apply_postgres()
     with psycopg2.connect(postgres_schema) as conn, conn.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM schema_migrations")
-        assert cur.fetchone() == (31,)
+        assert cur.fetchone() == (32,)
         cur.execute("SELECT role_name FROM roles WHERE role_id='R1'")
         assert cur.fetchone() == ("Reader",)
 
@@ -645,6 +675,11 @@ def test_postgres_role_identity_center_and_campaign_workflow(postgres_schema):
         paused_queue = workflow.queue(conn, "reviewer")
         assert len(paused_queue) == 1
         assert paused_queue[0]["state"] == "PAUSED"
+        assert workflow.change_campaign_state(conn, campaign["campaign_id"], "CANCELLED", "admin") == "evidence_not_invalidated"
+        snapshot = workflow.campaign(conn, campaign["campaign_id"])["snapshot_id"]
+        repo.record_evidence_invalidation(conn, snapshot, "EVIDENCE_DEFECT", "Wrong account", "admin")
+        assert workflow.change_campaign_state(conn, campaign["campaign_id"], "CANCELLED", "admin") == "updated"
+        assert workflow.queue(conn, "reviewer", status="CANCELLED")[0]["state"] == "CANCELLED"
 
 
 def test_postgres_remediation_approval_events_and_worker_contention(

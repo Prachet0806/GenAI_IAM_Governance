@@ -1616,7 +1616,7 @@ export interface components {
              * State
              * @enum {string}
              */
-            state: "OPEN" | "PAUSED" | "CLOSED";
+            state: "OPEN" | "PAUSED" | "CLOSED" | "CANCELLED";
         };
         /** CertificationAssignment */
         CertificationAssignment: {
@@ -2972,7 +2972,7 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number;
-                state?: ("OPEN" | "PAUSED" | "CLOSED") | null;
+                state?: ("OPEN" | "PAUSED" | "CLOSED" | "CANCELLED") | null;
             };
             header?: never;
             path?: never;
@@ -3336,7 +3336,7 @@ export interface operations {
     get_campaign_reviews_campaigns__campaign_id__reviews_get: {
         parameters: {
             query?: {
-                status?: ("PENDING" | "APPROVED" | "REVOKED") | null;
+                status?: ("PENDING" | "APPROVED" | "REVOKED" | "CANCELLED") | null;
                 limit?: number;
                 offset?: number;
             };
@@ -4384,7 +4384,7 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number;
-                status?: "ALL" | "PENDING" | "APPROVED" | "REVOKED";
+                status?: "ALL" | "PENDING" | "APPROVED" | "REVOKED" | "CANCELLED";
                 risk_level?: ("UNKNOWN" | "LOW" | "MEDIUM" | "HIGH" | "CRITICAL") | null;
                 sort_by?: "due_date" | "risk" | "principal";
                 campaign_id?: string | null;

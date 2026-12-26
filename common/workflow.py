@@ -4,8 +4,10 @@ import json
 import uuid
 from datetime import datetime, timezone
 
-from common import policy_assessment
+from common import policy_assessment, repo
 from common.db import db
+
+ACTIVE_STATES = ("OPEN", "PAUSED")
 
 
 def _stamp() -> str:
@@ -223,7 +225,7 @@ def queue_summary(conn, reviewer_sub: str, *, account_scopes: list[str] | None =
             WHERE {' AND '.join(clauses)} GROUP BY r.status""",
         [_stamp(), *values],
     )
-    result = {"assigned": 0, "pending": 0, "approved": 0, "revoked": 0, "high_risk": 0, "overdue": 0}
+    result = {"assigned": 0, "pending": 0, "approved": 0, "revoked": 0, "cancelled": 0, "high_risk": 0, "overdue": 0}
     for status, total, high_risk, overdue in cur.fetchall():
         result["assigned"] += total
         result[status.lower()] = total
@@ -342,7 +344,7 @@ def set_exception(conn, review_id: str, target: str, actor_sub: str, reason: str
     if not review:
         return "not_found"
     campaign_row = campaign(conn, review["campaign_id"], lock=True)
-    if review["status"] != "PENDING" or campaign_row["state"] == "CLOSED":
+    if review["status"] != "PENDING" or campaign_row["state"] not in ACTIVE_STATES:
         return "not_open"
     expected = "NONE" if target == "OPEN" else "OPEN"
     if review["exception_state"] != expected:
@@ -370,11 +372,9 @@ def change_campaign_state(conn, campaign_id: str, target: str, actor_sub: str):
     if not item:
         return "not_found"
     current = item["state"]
-    if target not in {"OPEN", "PAUSED", "CLOSED"} or (
-        current, target
-    ) not in {("OPEN", "PAUSED"), ("PAUSED", "OPEN"),
-              ("OPEN", "CLOSED"), ("PAUSED", "CLOSED")}:
+    if current not in ACTIVE_STATES or target == current or target not in {*ACTIVE_STATES, "CLOSED", "CANCELLED"}:
         return "invalid_transition"
+    details = None
     if target == "CLOSED":
         cur = conn.cursor()
         db.execute(
@@ -385,17 +385,27 @@ def change_campaign_state(conn, campaign_id: str, target: str, actor_sub: str):
         )
         if cur.fetchone():
             return "incomplete"
+    if target == "CANCELLED":
+        # Only invalid evidence can end reviews without a decision; otherwise cancelling would skip them.
+        if not repo.list_evidence_invalidations(conn, item["snapshot_id"]):
+            return "evidence_not_invalidated"
+        cur = conn.cursor()
+        db.execute(
+            cur, "UPDATE access_reviews SET status='CANCELLED' WHERE campaign_id=? AND status='PENDING'",
+            (campaign_id,),
+        )
+        details = {"cancelled_reviews": cur.rowcount}
     cur = conn.cursor()
     db.execute(
         cur,
         "UPDATE campaigns SET state=?,closed_at=? WHERE campaign_id=? AND state=?",
-        (target, _stamp() if target == "CLOSED" else None, campaign_id, current),
+        (target, None if target in ACTIVE_STATES else _stamp(), campaign_id, current),
     )
     if cur.rowcount != 1:
         return "conflict"
     record_event(
         conn, campaign_id, "CAMPAIGN_STATE_CHANGED", actor_sub,
-        previous=current, new=target,
+        previous=current, new=target, details=details,
     )
     return "updated"
 
@@ -406,7 +416,7 @@ def change_campaign_field(conn, campaign_id: str, field: str, value: str, actor_
     item = campaign(conn, campaign_id, lock=True)
     if not item:
         return "not_found"
-    if item["state"] == "CLOSED":
+    if item["state"] not in ACTIVE_STATES:
         return "not_open"
     previous = item[field]
     if previous == value:
@@ -414,7 +424,7 @@ def change_campaign_field(conn, campaign_id: str, field: str, value: str, actor_
     cur = conn.cursor()
     db.execute(
         cur,
-        f"UPDATE campaigns SET {field}=? WHERE campaign_id=? AND state<>'CLOSED'",
+        f"UPDATE campaigns SET {field}=? WHERE campaign_id=? AND state IN ('OPEN','PAUSED')",
         (value, campaign_id),
     )
     if cur.rowcount != 1:
@@ -441,7 +451,7 @@ def change_review_deadline(conn, review_id: str, value: str, actor_sub: str):
         return "not_found"
     item = campaign(conn, review["campaign_id"], lock=True)
     review = review_workflow(conn, review_id)
-    if item["state"] == "CLOSED" or review["status"] != "PENDING":
+    if item["state"] not in ACTIVE_STATES or review["status"] != "PENDING":
         return "not_open"
     previous = review["due_at"]
     if previous == value:

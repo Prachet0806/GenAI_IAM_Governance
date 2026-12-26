@@ -34,7 +34,7 @@ def campaigns(conn, scopes: list[str] | None, *, limit=50, offset=0, state=None)
         SUM(CASE WHEN r.status='PENDING' THEN 1 ELSE 0 END),
         SUM(CASE WHEN r.status='APPROVED' THEN 1 ELSE 0 END),
         SUM(CASE WHEN r.status='REVOKED' THEN 1 ELSE 0 END),
-        SUM(CASE WHEN r.exception_state='OPEN' THEN 1 ELSE 0 END),
+        SUM(CASE WHEN r.status='PENDING' AND r.exception_state='OPEN' THEN 1 ELSE 0 END),
         SUM(CASE WHEN r.status='PENDING' AND r.due_at IS NOT NULL
                       AND r.due_at<? THEN 1 ELSE 0 END)
         FROM campaigns c LEFT JOIN access_reviews r ON r.campaign_id=c.campaign_id
@@ -79,14 +79,14 @@ def campaign_progress(conn, campaign_id: str):
     now = datetime.now(timezone.utc).isoformat()
     db.execute(cur, f"""SELECT status, severity, COUNT(*) AS total,
         COUNT(CASE WHEN status='PENDING' AND due_at<? THEN 1 END) AS overdue,
-        COUNT(CASE WHEN exception_state='OPEN' THEN 1 END) AS exceptions
+        COUNT(CASE WHEN status='PENDING' AND exception_state='OPEN' THEN 1 END) AS exceptions
         FROM (SELECT r.status,
             CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END AS severity,
             r.due_at,r.exception_state FROM access_reviews r
             JOIN roles rol ON rol.role_id=r.role_id
             LEFT JOIN grant_risk_assessments gra ON gra.assessment_id=r.risk_assessment_id
             WHERE r.campaign_id=?) AS scoped GROUP BY status,severity""", (now, campaign_id))
-    result = {"total": 0, "pending": 0, "approved": 0, "revoked": 0,
+    result = {"total": 0, "pending": 0, "approved": 0, "revoked": 0, "cancelled": 0,
               "critical_risk": 0, "high_risk": 0, "medium_risk": 0, "low_risk": 0,
               "unknown_risk": 0, "overdue": 0, "open_exceptions": 0}
     for status, risk, total, overdue, exceptions in cur.fetchall():
@@ -221,7 +221,7 @@ def snapshot_readiness(conn, snapshot_id: str, scopes: list[str] | None):
         blockers.append({"code": "NO_REVIEWABLE_GRANTS", "message": "No assessed grant paths are available for certification."})
     active = repo.active_campaign_for_snapshot(conn, snapshot_id)
     if active:
-        blockers.append({"code": "ACTIVE_CAMPAIGN_EXISTS", "message": "An open or paused campaign already uses this snapshot or still has pending reviews of its grants. Finish that campaign first."})
+        blockers.append({"code": "ACTIVE_CAMPAIGN_EXISTS", "message": "An open or paused campaign already uses this snapshot or still has pending reviews of its grants. Finish that campaign first, or cancel it if its scan was invalidated."})
     return {
         "snapshot_id": row[0], "account_id": row[1], "source_scope": row[2],
         "published_at": str(row[3]), "users_seen": row[4], "coverage": coverage,

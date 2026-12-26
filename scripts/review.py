@@ -303,7 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Reviewer CLI for access certification")
     sub = p.add_subparsers(dest="cmd", required=True)
     pl = sub.add_parser("list", help="List reviews")
-    pl.add_argument("--status", choices=["PENDING", "APPROVED", "REVOKED"])
+    pl.add_argument("--status", choices=["PENDING", "APPROVED", "REVOKED", "CANCELLED"])
     pl.add_argument("--risk", choices=["LOW", "MEDIUM", "HIGH", "CRITICAL"])
     pl.add_argument("--user")
     pl.set_defaults(func=cmd_list)

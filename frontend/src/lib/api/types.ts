@@ -16,11 +16,11 @@ export type AppIdentity = {
 export type ReviewQueueItem = {
   review_id: string;
   campaign_id: string;
-  status: "PENDING" | "APPROVED" | "REVOKED";
+  status: "PENDING" | "APPROVED" | "REVOKED" | "CANCELLED";
   assigned_reviewer_sub: string | null;
   due_at: string | null;
   exception_state: "NONE" | "OPEN" | "RESOLVED";
-  state: "OPEN" | "PAUSED" | "CLOSED";
+  state: "OPEN" | "PAUSED" | "CLOSED" | "CANCELLED";
   name: string;
   account_id: string | null;
   source_scope: string | null;
@@ -108,7 +108,7 @@ export type ReviewAssessment = {
 
 export type ReviewDetail = {
   review_id: string;
-  status: "PENDING" | "APPROVED" | "REVOKED";
+  status: "PENDING" | "APPROVED" | "REVOKED" | "CANCELLED";
   user: string;
   entitlement: string;
   risk_level: string;

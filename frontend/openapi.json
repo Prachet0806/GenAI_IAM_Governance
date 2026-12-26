@@ -201,7 +201,8 @@
             "enum": [
               "OPEN",
               "PAUSED",
-              "CLOSED"
+              "CLOSED",
+              "CANCELLED"
             ],
             "title": "State",
             "type": "string"
@@ -2697,7 +2698,8 @@
                   "enum": [
                     "OPEN",
                     "PAUSED",
-                    "CLOSED"
+                    "CLOSED",
+                    "CANCELLED"
                   ],
                   "type": "string"
                 },
@@ -3247,7 +3249,8 @@
                   "enum": [
                     "PENDING",
                     "APPROVED",
-                    "REVOKED"
+                    "REVOKED",
+                    "CANCELLED"
                   ],
                   "type": "string"
                 },
@@ -5015,7 +5018,8 @@
                 "ALL",
                 "PENDING",
                 "APPROVED",
-                "REVOKED"
+                "REVOKED",
+                "CANCELLED"
               ],
               "title": "Status",
               "type": "string"
