@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { SessionProvider } from "next-auth/react";
 import { useState } from "react";
 
+// auth.ts renews the sign-in in its last 60 seconds, so check more often than that.
 export function Providers({ children }: { children: React.ReactNode }) {
   const [client] = useState(() => new QueryClient({
     defaultOptions: {
@@ -11,5 +12,5 @@ export function Providers({ children }: { children: React.ReactNode }) {
       mutations: { retry: 0 },
     },
   }));
-  return <SessionProvider><QueryClientProvider client={client}>{children}</QueryClientProvider></SessionProvider>;
+  return <SessionProvider refetchInterval={45}><QueryClientProvider client={client}>{children}</QueryClientProvider></SessionProvider>;
 }

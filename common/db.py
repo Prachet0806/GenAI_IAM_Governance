@@ -1,6 +1,8 @@
 # common/db.py
+import collections
 import contextlib
 import sqlite3
+import time
 from collections.abc import Iterable
 from typing import Any
 
@@ -8,8 +10,12 @@ from common import config
 
 try:
     import psycopg2  # type: ignore
+    import psycopg2.extensions  # type: ignore
 except ImportError:  # pragma: no cover
     psycopg2 = None  # type: ignore
+
+MAX_IDLE = 10  # Postgres connections each process keeps open for reuse
+IDLE_SECONDS = 60  # an older one may have been dropped by the network without notice
 
 
 class Database:
@@ -23,6 +29,8 @@ class Database:
         # is_sqlite resolved per-connection (see get_connection) to avoid
         # import-time freezing; kept as snapshot for backwards compat.
         self.is_sqlite = config.db_is_sqlite()
+        # psycopg2's own pool fails when every connection is in use; this one opens another.
+        self._idle: collections.deque = collections.deque()  # (url, connection, idle since)
 
     def _is_sqlite_now(self) -> bool:
         try:
@@ -46,10 +54,36 @@ class Database:
             raise RuntimeError("psycopg2 is required for Postgres connections")
         return psycopg2.connect(config.get_db_url(), connect_timeout=10)
 
+    def _take_postgres(self, url: str):
+        """An idle connection that still answers, or a new one."""
+        while self._idle:
+            try:
+                idle_url, conn, since = self._idle.pop()
+            except IndexError:  # another thread took the last one
+                break
+            if idle_url == url and time.monotonic() - since < IDLE_SECONDS:
+                try:
+                    conn.cursor().execute("SELECT 1")
+                    conn.rollback()
+                    return conn
+                except psycopg2.Error:
+                    pass
+            conn.close()
+        return self._connect_postgres()
+
+    def _give_back(self, url: str, conn):
+        if (conn.closed or conn.get_transaction_status() != psycopg2.extensions.TRANSACTION_STATUS_IDLE
+                or len(self._idle) >= MAX_IDLE):
+            conn.close()
+            return
+        conn.set_session(isolation_level="DEFAULT", readonly="DEFAULT")  # undo what the last user set
+        self._idle.append((url, conn, time.monotonic()))
+
     @contextlib.contextmanager
     def get_connection(self):
         is_sqlite = self._is_sqlite_now()
-        conn = self._connect_sqlite() if is_sqlite else self._connect_postgres()
+        url = config.get_db_url()
+        conn = self._connect_sqlite() if is_sqlite else self._take_postgres(url)
         try:
             yield conn
             # caller should commit; for safety commit on exit
@@ -61,7 +95,20 @@ class Database:
                 pass
             raise
         finally:
-            conn.close()
+            if is_sqlite:
+                conn.close()
+            else:
+                self._give_back(url, conn)
+
+    @contextlib.contextmanager
+    def read_snapshot(self):
+        """A read-only connection on which every query sees the same committed state."""
+        with self.get_connection() as conn:
+            if self._is_sqlite_now():
+                conn.execute("BEGIN")
+            else:
+                conn.set_session(isolation_level="REPEATABLE READ", readonly=True)
+            yield conn
 
     def prepare_sql(self, sql: str) -> str:
         """

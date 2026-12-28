@@ -15,7 +15,7 @@ from scripts import migrate
 
 @pytest.mark.skipif(os.getenv("FLOCI_INTEGRATION") != "1", reason="requires Floci")
 def test_floci_iam_scan_publishes_real_sdk_observation(tmp_path, monkeypatch):
-    monkeypatch.setenv("MOCK_IAM", "false")
+    monkeypatch.setenv("LIVE_AWS", "false")
     monkeypatch.setenv("SEEDED_IAM", "false")
     monkeypatch.setenv("AWS_ACCOUNT_ID", "111111111111")
     monkeypatch.setenv("FLOCI_ACCOUNT_ID", "111111111111")
@@ -78,7 +78,7 @@ def test_floci_identity_center_directory(tmp_path, monkeypatch):
     from lambdas.identity_center_discovery.handler import discover_identity_center, discover_identity_center_directory
 
     account = "111111111111"
-    for name, value in (("MOCK_IAM", "false"), ("SEEDED_IAM", "false"), ("AWS_ACCOUNT_ID", account),
+    for name, value in (("LIVE_AWS", "false"), ("SEEDED_IAM", "false"), ("AWS_ACCOUNT_ID", account),
                         ("FLOCI_ACCOUNT_ID", account), ("DB_URL", f"sqlite:///{tmp_path / 'floci.db'}")):
         monkeypatch.setenv(name, value)
     admin, store = aws_clients.client("sso-admin"), aws_clients.client("identitystore")

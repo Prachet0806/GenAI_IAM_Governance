@@ -27,7 +27,7 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 3201
 FOLDER = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 ISSUER = "https://login.example"
 os.environ.update({
-    "DB_URL": f"sqlite:///{Path(FOLDER.name, 'demo.db').as_posix()}", "APP_ENV": "development", "MOCK_IAM": "false",
+    "DB_URL": f"sqlite:///{Path(FOLDER.name, 'demo.db').as_posix()}", "APP_ENV": "development", "LIVE_AWS": "false",
     "LOCAL_ONLY": "true", "ENABLE_GENAI": "false", "ENABLE_UNIFIED_GOVERNANCE": "true", "OIDC_ISSUER": ISSUER,
     "OIDC_ACCOUNT_SCOPE_CLAIM": "accounts", "OIDC_ALLOW_UNVERIFIED_REVIEWER_ASSIGNMENTS": "true",
     "AGENT_CREDENTIAL_SIGNING_KEY": "demo-only-" * 5,

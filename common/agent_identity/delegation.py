@@ -273,12 +273,17 @@ def delegable(conn, account_id: str, principal_id: str) -> list[dict]:
     """Effective published Blueprints for this principal's agent, with the tools an owner may delegate."""
     principal = agents.load(conn, account_id, principal_id)
     names = {a["asset_id"]: a["external_id"] for a in inventory.current_assets(conn, account_id)}
+    checks = blueprints.check_all_effective(conn, account_id)
+    cur = conn.cursor()
+    db.execute(cur, """SELECT blueprint_id,content FROM blueprint_versions
+        WHERE account_id=? AND status='PUBLISHED'""", (account_id,))
+    contents = {blueprint_id: json.loads(content) for blueprint_id, content in cur.fetchall()}
     result = []
     for item in blueprints.list_blueprints(conn, [account_id], account_id=account_id):
-        check = blueprints.check_effective(conn, account_id, item["blueprint_id"])
+        check = checks[item["blueprint_id"]]
         if not check["effective"]:
             continue
-        content = blueprints.load_version(conn, account_id, item["blueprint_id"], check["version"])["content"]
+        content = contents[item["blueprint_id"]]
         if content["agent"]["asset_id"] == principal["agent_asset_id"]:
             result.append({"blueprint_id": item["blueprint_id"], "name": item["name"], "version": check["version"],
                            "tools": [{"asset_id": t["asset_id"], "name": names.get(t["asset_id"], t["asset_id"]),

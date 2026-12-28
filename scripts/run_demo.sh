@@ -7,7 +7,7 @@ set -euo pipefail
 # ==================================================
 
 DB_URL=${DB_URL:-"sqlite:///iam_governance.db"}
-MOCK_IAM=${MOCK_IAM:-false}
+LIVE_AWS=${LIVE_AWS:-false}
 SEEDED_IAM=${SEEDED_IAM:-false}
 AWS_REGION_VAL=${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}
 
@@ -21,7 +21,7 @@ echo "=================================================="
 # Portable lowercase (no ${VAR,,} bash4-only)
 seeded_lower=$(printf '%s' "$SEEDED_IAM" | tr '[:upper:]' '[:lower:]')
 
-export MOCK_IAM SEEDED_IAM
+export LIVE_AWS SEEDED_IAM
 python3 - <<'PY'
 from common import aws_clients, config
 mode = config.iam_source_mode()
@@ -51,7 +51,7 @@ printf '\n[2/7] Running Identity Discovery (AWS IAM)...\n'
 export AWS_DEFAULT_REGION="$AWS_REGION_VAL"
 export AWS_REGION="$AWS_REGION_VAL"
 export DB_URL
-export MOCK_IAM SEEDED_IAM
+export LIVE_AWS SEEDED_IAM
 python3 lambdas/identity_discovery/handler.py
 
 # --------------------------------------------------

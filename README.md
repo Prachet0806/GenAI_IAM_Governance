@@ -91,7 +91,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 $env:DB_URL = 'sqlite:///iam_governance.db'
-$env:MOCK_IAM = 'false'; $env:SEEDED_IAM = 'true'; $env:LOCAL_ONLY = 'true'
+$env:LIVE_AWS = 'false'; $env:SEEDED_IAM = 'true'; $env:LOCAL_ONLY = 'true'
 python scripts/migrate.py
 python lambdas/identity_discovery/handler.py
 python lambdas/role_discovery/handler.py
@@ -113,7 +113,7 @@ Blueprints, agent registration, delegation and credentials are then managed thro
 
 ## IAM modes and local stack
 
-| Mode | `MOCK_IAM` | `SEEDED_IAM` | Source |
+| Mode | `LIVE_AWS` | `SEEDED_IAM` | Source |
 | --- | --- | --- | --- |
 | Floci SDK integration | `false` | `false` | `FLOCI` |
 | Real AWS credentials/endpoints | `true` | `false` | `AWS` |
@@ -121,11 +121,11 @@ Blueprints, agent registration, delegation and credentials are then managed thro
 
 Set `AWS_ACCOUNT_ID` for real IAM user/role scans before the first call; STS then verifies the intended account. In Floci mode it must match `FLOCI_ACCOUNT_ID` (default `111111111111`). The live client rejects AWS endpoint overrides. Floci evidence cannot be reused for live AWS remediation. See [Floci smoke, benchmark, fault, and crash tests](docs/floci.md).
 
-For a local OIDC-backed integration stack, copy `.env.example` to `.env`, set a strong `POSTGRES_PASSWORD`, OIDC/API/frontend secrets and role groups, then run `docker compose up --build`. Migrations precede the API; Compose uses PostgreSQL and Floci with `MOCK_IAM=false`, GenAI off, and remediation dry-run. Frontend is bound to `127.0.0.1:3000` and Floci to `127.0.0.1:4566`. The API has no published port, so agents must run on the compose network or reach the gateway through a reverse proxy that exposes only `/agent-gateway/`. See [frontend setup](frontend/README.md). Compose does not provision a real identity provider, managed AWS resources, public TLS/WAF, worker fleet, backups, or monitoring.
+For a local OIDC-backed integration stack, copy `.env.example` to `.env`, set a strong `POSTGRES_PASSWORD`, OIDC/API/frontend secrets and role groups, then run `docker compose up --build`. Migrations precede the API; Compose uses PostgreSQL and Floci with `LIVE_AWS=false`, GenAI off, and remediation dry-run. Frontend is bound to `127.0.0.1:3000` and Floci to `127.0.0.1:4566`. The API has no published port, so agents must run on the compose network or reach the gateway through a reverse proxy that exposes only `/agent-gateway/`. See [frontend setup](frontend/README.md). Compose does not provision a real identity provider, managed AWS resources, public TLS/WAF, worker fleet, backups, or monitoring.
 
 ## Configuration and verification
 
-Use `.env.example` as the configuration inventory. Key groups are `DB_URL`; AWS/Floci account, region and credentials; `MOCK_IAM`/`SEEDED_IAM`; OIDC issuer/audience/JWKS/account-scope claim and role groups; frontend Auth.js settings; audit S3/local flags; and remediation environment, dry-run, allow/denylist and approval gates.
+Use `.env.example` as the configuration inventory. Key groups are `DB_URL`; AWS/Floci account, region and credentials; `LIVE_AWS`/`SEEDED_IAM`; OIDC issuer/audience/JWKS/account-scope claim and role groups; frontend Auth.js settings; audit S3/local flags; and remediation environment, dry-run, allow/denylist and approval gates.
 
 - **AI explanation and Q&A:** `ENABLE_GENAI` and `ENABLE_REVIEW_QA` default off. Explanation traffic additionally needs provider key, pseudonym secret, `AI_PROVIDER_DATA_APPROVED`, region, and exact `AI_PROVIDER_APPROVAL_JSON`; do not enable it without the [AI data, quality, and operational gates](docs/ai-governance.md).
 - **Agent governance:** `BLUEPRINT_AUTHOR_GROUP`, `BLUEPRINT_APPROVER_GROUP` and `AGENT_ADMIN_GROUP` map OIDC groups to roles. `AGENT_CREDENTIAL_SIGNING_KEY` signs agent credentials and nothing else; without it, issuing returns `503`. `AGENT_CREDENTIAL_SECONDARY_KEY` is also accepted while you [rotate it](docs/production-readiness.md). `MCP_GATEWAY_UPSTREAM_TOKENS` maps account ID and exact HTTPS endpoint to the upstream token, which agents never see; the API refuses to start on any other format. Each upstream request carries `X-Governance-Execution` and `X-Governance-Decision`, which match an upstream log line to one stored decision. `MCP_ALLOWED_HOSTS` lists hosts discovery and the gateway may contact; `MCP_ALLOW_PRIVATE_NETWORK=true` admits loopback servers, and only with `APP_ENV=development`; staging and production refuse to start with it.
@@ -134,4 +134,4 @@ Use `.env.example` as the configuration inventory. Key groups are `DB_URL`; AWS/
 
 Keep secrets outside Git.
 
-Run `python scripts/migrate.py` before workers/API. Ordered SQL migrations are checksum-verified and applied transactionally; change schema with a **new** numbered migration, never an edited applied file. Export artifacts use unique run paths under `reports/`; `LOCAL_ONLY=true` skips S3. CI (badge above) runs SQLite/PostgreSQL, Floci, frontend unit/browser/build, and image checks on every push and pull request. Mocked browser journeys do not prove real OIDC/API/AWS behavior. Live AWS, Identity Center, provider, MCP, S3, and production deployment require separate controlled acceptance.
+Run `python scripts/migrate.py` before workers/API. Ordered SQL migrations are checksum-verified and applied transactionally; change schema with a **new** numbered migration, never an edited applied file. Export artifacts use unique run paths under `reports/`; `LOCAL_ONLY=true` skips S3, which staging and production refuse: they need `AUDIT_S3_BUCKET`. CI (badge above) runs SQLite/PostgreSQL, Floci, frontend unit/browser/build, and image checks on every push and pull request. Mocked browser journeys do not prove real OIDC/API/AWS behavior. Live AWS, Identity Center, provider, MCP, S3, and production deployment require separate controlled acceptance.

@@ -34,13 +34,15 @@ from common.agent_runtime import gateway
 from common.agent_runtime import policy as agent_policy
 from common.blueprints import registry as blueprints
 from common.db import db
-from common.governance import certification, gateway_config
+from common.governance import certification, gateway_config, identity_links
 
 @asynccontextmanager
 async def lifespan(_app):
     auth.validate_account_scope_configuration()
     config.mcp_loopback_enabled()
     config.separation_of_duties_bypassed()
+    config.iam_source_mode()
+    config.require_shared_audit_storage()
     gateway.upstream_tokens()
     if config.unified_governance_enabled():
         gateway_config.start_recorder()
@@ -565,13 +567,19 @@ def create_campaign(request: CampaignCreateRequest, claims: dict = Depends(curre
     return {**created, "name": request.name.strip(), "state": "OPEN"}
 
 
+def _is_own_access(conn, claims: dict, account_id: str, principal_id: str) -> bool:
+    return identity_links.is_own_access(
+        conn, os.getenv("OIDC_ISSUER", "").strip(), claims["sub"], account_id, principal_id)
+
+
 def _review_detail_payload(conn, review_id: str, review_state: dict, claims: dict):
     row = repo.fetch_review_ai_context(conn, review_id)
     if not row:
         raise HTTPException(status_code=404, detail="Review not found")
-    assessment = repo.review_assessment_payload(conn, review_id)
-    pinned_manifest = evidence_manifest.review_manifest(conn, review_id)
-    binding = repo.review_evidence_binding(conn, review_id)
+    bindings = repo.review_evidence_bindings(conn, [review_id])  # one slow lookup for the whole page
+    binding = bindings.get(review_id)
+    assessment = repo.review_assessment_payloads(conn, bindings).get(review_id)
+    pinned_manifest = evidence_manifest.review_manifest(conn, review_id, binding=binding) if binding else None
     if not auth.has_group(claims, os.getenv("REVIEWER_GROUP", "")):
         decision_reason = "REVIEWER_GROUP_REQUIRED"
     elif not repo.is_campaign_reviewer(
@@ -580,6 +588,8 @@ def _review_detail_payload(conn, review_id: str, review_state: dict, claims: dic
         decision_reason = "CAMPAIGN_MEMBERSHIP_REQUIRED"
     elif review_state["assigned_reviewer_sub"] not in (None, claims["sub"]):
         decision_reason = "ASSIGNED_TO_ANOTHER_REVIEWER"
+    elif _is_own_access(conn, claims, review_state["account_id"], row[2]):
+        decision_reason = "OWN_ACCESS"
     else:
         decision_reason = None
     return {
@@ -632,7 +642,7 @@ def _review_detail_payload(conn, review_id: str, review_state: dict, claims: dic
             ),
             "review_scope": "GRANT_PATH" if row[12] else "LEGACY_UNKNOWN_PATH",
             "principal_access_status": "not_evaluated",
-            "ai_explanation": ai_artifacts.projection(conn, review_id),
+            "ai_explanation": ai_artifacts.projections(conn, [review_id], bindings)[review_id],
             "review_qa_enabled": config.is_review_qa_enabled(),
             "assigned_reviewer_sub": review_state["assigned_reviewer_sub"],
             "can_decide": decision_reason is None,
@@ -705,6 +715,8 @@ def decide_review(
             raise HTTPException(
                 status_code=409, detail="Review has already been decided"
             )
+        if _is_own_access(conn, claims, campaign_row["account_id"], review[3]):
+            raise HTTPException(status_code=403, detail="You cannot decide a review of your own access")
         binding = repo.review_evidence_binding(conn, review_id)
         # A newer scan does not block the decision, or an open campaign could never finish.
         # Removal still requires the grant to be in the current snapshot.
@@ -891,16 +903,6 @@ def retry_ai_job(job_id: str, claims: dict = Depends(current_reviewer)):
         except provider_controls.ApprovalRejected:
             raise HTTPException(status_code=409, detail="AI provider approval is unavailable for this account") from None
     return job
-
-
-@app.get("/ai/metrics")
-def get_ai_metrics(claims: dict = Depends(current_reviewer)):
-    require_campaign_admin(claims)
-    scopes = auth.identity_summary(claims)["account_scopes"]
-    if scopes is not None and "*" not in scopes:
-        raise HTTPException(status_code=403, detail="AI metrics do not support account-scoped aggregation")
-    with db.get_connection() as conn:
-        return ai_artifacts.metrics(conn)
 
 
 @app.get("/sources/{account_id}/coverage")
@@ -1970,11 +1972,11 @@ def list_ai_assets(
     require_account_scope(claims, account_id)
     with db.get_connection() as conn:
         assets = ai_inventory.current_assets(conn, account_id)
+        attestations = blueprints.latest_attestations(conn, account_id)
         for asset in assets:
             if asset["kind"] == "TOOL":
                 asset["telemetry_fingerprint"] = mcp.telemetry_fingerprint(asset)
-                asset["attestation"] = blueprints.attestation(
-                    conn, account_id, asset["asset_id"], asset["content_sha256"])
+                asset["attestation"] = attestations.get((asset["asset_id"], asset["content_sha256"]))
                 review = asset["attestation"]
                 if review:
                     attributes = asset["attributes"]

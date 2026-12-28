@@ -9,10 +9,10 @@ def pinned_review(conn, review_id: str) -> dict | None:
     binding = repo.review_evidence_binding(conn, review_id)
     if binding is None:
         return None
-    manifest = evidence_manifest.review_manifest(conn, review_id)
+    manifest = evidence_manifest.review_manifest(conn, review_id, binding=binding)
     if manifest is None:
         return None
-    assessment = repo.review_assessment_payload(conn, review_id)
+    assessment = repo.review_assessment_payloads(conn, {review_id: binding}).get(review_id)
     row = repo.fetch_review_ai_context(conn, review_id)
     if assessment is None or row is None:
         return None

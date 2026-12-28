@@ -12,10 +12,6 @@ def _current_level() -> int:
     return _LEVELS.get(config.get_log_level(), 20)
 
 
-# Kept for backwards compat; prefer _current_level() (dynamic).
-_CURRENT_LEVEL = _LEVELS.get(config.LOG_LEVEL, 20)
-
-
 def log(
     action: str,
     status: str,

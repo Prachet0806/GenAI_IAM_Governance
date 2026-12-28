@@ -45,11 +45,7 @@ class Reader:
 @contextlib.contextmanager
 def read_snapshot():
     """Consistency boundary (9.4): everything read inside sees the same committed state."""
-    with db.get_connection() as conn:
-        if db._is_sqlite_now():
-            conn.execute("BEGIN")
-        else:
-            conn.set_session(isolation_level="REPEATABLE READ", readonly=True)
+    with db.read_snapshot() as conn:
         yield Reader(conn, datetime.now(timezone.utc))
 
 

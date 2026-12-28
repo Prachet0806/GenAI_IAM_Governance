@@ -431,3 +431,35 @@ def test_link_api_roles_scope_and_self_service(center, call):  # noqa: F811
     assert call("POST", f"{link}/revoke", carol, json={"reason": " "}).status_code == 409
     assert call("POST", f"{link}/revoke", carol, json=reason).json()["state"] == "REVOKED"
     assert call("GET", url + "?limit=1", ann).json()["next_offset"] is None
+
+
+@pytest.mark.parametrize("scope,target_type,target", [
+    (evidence.IAM_USER_POLICY_SCOPE, "IAM_USER", _arn("carol", kind="user")),
+    (evidence.IDENTITY_CENTER_SCOPE, "IDC_USER", "u-carol"),
+])
+def test_reviewer_cannot_decide_their_own_access(center, call, monkeypatch, scope, target_type, target):  # noqa: F811
+    monkeypatch.setenv("REVIEWER_GROUP", "reviewers")
+    _iam_user()
+    _collect()
+    campaign = generate_campaign({"account_id": ACCOUNT, "source_scope": scope}, None)["campaign_id"]
+    with db.get_connection() as conn:
+        for reviewer in ("carol", "rita"):
+            repo.assign_campaign_reviewer(conn, campaign, reviewer, "admin")
+        cur = conn.cursor()
+        db.execute(cur, """SELECT r.review_id FROM access_reviews r JOIN grant_paths g ON g.grant_id=r.grant_id
+            WHERE r.campaign_id=? AND g.principal_arn LIKE ?""", (campaign, "%/carol" if target_type == "IAM_USER" else "%/u-carol"))
+        review = cur.fetchone()[0]
+    carol, rita = (("carol", "reviewers", ACCOUNT), ("rita", "reviewers", ACCOUNT))
+
+    def reason(who):
+        return call("GET", f"/reviews/{review}", who).json()["can_decide_reason"]
+
+    link = _link(target, target_type, confirm=False)
+    assert reason(carol) is None  # a proposed link proves nothing yet
+    _act(link, "CONFIRMED", "bea")
+    _act(link, "DISPUTED", "carol")  # disputing it yourself does not lift the block
+    assert (reason(carol), reason(rita)) == ("OWN_ACCESS", None)
+    body = {"decision": "APPROVED", "comment": "Mine"}
+    refused = call("POST", f"/reviews/{review}/decision", carol, json=body)
+    assert (refused.status_code, "own access" in refused.text) == (403, True)
+    assert call("POST", f"/reviews/{review}/decision", rita, json=body).status_code == 200

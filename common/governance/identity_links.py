@@ -83,6 +83,14 @@ def for_people(conn, issuer: str, subs: list[str]) -> dict[str, list[dict]]:
     return found
 
 
+def is_own_access(conn, issuer: str, sub: str, account_id: str, principal_id: str) -> bool:
+    """Whether a confirmed link says this person is the principal. An open dispute does not lift it."""
+    targets = {("IAM_USER", f"{account_id}:{principal_id}"), ("IDC_USER", principal_id)}
+    return any((link["target_type"], link["target_ref"]) in targets and link["state"] != "REVOKED"
+               and any(event["event"] == "CONFIRMED" for event in link["events"])
+               for link in for_person(conn, issuer, sub))
+
+
 def visible(conn, issuer: str, sub: str, reader_scopes: list[str], limit: int, offset: int) -> list[dict]:
     """A person's own links, plus those found in accounts this reader may see."""
     where, params = "(human_issuer=? AND human_sub=?)", [issuer, sub]

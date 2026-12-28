@@ -55,7 +55,7 @@ def export_audit_report(*, campaign_id: str | None = None,
     )
 
     try:
-        with db.get_connection() as conn:
+        with db.read_snapshot() as conn:  # a decision saved meanwhile appears whole or not at all
             rows = repo.fetch_reviews_for_export(
                 conn, campaign_id=campaign_id, account_scopes=account_scopes,
                 max_rows=max_rows,

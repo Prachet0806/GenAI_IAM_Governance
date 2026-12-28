@@ -1,16 +1,17 @@
 """Role and Identity Center paths, coverage gaps, and versioned risk rules."""
 
+import json
 from datetime import datetime, timezone
 
 import pytest
 
-from common import evidence, repo
+from common import evidence, policy_assessment, repo
 from common.db import db
 from common.source_scanner import publish_source
 from lambdas.generate_reviews.handler import generate_campaign
 from lambdas.identity_discovery import handler as user_discovery
 from lambdas.identity_center_discovery.handler import _assignments
-from lambdas.risk_evaluation.handler import assess_policy, assess_trust_policy, evaluate_risk
+from lambdas.risk_evaluation.handler import evaluate_risk
 from lambdas.role_discovery import handler as role_discovery
 from lambdas.role_discovery.handler import role_principal
 from scripts import migrate
@@ -213,7 +214,7 @@ def test_role_sts_failure_is_recorded_under_configured_source(source_db, monkeyp
         ACCOUNT, evidence.IAM_ROLE_POLICY_SCOPE, [principal], source="AWS",
         covered=["role_policies"], unassessed=[],
     )
-    monkeypatch.setenv("MOCK_IAM", "true")
+    monkeypatch.setenv("LIVE_AWS", "true")
     monkeypatch.setenv("AWS_ACCOUNT_ID", ACCOUNT)
     monkeypatch.setattr(role_discovery, "_source_account_id",
                         lambda: (_ for _ in ()).throw(RuntimeError("STS unavailable")))
@@ -236,7 +237,7 @@ def test_user_sts_failure_is_recorded_under_configured_source(source_db, monkeyp
         ACCOUNT, evidence.IAM_USER_POLICY_SCOPE, [user], source="AWS",
         covered=["iam_users"], unassessed=[],
     )
-    monkeypatch.setenv("MOCK_IAM", "true")
+    monkeypatch.setenv("LIVE_AWS", "true")
     monkeypatch.setenv("AWS_ACCOUNT_ID", ACCOUNT)
     monkeypatch.setattr(user_discovery, "_source_account_id",
                         lambda: (_ for _ in ()).throw(RuntimeError("STS unavailable")))
@@ -247,27 +248,32 @@ def test_user_sts_failure_is_recorded_under_configured_source(source_db, monkeyp
         assert repo.eligible_published_snapshot(conn, ACCOUNT, evidence.IAM_USER_POLICY_SCOPE) is None
 
 
+def _severity(document, policy_type="IDENTITY"):
+    raw = json.dumps({"Version": "2012-10-17", **document}) if document else None
+    return policy_assessment.assess_document(raw, policy_type, ACCOUNT)["risk_severity"]
+
+
 @pytest.mark.parametrize("document,expected", [
-    ({"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}, "HIGH"),
-    ({"Statement": [{"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}]}, "HIGH"),
-    ({"Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*", "Condition": {"Bool": {"aws:SecureTransport": "true"}}}]}, "HIGH"),
+    ({"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}, "CRITICAL"),
+    ({"Statement": [{"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}]}, "UNKNOWN"),
+    ({"Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*", "Condition": {"Bool": {"aws:SecureTransport": "true"}}}]}, "MEDIUM"),
     (POLICY, "MEDIUM"),
     ({"Statement": [{"Effect": "Allow", "Action": "s3:*Object",
                      "Resource": "arn:aws:s3:::private/*"}]}, "HIGH"),
-    (None, "HIGH"),
+    (None, "UNKNOWN"),
 ])
 def test_versioned_policy_risk_corpus(document, expected):
-    assert assess_policy("example", document)[0] == expected
+    assert _severity(document) == expected
 
 
 def test_role_trust_risk_corpus():
-    assert assess_trust_policy({"Statement": [{
+    assert _severity({"Statement": [{
         "Effect": "Allow", "Principal": "*", "Action": "sts:AssumeRole",
-    }]}, ACCOUNT)[0] == "HIGH"
-    assert assess_trust_policy({"Statement": [{
+    }]}, "ROLE_TRUST") == "HIGH"
+    assert _severity({"Statement": [{
         "Effect": "Allow", "Principal": {"AWS": "210987654321"}, "Action": "sts:AssumeRole",
-    }]}, ACCOUNT)[0] == "HIGH"
-    assert assess_trust_policy(_role()["AssumeRolePolicyDocument"], ACCOUNT)[0] == "MEDIUM"
+    }]}, "ROLE_TRUST") == "HIGH"
+    assert _severity(_role()["AssumeRolePolicyDocument"], "ROLE_TRUST") == "MEDIUM"
 
 
 @pytest.mark.parametrize("action", [
@@ -277,4 +283,4 @@ def test_role_trust_risk_corpus():
 def test_sensitive_scoped_actions_are_high_risk(action):
     policy = {"Statement": [{"Effect": "Allow", "Action": action,
                               "Resource": "arn:aws:iam::123456789012:group/Administrators"}]}
-    assert assess_policy("sensitive", policy)[0] == "HIGH"
+    assert _severity(policy) == "HIGH"

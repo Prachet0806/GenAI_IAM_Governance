@@ -6,6 +6,7 @@ tools, and tools/call is decided and stored before the gateway forwards it upstr
 gateway's own upstream credential, which agents never see. The outcome is then recorded (M7).
 """
 
+import contextlib
 import json
 import os
 import re
@@ -44,18 +45,9 @@ class OutcomeUnknown(Exception):
     """The tool call was sent but gave no usable result, so the tool may have run."""
 
 
-def forward(url: str, account_id: str, tool_name: str, arguments: dict, decision: dict) -> dict:
+def forward(url: str, account_id: str, tool_name: str, arguments: dict, decision: dict | None = None) -> dict:
     # shortcut: one upstream MCP session per call (initialize + tools/call); pool sessions per server
     # if call latency matters.
-    if not _slots.acquire(blocking=False):
-        raise mcp.McpError("Gateway is busy")
-    try:
-        return _call_upstream(url, account_id, tool_name, arguments, decision)
-    finally:
-        _slots.release()
-
-
-def _call_upstream(url: str, account_id: str, tool_name: str, arguments: dict, decision: dict | None = None) -> dict:
     # Gateway-generated values only, so upstream logs can be matched to exactly one stored decision.
     correlation = {"X-Governance-Execution": decision["execution_id"],
                    "X-Governance-Decision": decision["evidence_sha256"]} if decision else None
@@ -90,12 +82,13 @@ def handle(token: str | None, server_name: str, body: dict, session_id: str | No
     if not token:
         raise GatewayError(401, "Agent credential required")
     try:
-        return _handle(token, server_name, body, session_id, claimed_parent)
+        with contextlib.ExitStack() as cleanup:
+            return _handle(cleanup, token, server_name, body, session_id, claimed_parent)
     except policy.ReplayedRequest as exc:  # raised out of the transaction, so its writes roll back
         return _reply(body.get("id"), error={"code": DENIED, "message": str(exc)}), {}
 
 
-def _handle(token, server_name, body, session_id, claimed_parent):
+def _handle(cleanup, token, server_name, body, session_id, claimed_parent):
     method, rpc_id = body.get("method"), body.get("id")
     with db.get_connection() as conn:
         try:
@@ -135,6 +128,11 @@ def _handle(token, server_name, body, session_id, claimed_parent):
         if (not isinstance(rpc_id, (str, int)) or isinstance(rpc_id, bool) or len(str(rpc_id)) > 128
                 or not isinstance(tool_name, str) or not 0 < len(tool_name) <= 128):
             return _reply(rpc_id, error={"code": -32602, "message": "tools/call needs an id and a tool name"}), {}
+        # Before the decision, which may use up a one-time approval.
+        if not _slots.acquire(blocking=False):
+            return _reply(rpc_id, error={"code": UPSTREAM_FAILED, "message":
+                                         "Gateway is busy; nothing was decided or called, so try again"}), {}
+        cleanup.callback(_slots.release)
         decision = policy.decide(conn, ident, session_id, rpc_id, server_name, tool_name, arguments)
         url = decision["destination"]
     # The decision is committed here; nothing is forwarded unless it was stored.

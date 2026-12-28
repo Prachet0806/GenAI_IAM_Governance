@@ -8,42 +8,15 @@ def _get_bool(name: str, default: bool = False) -> bool:
     return os.getenv(name, str(default)).lower() in ("1", "true", "yes", "y", "on")
 
 
-def _get_str(name: str, default: str = "") -> str:
-    return os.getenv(name, default)
-
-
 def _parse_list(name: str) -> set:
     return {
         item.strip().lower() for item in os.getenv(name, "").split(",") if item.strip()
     }
 
 
-# Core configuration (import-time snapshots kept for backwards compat)
-DB_URL = os.getenv("DB_URL", "sqlite:///iam_governance.db")
-AWS_REGION = os.getenv("AWS_REGION", os.getenv("AWS_DEFAULT_REGION", "us-east-1"))
-AWS_PROFILE = os.getenv("AWS_PROFILE")
-MOCK_IAM = _get_bool("MOCK_IAM", False)
-SEEDED_IAM = _get_bool("SEEDED_IAM", False)
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
-
-# Remediation safety (snapshots; prefer runtime getters below)
-DRY_RUN = _get_bool("DRY_RUN", True)
-ENABLE_REMEDIATION = _get_bool("ENABLE_REMEDIATION", False)
-ALLOWLIST = _parse_list("REMEDIATION_ALLOWLIST")
-DENYLIST = _parse_list("REMEDIATION_DENYLIST")
 MANDATORY_DENYLIST = frozenset(
     {"*administratoraccess*", "*breakglass*", "*break-glass*"}
 )
-DENYLIST.update(MANDATORY_DENYLIST)
-
-# Audit export
-AUDIT_S3_BUCKET = os.getenv("AUDIT_S3_BUCKET")
-AUDIT_S3_PREFIX = os.getenv("AUDIT_S3_PREFIX", "")
-LOCAL_ONLY = _get_bool("LOCAL_ONLY", False)
-
-# GenAI
-GENAI_MODEL = os.getenv("GENAI_MODEL", "gemini-3.8-flash")
-GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 
 # Schema/versioning
 SCHEMA_VERSION = "2026-12-gateway-attestation"
@@ -66,20 +39,18 @@ def separation_of_duties_bypassed() -> bool:
 
 # --- Runtime getters (avoid import-time freezing for Lambda) ---
 def iam_source_mode() -> str:
-    """MOCK_IAM=false routes SDK calls to Floci; true uses live AWS."""
+    """LIVE_AWS=false routes SDK calls to Floci; true uses live AWS."""
+    if _get_bool("MOCK_IAM", False):
+        raise ValueError("MOCK_IAM=true meant the real AWS account and was renamed; remove it and set LIVE_AWS")
     seeded = _get_bool("SEEDED_IAM", False)
-    live = _get_bool("MOCK_IAM", False)
+    live = _get_bool("LIVE_AWS", False)
     if seeded and live:
-        raise ValueError("SEEDED_IAM and MOCK_IAM=true cannot be combined")
+        raise ValueError("SEEDED_IAM and LIVE_AWS=true cannot be combined")
     return "MOCK" if seeded else "AWS" if live else "FLOCI"
 
 
 def is_seeded_iam() -> bool:
     return iam_source_mode() == "MOCK"
-
-
-def is_live_aws() -> bool:
-    return iam_source_mode() == "AWS"
 
 
 def is_floci() -> bool:
@@ -206,6 +177,13 @@ def is_local_only() -> bool:
     return _get_bool("LOCAL_ONLY", False)
 
 
+def require_shared_audit_storage():
+    """Exports on one server's disk are missing on every other server."""
+    if os.getenv("APP_ENV", "").strip().lower() in {"staging", "production"} and (
+            is_local_only() or not os.getenv("AUDIT_S3_BUCKET", "").strip()):
+        raise ValueError("Staging and production need AUDIT_S3_BUCKET and LOCAL_ONLY=false")
+
+
 def redact_db_url(url: str | None = None) -> str:
     """Strip password from a DB URL for safe logging. Never log raw DB_URL."""
     raw = url if url is not None else get_db_url()
@@ -282,11 +260,6 @@ def sanitize_details(details: dict | None) -> dict | None:
         return value
 
     return clean(details)
-
-
-def _parsed_db_url(url: str | None = None):
-    # urlparse handles sqlite:///path
-    return urlparse(url if url is not None else get_db_url())
 
 
 def db_is_sqlite(url: str | None = None) -> bool:

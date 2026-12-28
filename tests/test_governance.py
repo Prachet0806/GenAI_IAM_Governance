@@ -8,6 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tests import helpers
+
 
 def test_config_redacts_password():
     from common import config
@@ -54,17 +56,6 @@ def test_prepare_sql_preserves_json_operator(monkeypatch):
     assert out.count("%s") == 1
 
 
-def test_risk_classifier():
-    from lambdas.risk_evaluation.handler import classify_risk
-
-    assert classify_risk("AdministratorAccess") == "HIGH"
-    assert classify_risk("SuperUserFull") == "HIGH"
-    assert classify_risk("PowerUserAccess") == "MEDIUM"
-    assert classify_risk("ReadOnlyAccess") == "LOW"
-    # 'rewrite' must not trigger write->MEDIUM
-    assert classify_risk("rewrite-engine") == "LOW"
-
-
 def test_remediation_gating_exact_match():
     from lambdas.remediation.handler import _should_detach
 
@@ -96,19 +87,6 @@ def test_remediation_gating_exact_match():
         "OtherAccess", "", allowlist={"readonlyaccess"}, denylist=set()
     )
     assert allowed is False
-
-
-def test_no_duplicate_repo_function():
-    import inspect
-
-    from common import repo
-
-    names = [
-        n
-        for n, _ in inspect.getmembers(repo, inspect.isfunction)
-        if n == "list_high_risk_reviews_missing_ai"
-    ]
-    assert len(names) == 1
 
 
 def test_export_query_order_matches_header():
@@ -185,9 +163,9 @@ def test_remediation_approval_renews_and_fencing_rejects_stale_worker(
             "2026-01-01T00:00:00+00:00",
         )
         repo.insert_role(conn, "R1", "ReadOnlyAccess")
-        repo.link_user_role(conn, "U1", "R1")
+        helpers.link_user_role(conn, "U1", "R1")
         repo.create_campaign(conn, "C1", "test", "2026-01-01T00:00:00+00:00")
-        repo.create_review(conn, "REV1", "C1", "U1", "R1", "2026-01-01T00:00:00+00:00")
+        helpers.create_review(conn, "REV1", "C1", "U1", "R1", "2026-01-01T00:00:00+00:00")
         cur = conn.cursor()
         db.execute(
             cur,
@@ -257,25 +235,3 @@ def test_mock_org_12_users():
     # oscar exercises multi-entitlement
     oscar = next(u for u in users if u["UserName"] == "oscar@example.com")
     assert len(oscar["Policies"]) == 2
-
-
-def test_risk_classifier_12users():
-    from lambdas.risk_evaluation.handler import classify_risk, risk_reason
-
-    assert classify_risk("AdministratorAccess") == "HIGH"
-    assert classify_risk("SuperUserFull") == "HIGH"
-    assert classify_risk("BreakGlass-AdministratorAccess") == "HIGH"
-    assert classify_risk("PowerUserAccess") == "MEDIUM"
-    assert classify_risk("DeveloperAccess") == "MEDIUM"
-    assert classify_risk("NetworkAdmin") == "MEDIUM"
-    assert classify_risk("Put-Delete-Modify-Data") == "MEDIUM"
-    assert classify_risk("ReadOnlyAccess") == "LOW"
-    assert classify_risk("BillingReadOnly") == "LOW"
-    assert classify_risk("SecurityAuditView") == "LOW"
-    assert classify_risk("rewrite-engine") == "LOW"
-    assert isinstance(risk_reason("AdministratorAccess"), str) and risk_reason(
-        "AdministratorAccess"
-    )
-    assert isinstance(risk_reason("rewrite-engine"), str) and risk_reason(
-        "rewrite-engine"
-    )

@@ -66,7 +66,7 @@ def _assert_publication(snapshot_id, review_count, *, eligible):
 @pytest.mark.skipif(os.getenv("FLOCI_LIFECYCLE") != "1", reason="requires disposable seeded Floci")
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 def test_floci_interruption_recovery_and_overlapping_scans(backend, tmp_path, monkeypatch):
-    monkeypatch.setenv("MOCK_IAM", "false")
+    monkeypatch.setenv("LIVE_AWS", "false")
     monkeypatch.setenv("SEEDED_IAM", "false")
     monkeypatch.setenv("AWS_ACCOUNT_ID", "111111111111")
     monkeypatch.setenv("FLOCI_ACCOUNT_ID", "111111111111")
@@ -223,7 +223,7 @@ def test_floci_interruption_recovery_and_overlapping_scans(backend, tmp_path, mo
 @pytest.mark.skipif(os.getenv("FLOCI_CRASH") != "1", reason="requires disposable seeded Floci")
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 def test_floci_process_termination_boundaries(backend, tmp_path, monkeypatch):
-    monkeypatch.setenv("MOCK_IAM", "false")
+    monkeypatch.setenv("LIVE_AWS", "false")
     monkeypatch.setenv("SEEDED_IAM", "false")
     monkeypatch.setenv("AWS_ACCOUNT_ID", "111111111111")
     monkeypatch.setenv("FLOCI_ACCOUNT_ID", "111111111111")
@@ -282,7 +282,7 @@ def test_floci_process_termination_boundaries(backend, tmp_path, monkeypatch):
 @pytest.mark.skipif(os.getenv("FLOCI_FAULTS") != "1", reason="requires disposable seeded Floci")
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 def test_floci_http_faults_keep_partial_scans_unpublished(backend, tmp_path, monkeypatch):
-    monkeypatch.setenv("MOCK_IAM", "false")
+    monkeypatch.setenv("LIVE_AWS", "false")
     monkeypatch.setenv("SEEDED_IAM", "false")
     monkeypatch.setenv("AWS_ACCOUNT_ID", "111111111111")
     monkeypatch.setenv("FLOCI_ACCOUNT_ID", "111111111111")

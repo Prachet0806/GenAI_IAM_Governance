@@ -23,6 +23,7 @@ from tests.test_governance_paths import (  # noqa: F401
     ADMIN, READ, _arn, _declare, _document, _owners, _role, _scan, call, world)
 from tests.test_identity_links import _iam_user, _link
 from tests.test_migrations import postgres_schema  # noqa: F401
+from tests import helpers
 
 URL = "/governance/certifications"
 CARA, RITA = ("cara", "campaign-admins", ACCOUNT), ("rita", "agent-reviewers", ACCOUNT)
@@ -436,7 +437,7 @@ def _iam_review(conn):
     repo.insert_role(conn, "R1", "Reader")
     repo.create_campaign(conn, "C1", "IAM Q4", now)
     db.execute(cur, "UPDATE campaigns SET account_id=? WHERE campaign_id='C1'", (ACCOUNT,))
-    repo.create_review(conn, "REV1", "C1", "U1", "R1", now)
+    helpers.create_review(conn, "REV1", "C1", "U1", "R1", now)
     db.execute(cur, "UPDATE access_reviews SET assigned_reviewer_sub='ira' WHERE review_id='REV1'")
 
     def insert(table, **row):

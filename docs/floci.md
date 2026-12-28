@@ -2,7 +2,7 @@
 
 Floci 2.5.0 exercises the boto3 request/response path before live AWS. `common/aws_clients.py` routes clients, and discoveries record source `FLOCI`. Its default synthetic account is `111111111111`; set matching `AWS_ACCOUNT_ID` and `FLOCI_ACCOUNT_ID`. Floci health and the default `test/test` credentials do **not** prove AWS IAM semantics, effective access, least-privilege enforcement, throttling, or live readiness.
 
-| Mode | `MOCK_IAM` | `SEEDED_IAM` | Source |
+| Mode | `LIVE_AWS` | `SEEDED_IAM` | Source |
 | --- | --- | --- | --- |
 | Floci endpoint | `false` | `false` | `FLOCI` |
 | Live AWS credential chain/endpoints | `true` | `false` | `AWS` |
@@ -15,7 +15,7 @@ With Docker Desktop running, use a disposable emulator:
 ```powershell
 docker compose -f docker-compose.floci.yml up -d
 $env:FLOCI_INTEGRATION = '1'
-$env:MOCK_IAM = 'false'; $env:SEEDED_IAM = 'false'
+$env:LIVE_AWS = 'false'; $env:SEEDED_IAM = 'false'
 $env:FLOCI_ENDPOINT_URL = 'http://127.0.0.1:4566'
 $env:FLOCI_ACCOUNT_ID = '111111111111'; $env:AWS_ACCOUNT_ID = '111111111111'
 .\.venv\Scripts\python.exe -m pytest -q tests/test_floci_integration.py
@@ -24,7 +24,7 @@ docker compose -f docker-compose.floci.yml down
 
 The test creates a unique user, policy, and role, scans user/role paths through SDK clients, and verifies pinned observations in a temporary SQLite database. It does not reset emulator state. CI uses a fresh service container. For the OIDC-backed local stack, fill root `.env` from `.env.example` and run `docker compose up --build`; API uses internal `http://floci:4566`, with host access bound to loopback. Defaults keep GenAI off, `DRY_RUN=true`, and `ALLOW_EMULATOR_MUTATION=false`.
 
-An emulator remediation exercise still needs an OIDC review decision and independent approval on a `FLOCI` snapshot. In a disposable stack set `APP_ENV=emulator`, `DRY_RUN=false`, `ENABLE_REMEDIATION=true`, `ALLOW_EMULATOR_MUTATION=true`, and a narrow `REMEDIATION_ALLOWLIST`; keep `ALLOW_LIVE_REMEDIATION=false`. Recreate the API container, then run `docker compose run --rm api python lambdas/remediation/handler.py`. The worker checks account/source, emulator health, approval, exact path, allowlist, and postflight observation. Live AWS requires `MOCK_IAM=true`, `SEEDED_IAM=false`, a real `AWS_ACCOUNT_ID`, and real credentials. Endpoint overrides are rejected; collect a **new AWS snapshot** because Floci evidence cannot authorize live remediation.
+An emulator remediation exercise still needs an OIDC review decision and independent approval on a `FLOCI` snapshot. In a disposable stack set `APP_ENV=emulator`, `DRY_RUN=false`, `ENABLE_REMEDIATION=true`, `ALLOW_EMULATOR_MUTATION=true`, and a narrow `REMEDIATION_ALLOWLIST`; keep `ALLOW_LIVE_REMEDIATION=false`. Recreate the API container, then run `docker compose run --rm api python lambdas/remediation/handler.py`. The worker checks account/source, emulator health, approval, exact path, allowlist, and postflight observation. Live AWS requires `LIVE_AWS=true`, `SEEDED_IAM=false`, a real `AWS_ACCOUNT_ID`, and real credentials. Endpoint overrides are rejected; collect a **new AWS snapshot** because Floci evidence cannot authorize live remediation.
 
 ## Deterministic 100-user benchmark
 
@@ -32,7 +32,7 @@ An emulator remediation exercise still needs an OIDC review decision and indepen
 
 ```powershell
 docker compose -f docker-compose.floci-benchmark.yml up -d
-$env:MOCK_IAM = 'false'; $env:SEEDED_IAM = 'false'
+$env:LIVE_AWS = 'false'; $env:SEEDED_IAM = 'false'
 $env:AWS_ACCOUNT_ID = '111111111111'; $env:FLOCI_ACCOUNT_ID = '111111111111'
 .\.venv\Scripts\python.exe scripts/seed_floci_scale.py --profile baseline --seed 42 --output benchmarks/results/baseline-manifest.json --metrics-output benchmarks/results/baseline-seed.json
 .\.venv\Scripts\python.exe benchmarks/run_floci_benchmark.py --manifest benchmarks/results/baseline-manifest.json --db-url sqlite:///benchmarks/results/sqlite-1.db --output benchmarks/results/sqlite-1.json

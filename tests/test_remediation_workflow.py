@@ -74,7 +74,7 @@ def prepared_review(tmp_path, monkeypatch):
             assert approval["action_type"] == repo.REMEDIATION_ACTIONS[grant_type]
             with db.get_connection() as conn:
                 assert repo.is_remediation_approved(conn, review_id, snapshot_id)
-        monkeypatch.setenv("MOCK_IAM", "true")
+        monkeypatch.setenv("LIVE_AWS", "true")
         monkeypatch.setenv("DRY_RUN", "false")
         monkeypatch.setenv("ENABLE_REMEDIATION", "true")
         monkeypatch.setenv("ALLOW_LIVE_REMEDIATION", "true")
@@ -94,6 +94,8 @@ def prepared_review(tmp_path, monkeypatch):
 
 
 def test_real_approver_detail_and_approval_routes(prepared_review, monkeypatch):
+    monkeypatch.setenv("AUDIT_S3_BUCKET", "test-exports")
+    monkeypatch.setenv("LOCAL_ONLY", "false")
     review_id = prepared_review(approve=False)
     monkeypatch.setattr(auth, "verify_access_token", lambda _token: _scoped_claims("approver", ["approvers"]))
     headers = {"Authorization": "Bearer test-token"}
@@ -466,7 +468,7 @@ def test_live_action_requires_staging_acceptance_and_production_stays_closed(
 
 def test_floci_cannot_execute_an_aws_sourced_review(prepared_review, monkeypatch):
     prepared_review()
-    monkeypatch.setenv("MOCK_IAM", "false")
+    monkeypatch.setenv("LIVE_AWS", "false")
     monkeypatch.setenv("SEEDED_IAM", "false")
     monkeypatch.setenv("APP_ENV", "emulator")
     monkeypatch.setenv("FLOCI_ACCOUNT_ID", ACCOUNT_A)

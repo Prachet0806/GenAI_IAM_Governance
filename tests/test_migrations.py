@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 
 from scripts import migrate
+from tests import helpers
 
 
 def _legacy_baseline_sql():
@@ -539,19 +540,19 @@ def test_postgres_legacy_ai_explanation_projection(postgres_schema):
         repo.insert_user(conn, "U1", "alice", "arn:aws:iam::123:user/alice", "2026-01-01T00:00:00+00:00")
         repo.insert_role(conn, "R1", "Reader", "LOW")
         repo.create_campaign(conn, "C1", "test", "2026-01-01T00:00:00+00:00")
-        repo.create_review(conn, "REV1", "C1", "U1", "R1", "2026-01-01T00:00:00+00:00")
+        helpers.create_review(conn, "REV1", "C1", "U1", "R1", "2026-01-01T00:00:00+00:00")
         db.execute(conn.cursor(), "UPDATE access_reviews SET ai_risk_summary=? WHERE review_id=?", ("First", "REV1"))
         for generation_id, summary, when in (
             ("GEN1", "First", "2026-01-02T00:00:00+00:00"),
             ("GEN2", "Second", "2026-01-03T00:00:00+00:00"),
         ):
-            repo.record_ai_generation(
+            helpers.record_ai_generation(
                 conn, generation_id, "REV1", "MODEL", "SUCCESS", "model", "v1",
                 "input-hash", hashlib.sha256(summary.encode("utf-8")).hexdigest(),
                 summary, when,
             )
     with db.get_connection() as conn:
-        explanation = repo.fetch_legacy_ai_explanation(conn, "REV1")
+        explanation = repo.fetch_legacy_ai_explanations(conn, ["REV1"])["REV1"]
     assert explanation["summary"] == "First"
     assert explanation["generation_id"] == "GEN1"
     assert explanation["provenance_state"] == "older_matching_generation"
@@ -600,6 +601,12 @@ def test_postgres_ai_claim_contention(postgres_schema):
         cur = conn.cursor()
         db.execute(cur, "SELECT review_id FROM access_reviews WHERE campaign_id=?", (campaign["campaign_id"],))
         ai_artifacts.enqueue_review(conn, cur.fetchone()[0], pseudonym_key="test-key")
+
+    # While another worker is taking the job, this one moves on at once.
+    with db.get_connection() as busy, db.get_connection() as conn:
+        busy.cursor().execute("SELECT job_id FROM ai_jobs FOR UPDATE")
+        conn.cursor().execute("SET LOCAL lock_timeout='2s'")
+        assert ai_artifacts.claim_job(conn) is None
 
     def claim(_):
         with psycopg2.connect(postgres_schema) as conn:
@@ -719,7 +726,7 @@ def test_postgres_remediation_approval_events_and_worker_contention(
         review_id, Response(), {"sub": "approver", "groups": ["approvers"]},
         review_service.RemediationApprovalRequest(decision="APPROVED", reason="Independent approval"),
     )
-    monkeypatch.setenv("MOCK_IAM", "true")
+    monkeypatch.setenv("LIVE_AWS", "true")
     monkeypatch.setenv("DRY_RUN", "false")
     monkeypatch.setenv("ENABLE_REMEDIATION", "true")
     monkeypatch.setenv("ALLOW_LIVE_REMEDIATION", "true")
@@ -829,7 +836,7 @@ def test_postgres_remediation_approval_decline_are_mutually_exclusive(
             )
 
     if outcomes[1] == "declined":
-        monkeypatch.setenv("MOCK_IAM", "true")
+        monkeypatch.setenv("LIVE_AWS", "true")
         monkeypatch.setenv("DRY_RUN", "false")
         monkeypatch.setenv("ENABLE_REMEDIATION", "true")
         monkeypatch.setenv("ALLOW_LIVE_REMEDIATION", "true")
@@ -882,7 +889,7 @@ def test_postgres_operator_reconciliation_is_lease_bound(postgres_schema, monkey
         review_service.RemediationApprovalRequest(decision="APPROVED", reason="Independent approval"),
     )
     for key, value in {
-        "MOCK_IAM": "true", "DRY_RUN": "false", "ENABLE_REMEDIATION": "true",
+        "LIVE_AWS": "true", "DRY_RUN": "false", "ENABLE_REMEDIATION": "true",
         "ALLOW_LIVE_REMEDIATION": "true", "REMEDIATION_ALLOWLIST": "Reader",
         "AWS_ACCOUNT_ID": ACCOUNT_A,
         "STAGING_REMEDIATION_ACCEPTANCE_ID": "pg-test-acceptance",
@@ -908,3 +915,45 @@ def test_postgres_operator_reconciliation_is_lease_bound(postgres_schema, monkey
     with pytest.raises(psycopg2.errors.RaiseException):
         with psycopg2.connect(postgres_schema) as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM remediation_reconciliation_events")
+
+
+def test_postgres_connections_are_reused_clean(postgres_schema, monkeypatch):
+    from common import db as db_module
+    from common.db import db
+
+    def use(sql=None, **session):
+        with db.get_connection() as conn:
+            if session:
+                conn.set_session(**session)
+            cur = conn.cursor()
+            if sql:
+                cur.execute(sql)
+            cur.execute("SELECT pg_backend_pid(),current_setting('transaction_isolation'),"
+                        "current_setting('transaction_read_only'),current_schema()")
+            return cur.fetchone()
+
+    schema = use()[3]
+    first = use(isolation_level="REPEATABLE READ", readonly=True)
+    assert first[1:3] == ("repeatable read", "on")
+    assert use() == (first[0], "read committed", "off", schema)
+
+    with pytest.raises(Exception, match="missing_table"):
+        use("SELECT * FROM missing_table")
+    assert use()[0] == first[0]  # rolled back, then usable again
+
+    with db.get_connection() as one, db.get_connection() as two:  # two callers never share one
+        assert one is not two
+    assert len(db._idle) == 2
+    psycopg2 = pytest.importorskip("psycopg2")
+    admin = psycopg2.connect(postgres_schema)
+    killed = [conn.info.backend_pid for _, conn, _ in db._idle]
+    admin.cursor().execute("SELECT pg_terminate_backend(pid) FROM unnest(%s) pid", (killed,))
+    admin.close()
+    assert use()[0] not in killed  # the server closed them while they were idle
+
+    monkeypatch.setattr(db_module, "IDLE_SECONDS", 0)
+    old = use()[0]
+    assert use()[0] != old
+    monkeypatch.setattr(db_module, "MAX_IDLE", 0)
+    use()
+    assert not db._idle

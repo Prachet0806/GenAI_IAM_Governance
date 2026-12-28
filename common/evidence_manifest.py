@@ -4,10 +4,11 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-from common import evidence, repo
+from common import config, evidence, repo
 from common.db import db
 
 SCHEMA_VERSION = "evidence-manifest-v1"
+_summaries: dict[tuple[str, str], dict] = {}
 
 
 def _utc(value):
@@ -87,13 +88,7 @@ def source_manifest(conn, snapshot_id: str) -> dict | None:
     return {"manifest": body, "sha256": canonical_hash(body)}
 
 
-def review_manifest(conn, review_id: str, *, source: dict | None = None,
-                    source_cache: dict | None = None, binding: dict | None = None) -> dict | None:
-    """Build a review manifest, optionally reusing database reads within one export."""
-    binding = binding or repo.review_evidence_binding(conn, review_id)
-    if binding is None:
-        return None
-    cache = {} if source_cache is None else source_cache
+def _checked_source(conn, binding: dict, cache: dict) -> dict | None:
     snapshot_id = binding["snapshot_id"]
     if snapshot_id not in cache:
         original = source_manifest(conn, snapshot_id)
@@ -102,8 +97,6 @@ def review_manifest(conn, review_id: str, *, source: dict | None = None,
         references = original["manifest"]["snapshots"][0]["evidence"]
         cache[snapshot_id] = (original, {item["observation_id"]: item for item in references})
     original, references = cache[snapshot_id]
-    if source is not None and source != original:
-        raise ValueError("Source manifest does not match the review's published snapshot")
     manifest = original["manifest"]
     reference = references.get(binding["observation_id"])
     if (manifest["account_id"] != binding["account_id"] or manifest["source_scope"] != binding["source_scope"]
@@ -113,6 +106,39 @@ def review_manifest(conn, review_id: str, *, source: dict | None = None,
                 "grant_id", "policy_sha256", "policy_version", "source_id", "attachment_id", "evidence_status",
             ))):
         raise ValueError("Review evidence does not match its published source manifest")
+    return original
+
+
+def source_summary(conn, snapshot_id: str) -> dict | None:
+    """Hash and observation window of the source manifest.
+
+    Published snapshots never change, so each process builds the full manifest once per snapshot.
+    """
+    key = (config.get_db_url(), snapshot_id)
+    summary = _summaries.get(key)
+    if summary is None:
+        source = source_manifest(conn, snapshot_id)
+        if source is None:
+            return None
+        if len(_summaries) >= 1000:
+            _summaries.clear()
+        summary = _summaries[key] = {
+            "sha256": source["sha256"],
+            "observation_window": source["manifest"]["snapshots"][0]["observation_window"]}
+    return summary
+
+
+def review_manifest(conn, review_id: str, *, source_cache: dict | None = None,
+                    binding: dict | None = None) -> dict | None:
+    """Build a review manifest. An export passes a cache and gets each full source manifest in it,
+    checked against the review's evidence."""
+    binding = binding or repo.review_evidence_binding(conn, review_id)
+    if binding is None:
+        return None
+    original = (source_summary(conn, binding["snapshot_id"]) if source_cache is None
+                else _checked_source(conn, binding, source_cache))
+    if original is None:
+        return None
     body = {
         "schema_version": SCHEMA_VERSION,
         "kind": "REVIEW",

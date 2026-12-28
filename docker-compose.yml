@@ -42,7 +42,9 @@ services:
       APP_ENV: ${APP_ENV:-development}
       DB_URL: postgresql://iam_governance:${POSTGRES_PASSWORD}@postgres:5432/iam_governance
       LOCAL_ONLY: "false"
-      MOCK_IAM: "false"
+      AUDIT_S3_BUCKET: ${AUDIT_S3_BUCKET:-}
+      AUDIT_S3_PREFIX: ${AUDIT_S3_PREFIX:-}
+      LIVE_AWS: "false"
       SEEDED_IAM: "false"
       FLOCI_ENDPOINT_URL: http://floci:4566
       FLOCI_ACCOUNT_ID: "111111111111"

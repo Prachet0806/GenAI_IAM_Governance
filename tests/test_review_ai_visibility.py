@@ -14,6 +14,7 @@ from api.review_service import app
 from common import auth, repo
 from common.db import db
 from scripts import migrate
+from tests import helpers
 
 
 def _seed(tmp_path, monkeypatch):
@@ -26,7 +27,7 @@ def _seed(tmp_path, monkeypatch):
         repo.insert_role(conn, "R2", "AnotherPolicy", "LOW")
         for campaign_id, review_id, role_id in (("C1", "REV1", "R1"), ("C2", "REV2", "R2")):
             repo.create_campaign(conn, campaign_id, campaign_id, "2026-01-01T00:00:00+00:00")
-            repo.create_review(conn, review_id, campaign_id, "U1", role_id, "2026-01-01T00:00:00+00:00")
+            helpers.create_review(conn, review_id, campaign_id, "U1", role_id, "2026-01-01T00:00:00+00:00")
         repo.assign_campaign_reviewer(conn, "C1", "assigned", "admin")
 
     def verify_token(token):
@@ -45,7 +46,7 @@ def _get(client, review_id="REV1", token="assigned"):
 
 
 def _record_generation(conn, generation_id, summary, when, *, source="MODEL", output_hash=None):
-    repo.record_ai_generation(
+    helpers.record_ai_generation(
         conn, generation_id, "REV1", source, "SUCCESS",
         "example-model" if source == "MODEL" else None,
         "v1", "input-hash",

@@ -18,6 +18,7 @@ from common.db import db
 from reports.export_audit import export_audit_report
 from scripts import migrate
 from tests.test_migrations import postgres_schema  # noqa: F401
+from tests import helpers
 
 
 def _setup(tmp_path, monkeypatch, *, postgres=False):
@@ -32,7 +33,7 @@ def _setup(tmp_path, monkeypatch, *, postgres=False):
         for index in (1, 2):
             repo.insert_role(conn, f"R{index}", f"Policy{index}", "HIGH")
             repo.create_campaign(conn, f"C{index}", f"Campaign{index}", "2026-01-01T00:00:00+00:00")
-            repo.create_review(conn, f"REV{index}", f"C{index}", "U1", f"R{index}", "2026-01-01T00:00:00+00:00")
+            helpers.create_review(conn, f"REV{index}", f"C{index}", "U1", f"R{index}", "2026-01-01T00:00:00+00:00")
         repo.assign_campaign_reviewer(conn, "C1", "alice", "admin")
         repo.assign_campaign_reviewer(conn, "C1", "bob", "admin")
         repo.assign_campaign_reviewer(conn, "C2", "charlie", "admin")
@@ -260,7 +261,7 @@ def test_campaign_deadline_moves_only_reviews_that_follow_it(tmp_path, monkeypat
     with db.get_connection() as conn:
         for index in (3, 4):
             repo.insert_role(conn, f"R{index}", f"Policy{index}", "HIGH")
-            repo.create_review(conn, f"REV{index}", "C1", "U1", f"R{index}", "2026-01-01T00:00:00+00:00")
+            helpers.create_review(conn, f"REV{index}", "C1", "U1", f"R{index}", "2026-01-01T00:00:00+00:00")
         db.execute(conn.cursor(), "UPDATE access_reviews SET status='APPROVED' WHERE review_id='REV4'")
 
     def dates():
@@ -407,7 +408,7 @@ def test_bulk_assignment_is_atomic_and_correlates_events(tmp_path, monkeypatch, 
     client, _ = _setup(tmp_path, monkeypatch, postgres=backend == "postgres")
     with db.get_connection() as conn:
         repo.insert_role(conn, "R3", "Policy3", "HIGH")
-        repo.create_review(conn, "Z-FINAL", "C1", "U1", "R3", "2026-01-01T00:00:00+00:00")
+        helpers.create_review(conn, "Z-FINAL", "C1", "U1", "R3", "2026-01-01T00:00:00+00:00")
         db.execute(conn.cursor(), "UPDATE access_reviews SET status='APPROVED' WHERE review_id='Z-FINAL'")
     path = "/campaigns/C1/assignments"
     body = {"reviewer_sub": "bob", "review_ids": ["REV1", "Z-FINAL"]}
@@ -476,3 +477,62 @@ def test_misconfigured_directory_does_not_fall_back_to_manual_entry(monkeypatch)
     assert auth.reviewer_assignment_mode() == "unavailable"
     with pytest.raises(auth.ReviewerDirectoryUnavailable):
         auth.require_verified_reviewer_assignment("reviewer", "123456789012")
+
+
+def test_only_one_of_two_simultaneous_decisions_counts(tmp_path, monkeypatch, postgres_schema):  # noqa: F811
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    client, _ = _setup(tmp_path, monkeypatch, postgres=True)
+
+    def decide(who, decision):
+        return _request(client, "POST", "/reviews/REV1/decision", who, {"decision": decision, "comment": "x"})
+
+    with ThreadPoolExecutor(2) as pool:
+        with db.get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT 1 FROM campaigns WHERE campaign_id='C1' FOR UPDATE")
+            futures = [pool.submit(decide, "alice", "APPROVED"), pool.submit(decide, "bob", "REVOKED")]
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:  # until both have read the review and wait for this lock
+                cur.execute("""SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                    WHERE NOT l.granted AND pg_backend_pid()=ANY(pg_blocking_pids(l.pid))
+                       OR (NOT l.granted AND l.locktype='tuple')""")
+                if cur.fetchone()[0] >= 2:
+                    break
+                cur.execute("SELECT pg_stat_clear_snapshot()")
+                time.sleep(0.05)
+            else:
+                pytest.fail("Both requests should be waiting for the campaign")
+        codes = sorted(future.result().status_code for future in futures)
+    assert codes == [200, 409]
+    with db.get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT decision FROM review_decision_events WHERE review_id='REV1'")
+        events = cur.fetchall()
+        cur.execute("SELECT status FROM access_reviews WHERE review_id='REV1'")
+        assert events == [cur.fetchone()]
+
+
+def test_export_ignores_changes_made_while_it_reads(tmp_path, monkeypatch, postgres_schema):  # noqa: F811
+    client, _ = _setup(tmp_path, monkeypatch, postgres=True)
+    monkeypatch.setenv("LOCAL_ONLY", "true")
+    monkeypatch.chdir(tmp_path)
+    fetch, done = repo.fetch_reviews_for_export, []
+
+    def decide_after_fetch(*args, **kwargs):
+        rows = fetch(*args, **kwargs)
+        if not done:
+            done.append(_request(client, "POST", "/reviews/REV1/decision", "alice",
+                                 {"decision": "APPROVED", "comment": "x"}).status_code)
+        return rows
+
+    monkeypatch.setattr(repo, "fetch_reviews_for_export", decide_after_fetch)
+
+    def exported():
+        records = json.loads((tmp_path / export_audit_report()["json"]).read_text(encoding="utf-8"))
+        record = next(row for row in records if row["review_id"] == "REV1")
+        return record["status"], len(record["decision_events"])
+
+    assert exported() == ("PENDING", 0) and done == [200]
+    assert exported() == ("APPROVED", 1)

@@ -12,6 +12,7 @@ from common.db import db
 from lambdas.generate_reviews.handler import generate_campaign
 from lambdas.risk_evaluation.handler import evaluate_risk
 from scripts import migrate
+from tests import helpers
 
 
 ACCOUNT_A = "123456789012"
@@ -644,7 +645,8 @@ def test_release1_auditor_reconstructs_historical_review_with_account_isolation(
     assert response.status_code == 200
     body = response.json()
     assert body["review_manifest"] == frozen
-    assert body["source_manifest"] == source
+    assert body["source_manifest_sha256"] == source["sha256"]
+    assert "source_manifest" not in body
     assert body["observed_path"]["attachment_id"] == POLICY_ARN
     assert body["observed_at"] == observations[0]["observed_at"]
     assert body["current_snapshot_eligible"] is False
@@ -907,7 +909,7 @@ def test_direct_path_remediation_does_not_claim_group_access_removed(
 
     fake = FakeIam()
     monkeypatch.setattr(remediation, "_get_iam_client", lambda: fake)
-    monkeypatch.setenv("MOCK_IAM", "true")
+    monkeypatch.setenv("LIVE_AWS", "true")
     monkeypatch.setenv("DRY_RUN", "false")
     monkeypatch.setenv("ENABLE_REMEDIATION", "true")
     monkeypatch.setenv("ALLOW_LIVE_REMEDIATION", "true")
@@ -934,9 +936,9 @@ def test_legacy_review_remains_labelled_and_cannot_remediate(sqlite_evidence_db)
         repo.insert_user(conn, "legacy-user", "legacy", f"arn:aws:iam::{ACCOUNT_A}:user/legacy",
                          datetime.now(timezone.utc).isoformat())
         repo.insert_role(conn, POLICY_ARN, "Reader")
-        repo.link_user_role(conn, "legacy-user", POLICY_ARN)
+        helpers.link_user_role(conn, "legacy-user", POLICY_ARN)
         repo.create_campaign(conn, "legacy-campaign", "legacy", datetime.now(timezone.utc).isoformat())
-        repo.create_review(conn, "legacy-review", "legacy-campaign", "legacy-user", POLICY_ARN,
+        helpers.create_review(conn, "legacy-review", "legacy-campaign", "legacy-user", POLICY_ARN,
                            datetime.now(timezone.utc).isoformat())
         row = repo.fetch_review_ai_context(conn, "legacy-review")
         assert row[19] == "legacy_unknown_path"
@@ -995,7 +997,7 @@ def test_approval_and_live_gate_are_source_specific(sqlite_evidence_db, monkeypa
             review_service.RemediationApprovalRequest(decision="APPROVED", reason="Independent approval"),
         )
     assert exc.value.status_code == 409
-    monkeypatch.setenv("MOCK_IAM", "true")
+    monkeypatch.setenv("LIVE_AWS", "true")
     monkeypatch.setenv("DRY_RUN", "false")
     monkeypatch.setenv("ENABLE_REMEDIATION", "true")
     monkeypatch.setenv("ALLOW_LIVE_REMEDIATION", "true")
@@ -1057,7 +1059,15 @@ def test_review_manifest_rejects_substituted_or_incomplete_evidence(sqlite_evide
         review = conn.execute("SELECT review_id FROM access_reviews WHERE campaign_id=?",
                               (campaign["campaign_id"],)).fetchone()[0]
         source = evidence_manifest.source_manifest(conn, snapshot)
-        pinned = evidence_manifest.review_manifest(conn, review, source=source)
+        pinned = evidence_manifest.review_manifest(conn, review)
+
+        def pin(manifest):
+            """Build the review manifest from this source manifest, as an export does."""
+            item = {"manifest": manifest, "sha256": evidence_manifest.canonical_hash(manifest)}
+            rows = {row["observation_id"]: row for row in manifest["snapshots"][0]["evidence"]}
+            return evidence_manifest.review_manifest(conn, review, source_cache={snapshot: (item, rows)})
+
+        assert pin(source["manifest"]) == pinned
 
         for field in ("snapshot_id", "grant_id", "policy_version", "policy_sha256", "rule_version"):
             changed = {**pinned["manifest"], field: "changed"}
@@ -1068,24 +1078,33 @@ def test_review_manifest_rejects_substituted_or_incomplete_evidence(sqlite_evide
                              ("source_id", "changed"), ("attachment_id", "changed"), ("evidence_status", "MISSING")):
             changed = deepcopy(source["manifest"])
             changed["snapshots"][0]["evidence"][0][field] = value
-            digest = evidence_manifest.canonical_hash(changed)
-            assert digest != source["sha256"]
-            with pytest.raises(ValueError, match="published snapshot"):
-                evidence_manifest.review_manifest(conn, review, source={"manifest": changed, "sha256": digest})
+            assert evidence_manifest.canonical_hash(changed) != source["sha256"]
+            with pytest.raises(ValueError, match="published source manifest"):
+                pin(changed)
 
         for field, value in (("snapshot_id", "substitute"), ("coverage", {}), ("evidence", [])):
             changed = deepcopy(source["manifest"])
             changed["snapshots"][0][field] = value
-            digest = evidence_manifest.canonical_hash(changed)
-            assert digest != source["sha256"]
-            with pytest.raises(ValueError, match="published snapshot"):
-                evidence_manifest.review_manifest(conn, review, source={"manifest": changed, "sha256": digest})
+            assert evidence_manifest.canonical_hash(changed) != source["sha256"]
+        with pytest.raises(ValueError, match="published source manifest"):
+            pin(changed)
 
-        changed = {**source["manifest"], "account_id": ACCOUNT_B}
-        with pytest.raises(ValueError, match="published snapshot"):
-            evidence_manifest.review_manifest(conn, review, source={
-                "manifest": changed, "sha256": evidence_manifest.canonical_hash(changed),
-            })
+        with pytest.raises(ValueError, match="published source manifest"):
+            pin({**source["manifest"], "account_id": ACCOUNT_B})
     other_snapshot, _ = _publish(policies=_policies(WRITE_POLICY)[:1])
-    with db.get_connection() as conn, pytest.raises(ValueError, match="published snapshot"):
-        evidence_manifest.review_manifest(conn, review, source=evidence_manifest.source_manifest(conn, other_snapshot))
+    with db.get_connection() as conn:
+        other = evidence_manifest.source_manifest(conn, other_snapshot)["manifest"]
+        with pytest.raises(ValueError, match="published source manifest"):
+            pin(other)
+
+
+def test_source_manifest_is_built_once_per_snapshot(sqlite_evidence_db, monkeypatch):
+    snapshot, _ = _publish()
+    calls, build = [], evidence_manifest.source_manifest
+    monkeypatch.setattr(evidence_manifest, "source_manifest", lambda *args: calls.append(args[1]) or build(*args))
+    with db.get_connection() as conn:
+        first = evidence_manifest.source_summary(conn, snapshot)
+        assert evidence_manifest.source_summary(conn, snapshot) == first
+        assert first["sha256"] == build(conn, snapshot)["sha256"]
+        assert evidence_manifest.source_summary(conn, "missing") is None
+    assert calls == [snapshot, "missing"]

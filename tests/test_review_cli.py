@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
 def _seed_db(tmp_path, monkeypatch, *, source="MOCK"):
     db_file = tmp_path / "review_test.db"
     monkeypatch.setenv("DB_URL", f"sqlite:///{db_file}")
-    monkeypatch.setenv("MOCK_IAM", "false")
+    monkeypatch.setenv("LIVE_AWS", "false")
     monkeypatch.setenv("SEEDED_IAM", "true")
     from scripts import migrate
 

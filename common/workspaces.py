@@ -276,9 +276,11 @@ def audit_review_evidence(
     row = cur.fetchone()
     if row is None:
         return None
-    source = evidence_manifest.source_manifest(conn, row[10]) if row[10] else None
-    review = evidence_manifest.review_manifest(conn, review_id, source=source)
-    assessment = repo.review_assessment_payload(conn, review_id)
+    source = evidence_manifest.source_summary(conn, row[10]) if row[10] else None
+    bindings = repo.review_evidence_bindings(conn, [review_id])
+    binding = bindings.get(review_id)
+    review = evidence_manifest.review_manifest(conn, review_id, binding=binding) if binding else None
+    assessment = repo.review_assessment_payloads(conn, bindings).get(review_id)
     current = (
         repo.eligible_published_snapshot(conn, row[3], row[4])
         if source and row[3] and row[4] else None
@@ -302,9 +304,9 @@ def audit_review_evidence(
         "risk_level": row[24], "risk_rule_version": row[25],
         "review_scope": "GRANT_PATH" if row[11] else "LEGACY_UNKNOWN_PATH",
         "principal_access_status": "not_evaluated" if row[11] else "unknown",
-        "observed_path": repo.review_evidence_binding(conn, review_id),
+        "observed_path": binding,
         "assessment": assessment,
-        "source_manifest": source,
+        "source_manifest_sha256": source["sha256"] if source else None,
         "review_manifest": review,
         "evidence_invalidations": (
             repo.list_evidence_invalidations(conn, row[10]) if row[10] else []

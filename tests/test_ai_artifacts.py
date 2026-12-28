@@ -26,7 +26,7 @@ def ai_review(tmp_path, monkeypatch):
     path = tmp_path / "ai.db"
     monkeypatch.setenv("DB_URL", f"sqlite:///{path}")
     monkeypatch.setenv("LOCAL_ONLY", "true")
-    monkeypatch.setenv("MOCK_IAM", "false")
+    monkeypatch.setenv("LIVE_AWS", "false")
     monkeypatch.setenv("SEEDED_IAM", "true")
     monkeypatch.setenv("ENABLE_GENAI", "true")
     monkeypatch.setenv("AI_PROVIDER_DATA_APPROVED", "true")
@@ -229,12 +229,8 @@ def test_invalid_citation_retries_then_publishes_labelled_fallback(ai_review, mo
     assert explanation["source"] == "FALLBACK"
     assert explanation["provider_provenance_state"] == "not_applicable"
     assert explanation["authority"] == "validated_artifact"
-    assert _auth_get(client, "/ai/metrics").status_code == 403
-    monkeypatch.setenv("CAMPAIGN_ADMIN_GROUP", "reviewers")
-    metrics = _auth_get(client, "/ai/metrics")
-    assert metrics.status_code == 200
-    assert metrics.json()["jobs"]["FALLBACK"] == 1
     with db.get_connection() as conn:
+        assert conn.execute("SELECT status FROM ai_jobs").fetchall() == [("FALLBACK",)]
         assert conn.execute("SELECT outcome,COUNT(*) FROM ai_attempts GROUP BY outcome ORDER BY outcome").fetchall() == [
             ("FALLBACK", 1), ("RETRY", 2)
         ]

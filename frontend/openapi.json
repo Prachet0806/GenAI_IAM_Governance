@@ -1778,27 +1778,6 @@
         "summary": "Retry Ai Job"
       }
     },
-    "/ai/metrics": {
-      "get": {
-        "operationId": "get_ai_metrics_ai_metrics_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Get Ai Metrics"
-      }
-    },
     "/approvals": {
       "get": {
         "operationId": "list_remediation_approvals_approvals_get",

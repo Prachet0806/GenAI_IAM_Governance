@@ -541,11 +541,20 @@ def test_gateway_limits_approvals_load_and_failures(database, upstream, monkeypa
     assert _call(token, session, 5, "delete_record", {"id": 9})["error"]["message"] == "This request id was already decided"
     monkeypatch.setattr(policy, "decide", real_decide)
 
+    # A busy gateway must not use up the approval for this exact call.
+    with db.get_connection() as conn:
+        waiting = next(a for a in policy.list_approvals(conn, ACCOUNT, principal) if a["arguments"] == {"id": 1})
+        policy.decide_approval(conn, ACCOUNT, principal, waiting["approval_id"], "alice", True, None)
     slots = gateway._slots
     monkeypatch.setattr(gateway, "_slots", __import__("threading").BoundedSemaphore(1))
     gateway._slots.acquire()
-    assert _call(token, session, 6, "read_file", {"path": "/srv/share/a"})["error"]["code"] == gateway.UPSTREAM_FAILED
+    assert "busy" in _call(token, session, 6, "delete_record", {"id": 1})["error"]["message"]
+    gateway._slots.release()
+    assert "result" in _call(token, session, 8, "delete_record", {"id": 1})
+    assert gateway._slots.acquire(blocking=False)  # the call gave its slot back
     monkeypatch.setattr(gateway, "_slots", slots)
+    assert len(upstream) == 1
+    upstream.clear()
     monkeypatch.setenv("MCP_GATEWAY_UPSTREAM_TOKENS", '["not-an-object"]')
     assert _call(token, session, 7, "read_file", {"path": "/srv/share/a"})["error"]["code"] == gateway.UPSTREAM_FAILED
     assert not upstream
@@ -553,9 +562,8 @@ def test_gateway_limits_approvals_load_and_failures(database, upstream, monkeypa
     with db.get_connection() as conn:
         rows = {r["request_id"].split(":")[1]: r for r in policy.activity(conn, ACCOUNT, principal)}
         approvals = policy.list_approvals(conn, ACCOUNT, principal)
-    assert "5" not in rows and len(approvals) == 2
+    assert "5" not in rows and "6" not in rows and len(approvals) == 2
     assert {a["tool_name"] for a in approvals} == {"files-mcp/delete_record"}
-    assert (rows["6"]["outcome"], rows["6"]["error_code"]) == ("UPSTREAM_UNAVAILABLE", "McpError")
     assert (rows["7"]["outcome"], rows["7"]["error_code"]) == ("UPSTREAM_UNAVAILABLE", "ValueError")
     assert rows["1"]["claimed_parent_execution_id"] == first
 
@@ -748,9 +756,9 @@ def test_gateway_forwards_only_the_observation_used_by_policy(database, upstream
 
 
 def test_upstream_credentials_match_both_account_and_exact_endpoint(upstream, monkeypatch):
-    gateway._call_upstream("https://files", ACCOUNT, "read_file", {})
-    gateway._call_upstream("https://files", OTHER, "read_file", {})
-    gateway._call_upstream("https://files/replacement", ACCOUNT, "read_file", {})
+    gateway.forward("https://files", ACCOUNT, "read_file", {})
+    gateway.forward("https://files", OTHER, "read_file", {})
+    gateway.forward("https://files/replacement", ACCOUNT, "read_file", {})
     assert [call["bearer"] for call in upstream] == ["upstream-secret", None, None]
     monkeypatch.setenv("MCP_GATEWAY_UPSTREAM_TOKENS", '{"files-mcp": "legacy"}')
     with pytest.raises(ValueError, match="map account IDs"):

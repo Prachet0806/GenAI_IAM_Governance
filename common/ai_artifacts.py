@@ -189,10 +189,12 @@ def claim_job(conn, *, job_id: str | None = None, lease_seconds: int = 120):
     )
     extra = " AND job_id=?" if job_id else ""
     params = (now, now, job_id) if job_id else (now, now)
+    # Two Postgres workers must not pick the same job: the loser would think the queue is empty.
+    skip = "" if db._is_sqlite_now() else " FOR UPDATE SKIP LOCKED"
     db.execute(
         cur,
         f"""SELECT job_id FROM ai_jobs WHERE {condition}{extra}
-            ORDER BY run_after,created_at,job_id LIMIT 1""",
+            ORDER BY run_after,created_at,job_id LIMIT 1{skip}""",
         params,
     )
     candidate = cur.fetchone()
@@ -419,7 +421,7 @@ def projection(conn, review_id: str):
     return projections(conn, [review_id])[review_id]
 
 
-def projections(conn, review_ids) -> dict[str, dict]:
+def projections(conn, review_ids, bindings: dict | None = None) -> dict[str, dict]:
     """The explanation of each review: its newest valid artifact, or the stored legacy summary."""
     artifacts: dict = {}
     for review_id, *row in repo.rows_for_reviews(
@@ -434,7 +436,7 @@ def projections(conn, review_ids) -> dict[str, dict]:
         review_ids,
     ):
         artifacts.setdefault(review_id, []).append(row)
-    bindings = repo.review_evidence_bindings(conn, artifacts)
+    bindings = repo.review_evidence_bindings(conn, artifacts) if bindings is None else bindings
     result = repo.fetch_legacy_ai_explanations(conn, [item for item in review_ids if item not in artifacts])
     result.update((item, _artifact_projection(rows[:20], bindings.get(item))) for item, rows in artifacts.items())
     return {item: {**value, "effective_access_evaluated": False} for item, value in result.items()}
@@ -514,17 +516,3 @@ def job_status(conn, job_id: str):
          "provider_model", "generation", "retry_of_job_id"),
         [str(value) if isinstance(value, datetime) else value for value in row],
     ))
-
-
-def metrics(conn):
-    cur = conn.cursor()
-    db.execute(cur, "SELECT status,COUNT(*) FROM ai_jobs GROUP BY status")
-    jobs = dict(cur.fetchall())
-    db.execute(cur, "SELECT source,COUNT(*),AVG(latency_ms) FROM ai_artifacts GROUP BY source")
-    artifacts = [
-        {"source": source, "count": count, "average_latency_ms": float(avg)}
-        for source, count, avg in cur.fetchall()
-    ]
-    db.execute(cur, "SELECT outcome,COUNT(*) FROM ai_attempts GROUP BY outcome")
-    attempts = dict(cur.fetchall())
-    return {"jobs": jobs, "artifacts": artifacts, "attempts": attempts}

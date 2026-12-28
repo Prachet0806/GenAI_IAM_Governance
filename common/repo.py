@@ -55,18 +55,6 @@ def insert_role(conn, role_id: str, role_name: str, risk_level: str = "LOW"):
     )
 
 
-def link_user_role(conn, user_id: str, role_id: str):
-    db.execute(
-        conn.cursor(),
-        """
-        INSERT INTO user_roles (user_id, role_id)
-        VALUES (?, ?)
-        ON CONFLICT(user_id, role_id) DO NOTHING
-        """,
-        (user_id, role_id),
-    )
-
-
 def update_role_policy(conn, role_id: str, document: dict | None, observed_at: str):
     db.execute(
         conn.cursor(),
@@ -1067,10 +1055,6 @@ def authenticated_revocation_event(conn, review_id: str) -> str | None:
     return row[0] if row else None
 
 
-def has_authenticated_revocation(conn, review_id: str) -> bool:
-    return authenticated_revocation_event(conn, review_id) is not None
-
-
 def is_remediation_approved(conn, review_id: str, discovery_run_id: str) -> bool:
     cur = conn.cursor()
     db.execute(
@@ -1458,52 +1442,6 @@ def lock_inventory_remediation(conn):
     )
 
 
-def campaign_exists(conn, campaign_id: str) -> bool:
-    cur = conn.cursor()
-    db.execute(cur, "SELECT 1 FROM campaigns WHERE campaign_id=?", (campaign_id,))
-    return cur.fetchone() is not None
-
-
-def pending_review_exists(conn, user_id: str, role_id: str) -> bool:
-    cur = conn.cursor()
-    db.execute(
-        cur,
-        """
-        SELECT 1 FROM access_reviews
-        WHERE user_id = ? AND role_id = ? AND status = 'PENDING'
-        """,
-        (user_id, role_id),
-    )
-    return cur.fetchone() is not None
-
-
-def create_review(
-    conn, review_id: str, campaign_id: str, user_id: str, role_id: str, created_at: str
-):
-    db.execute(
-        conn.cursor(),
-        """
-        INSERT INTO access_reviews
-        (review_id, campaign_id, user_id, role_id, status, created_at)
-        VALUES (?, ?, ?, ?, 'PENDING', ?)
-        ON CONFLICT(review_id) DO NOTHING
-        """,
-        (review_id, campaign_id, user_id, role_id, created_at),
-    )
-
-
-def list_roles(conn) -> list[tuple[str, str, str, str | None]]:
-    cur = conn.cursor()
-    db.execute(
-        cur,
-        """
-        SELECT role_id, role_name, risk_level, policy_document
-        FROM roles
-        """,
-    )
-    return cur.fetchall()
-
-
 def update_role_risk(conn, role_id: str, new_risk: str):
     db.execute(
         conn.cursor(),
@@ -1537,57 +1475,6 @@ def list_revocations(conn) -> list[tuple[str, str, str, str]]:
         """,
     )
     return cur.fetchall()
-
-
-def list_high_risk_reviews_missing_ai(
-    conn,
-) -> list[tuple[str, str, str, str, str, str]]:
-    """Compatibility list using validated artifacts, never the legacy summary slot."""
-    cur = conn.cursor()
-    db.execute(
-        cur,
-        f"""
-        SELECT r.review_id, r.user_id, r.role_id,
-        CASE WHEN r.grant_id IS NULL THEN u.user_name ELSE go.principal_name END,
-        CASE WHEN r.grant_id IS NULL THEN rol.role_name ELSE go.policy_name END,
-        CASE WHEN r.grant_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END
-        FROM access_reviews r
-        JOIN users u ON r.user_id = u.user_id
-        JOIN roles rol ON r.role_id = rol.role_id
-        LEFT JOIN grant_observations go ON go.observation_id=r.observation_id
-        LEFT JOIN grant_risk_assessments gra ON gra.assessment_id=r.risk_assessment_id
-        WHERE {policy_assessment.severity_sql()} IN ('HIGH','CRITICAL','UNKNOWN') AND r.status='PENDING'
-          AND r.snapshot_id IS NOT NULL
-          AND NOT EXISTS (
-              SELECT 1 FROM ai_artifacts a WHERE a.review_id=r.review_id
-                AND a.validation_status='VALIDATED'
-          )
-        """,
-    )
-    return cur.fetchall()
-
-
-def fetch_review_context(
-    conn, review_id: str
-) -> tuple[str, str, str, str, str, str] | None:
-    cur = conn.cursor()
-    db.execute(
-        cur,
-        f"""
-        SELECT r.review_id, r.user_id, r.role_id,
-        CASE WHEN r.observation_id IS NULL THEN u.user_name ELSE go.principal_name END,
-        CASE WHEN r.observation_id IS NULL THEN rol.role_name ELSE go.policy_name END,
-        CASE WHEN r.observation_id IS NULL THEN rol.risk_level ELSE {policy_assessment.severity_sql()} END
-        FROM access_reviews r
-        JOIN users u ON r.user_id = u.user_id
-        JOIN roles rol ON r.role_id = rol.role_id
-        LEFT JOIN grant_observations go ON go.observation_id=r.observation_id
-        LEFT JOIN grant_risk_assessments gra ON gra.assessment_id=r.risk_assessment_id
-        WHERE r.review_id = ?
-        """,
-        (review_id,),
-    )
-    return cur.fetchone()
 
 
 def fetch_review_ai_context(conn, review_id: str):
@@ -1650,14 +1537,6 @@ def list_source_coverage(conn, account_id: str):
             and eligible_published_snapshot(conn, account_id, scope) is not None,
         })
     return result
-
-
-def fetch_legacy_ai_explanation(conn, review_id: str) -> dict:
-    """Expose the stored summary with honest, non-authoritative provenance.
-
-    The validated-artifact projection calls this only when no artifact exists.
-    """
-    return fetch_legacy_ai_explanations(conn, [review_id])[review_id]
 
 
 def fetch_legacy_ai_explanations(conn, review_ids) -> dict[str, dict]:
@@ -1729,51 +1608,6 @@ def _legacy_ai_explanation(conn, review_id: str, summary: str | None) -> dict:
         "older_matching_generation" if cur.fetchone() else "matched_generation"
     )
     return result
-
-
-def record_ai_generation(
-    conn,
-    generation_id: str,
-    review_id: str,
-    source: str,
-    status: str,
-    model: str | None,
-    prompt_version: str,
-    input_hash: str,
-    output_hash: str,
-    summary: str,
-    created_at: str,
-):
-    db.execute(
-        conn.cursor(),
-        """INSERT INTO ai_generations
-        (generation_id,review_id,source,status,model,prompt_version,input_sha256,output_sha256,summary,created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (
-            generation_id,
-            review_id,
-            source,
-            status,
-            model,
-            prompt_version,
-            input_hash,
-            output_hash,
-            summary,
-            created_at,
-        ),
-    )
-
-
-def mark_remediated(conn, review_id: str, ts: str):
-    db.execute(
-        conn.cursor(),
-        """
-        UPDATE access_reviews
-        SET remediated_at = ?
-        WHERE review_id = ?
-        """,
-        (ts, review_id),
-    )
 
 
 def fetch_reviews_for_export(conn, *, campaign_id: str | None = None,

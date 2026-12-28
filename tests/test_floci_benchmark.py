@@ -14,7 +14,7 @@ from scripts import migrate
 
 @pytest.fixture(autouse=True)
 def benchmark_account(monkeypatch):
-    monkeypatch.setenv("MOCK_IAM", "false")
+    monkeypatch.setenv("LIVE_AWS", "false")
     monkeypatch.setenv("SEEDED_IAM", "false")
     monkeypatch.setenv("AWS_ACCOUNT_ID", "111111111111")
     monkeypatch.setenv("FLOCI_ACCOUNT_ID", "111111111111")

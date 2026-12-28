@@ -86,13 +86,13 @@ def snapshot_metadata(conn, snapshot_id: str, scopes: list[str] | None) -> dict 
     row = cur.fetchone()
     if not row:
         return None
-    manifest = evidence_manifest.source_manifest(conn, snapshot_id)
+    manifest = evidence_manifest.source_summary(conn, snapshot_id)
     return {
         "snapshot_id": snapshot_id, "account_id": row[0],
         "source_scope": row[1], "published_at": str(row[2]),
         "coverage": json.loads(row[3]),
         "manifest_sha256": manifest["sha256"],
-        "observation_window": manifest["manifest"]["snapshots"][0]["observation_window"],
+        "observation_window": manifest["observation_window"],
         "invalidations": repo.list_evidence_invalidations(conn, snapshot_id),
     }
 

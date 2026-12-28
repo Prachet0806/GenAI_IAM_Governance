@@ -88,6 +88,7 @@ export function ReviewWorkspace({ reviewId }: { reviewId: string }) {
     REVIEWER_GROUP_REQUIRED: "Your account is not in the configured reviewer group.",
     CAMPAIGN_MEMBERSHIP_REQUIRED: "You are not assigned to this campaign's reviewer pool.",
     ASSIGNED_TO_ANOTHER_REVIEWER: "This review is assigned to another reviewer.",
+    OWN_ACCESS: "This review is about your own access. Ask the campaign administrator to assign it to someone else.",
     REVIEW_ALREADY_DECIDED: "A decision has already been recorded for this review.",
     CAMPAIGN_NOT_OPEN: `This campaign is ${pretty(item.campaign_state).toLowerCase()}.`,
     OPEN_EXCEPTION: "An open exception is blocking decisions. Ask the campaign administrator to resolve it.",
