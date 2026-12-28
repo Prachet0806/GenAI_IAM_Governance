@@ -83,14 +83,6 @@ def for_people(conn, issuer: str, subs: list[str]) -> dict[str, list[dict]]:
     return found
 
 
-def is_own_access(conn, issuer: str, sub: str, account_id: str, principal_id: str) -> bool:
-    """Whether a confirmed link says this person is the principal. An open dispute does not lift it."""
-    targets = {("IAM_USER", f"{account_id}:{principal_id}"), ("IDC_USER", principal_id)}
-    return any((link["target_type"], link["target_ref"]) in targets and link["state"] != "REVOKED"
-               and any(event["event"] == "CONFIRMED" for event in link["events"])
-               for link in for_person(conn, issuer, sub))
-
-
 def visible(conn, issuer: str, sub: str, reader_scopes: list[str], limit: int, offset: int) -> list[dict]:
     """A person's own links, plus those found in accounts this reader may see."""
     where, params = "(human_issuer=? AND human_sub=?)", [issuer, sub]
@@ -153,6 +145,9 @@ def act(conn, link_id: str, event: str, actor_sub: str, reason: str) -> dict:
     state, events = link["state"], link["events"]
     if event in ("CONFIRMED", "RESOLVED") and actor_sub == link["human_sub"]:
         raise ValueError("You cannot confirm a link to yourself or resolve a dispute about it")
+    # A confirmed link stops its person from reviewing their own access, so they cannot remove it alone.
+    if event == "REVOKED" and actor_sub == link["human_sub"] and any(item["event"] == "CONFIRMED" for item in events):
+        raise ValueError("You cannot revoke a confirmed link to yourself; dispute it and an analyst will decide")
     if event == "CONFIRMED":
         if state != "PROPOSED":
             raise ValueError(f"Only an open proposal can be confirmed; this link is {state}")

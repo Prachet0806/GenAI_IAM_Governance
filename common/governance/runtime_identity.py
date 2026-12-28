@@ -9,11 +9,11 @@ import re
 import uuid
 from datetime import datetime, timezone
 
-from common import evidence
+from common import config, evidence
 from common.ai_assets import registry as inventory
 from common.db import db
 
-EDGE_TYPES = ("CONFIGURED_TO_AUTHENTICATE_AS", "CONFIGURED_HOSTED_AS")
+EDGE_TYPES = ("CONFIGURED_TO_AUTHENTICATE_AS",)
 SCOPES = {"IAM_ROLE": evidence.IAM_ROLE_POLICY_SCOPE, "IAM_USER": evidence.IAM_USER_POLICY_SCOPE}
 _ARN = re.compile(r"arn:aws[a-z-]*:iam::\d{12}:(role|user)/[\w+=,.@/-]{1,512}", re.ASCII)
 _FIELDS = ("claim_id", "relationship_key", "account_id", "server_asset_id", "edge_type", "target_type",
@@ -79,6 +79,19 @@ def exclusive(conn, key: str):
         conn.execute("BEGIN IMMEDIATE")
 
 
+def _owns_an_agent_using(conn, account_id: str, server_asset_id: str, sub: str) -> bool:
+    cur = conn.cursor()
+    db.execute(cur, """SELECT agent_asset_id FROM agent_principals WHERE account_id=? AND status<>'DECOMMISSIONED'
+        AND (owner_sub=? OR pending_owner_sub=?)""", (account_id, sub, sub))
+    owned = {row[0] for row in cur.fetchall()}
+    if not owned:
+        return False
+    db.execute(cur, """SELECT content FROM blueprint_versions
+        WHERE account_id=? AND status IN ('DRAFT','SUBMITTED','PUBLISHED')""", (account_id,))
+    return any(content["agent"]["asset_id"] in owned and server_asset_id in {
+        server["asset_id"] for server in content["mcp_servers"]} for content in (json.loads(row[0]) for row in cur.fetchall()))
+
+
 def declare(conn, account_id: str, server_asset_id: str, edge_type: str, target_type: str,
             target_ref: str, actor_sub: str, reason: str) -> dict:
     """Record a declaration and supersede the active one for the same server and edge type."""
@@ -93,6 +106,9 @@ def declare(conn, account_id: str, server_asset_id: str, edge_type: str, target_
             raise ValueError(f"Target must be the ARN of one {target_type}")
     elif target_ref.startswith("arn:"):
         raise ValueError("A NON_AWS target is a description, not an ARN")
+    # Otherwise an owner could alone make the findings about their own agent's access disappear.
+    if not config.separation_of_duties_bypassed() and _owns_an_agent_using(conn, account_id, server_asset_id, actor_sub):
+        raise ValueError("You own an agent that uses this server, so another agent admin must declare its identity")
     key = relationship_key(account_id, edge_type, server_asset_id)
     cur = conn.cursor()
     exclusive(conn, f"runtime-identity:{key}")

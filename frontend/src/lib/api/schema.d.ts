@@ -1629,6 +1629,12 @@ export interface components {
              */
             acknowledge_declared_identity: boolean;
             /**
+             * Acknowledge Evidence Gaps
+             * @description Needed to approve when evidence on the path is missing, out of date or not shown
+             * @default false
+             */
+            acknowledge_evidence_gaps: boolean;
+            /**
              * Acknowledged Path Sha256
              * @description The current path_sha256, needed when the path has changed
              */
@@ -1777,9 +1783,9 @@ export interface components {
             /**
              * Edge Type
              * @default CONFIGURED_TO_AUTHENTICATE_AS
-             * @enum {string}
+             * @constant
              */
-            edge_type: "CONFIGURED_TO_AUTHENTICATE_AS" | "CONFIGURED_HOSTED_AS";
+            edge_type: "CONFIGURED_TO_AUTHENTICATE_AS";
             /** Reason */
             reason: string;
             /** Server Asset Id */

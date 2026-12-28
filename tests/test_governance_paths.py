@@ -176,10 +176,11 @@ def test_removed_grant_leaves_and_failed_scan_goes_stale(world):
     _scan(_role([_document(READ), _document(ADMIN)]))
     assert len(_e1(world)["paths"]) == 2
     _scan(_role([_document(READ)]))
-    assert len(_e1(world)["paths"]) == 1
+    [before] = _e1(world)["paths"]
     _failed_scan()
     result = _e1(world)
     assert _last(result) == ("STATEMENT_MATCH", "STALE", "newer_attempt_unpublished")
+    assert result["paths"][0]["path_sha256"] == before["path_sha256"]  # older evidence, not other access
     assert result["paths"][0]["status"] == "NOT_CURRENT"
     assert [item["edge_type"] for item in result["paths"][0]["non_current_hops"]] == E1[4:]
 
@@ -373,14 +374,15 @@ def test_declaring_changes_no_asset_and_history_is_kept(world):
     before = state()
     assert before[1] is True
     second = _declare(world["p"])
-    hosted = _declare(world["p"], edge="CONFIGURED_HOSTED_AS")
+    with pytest.raises(ValueError, match="Unknown runtime identity type"):  # nothing would read it
+        _declare(world["p"], edge="CONFIGURED_HOSTED_AS")
     assert state() == before
     with db.get_connection() as conn:
         cur = conn.cursor()
         cur.execute("SELECT claim_id FROM governance_runtime_identity_claims WHERE superseded_at IS NULL")
-        assert {row[0] for row in cur.fetchall()} == {second["claim_id"], hosted["claim_id"]}
+        assert {row[0] for row in cur.fetchall()} == {second["claim_id"]}
         cur.execute("SELECT COUNT(*) FROM governance_runtime_identity_claims")
-        assert cur.fetchone()[0] == 3
+        assert cur.fetchone()[0] == 2
     for statement in ("UPDATE governance_runtime_identity_claims SET target_ref='x'",
                       "UPDATE governance_runtime_identity_claims SET superseded_at=NULL",
                       "UPDATE governance_runtime_identity_claims SET superseded_at='x',reason='y' WHERE superseded_at IS NULL",
@@ -399,6 +401,22 @@ def test_declaration_rejects_bad_targets(world, target_type, target):
         _declare(world["p"], target, target_type)
     with pytest.raises(ValueError, match="not in the current inventory"):
         _declare({"files-mcp": world["p"]["gpt"]})
+
+
+def test_an_owner_cannot_declare_the_identity_behind_their_own_agent(world):
+    def declare(sub, server="files-mcp"):
+        with db.get_connection() as conn:
+            return runtime_identity.declare(conn, ACCOUNT, world["p"][server]["asset_id"], EDGE, "NON_AWS", "SaaS", sub, "x")
+    _scan(_role([_document(ADMIN)]))
+    with pytest.raises(ValueError, match="another agent admin"):
+        declare("alice")
+    assert _e1(world)["paths"][0]["hops"][-1]["evidence"]["grant_severity"] == "CRITICAL"
+    with db.get_connection() as conn:
+        _owners(conn, "alice", "frank")
+        agents.propose_owner(conn, ACCOUNT, world["principal"], "frank", "adam", "Moving team")
+    with pytest.raises(ValueError, match="another agent admin"):
+        declare("frank")  # about to own it
+    assert declare("adam")["target_type"] == "NON_AWS"
 
 
 def test_concurrent_declarations_leave_one_active(world, request):

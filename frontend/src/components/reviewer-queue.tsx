@@ -5,6 +5,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { apiFetch } from "@/lib/api/client";
 import type { ReviewQueueResponse, ReviewSummary } from "@/lib/api/types";
+import { serverDate } from "./workspace-ui";
 
 const PAGE_SIZE = 25;
 function pretty(value: string) { return value.toLowerCase().replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase()); }
@@ -47,7 +48,7 @@ export function ReviewerQueue() {
         <td><div>{item.name}</div><div className="secondary">{item.account_id || "Account not recorded"}</div></td>
         <td><span className={`badge ${item.risk_level === "CRITICAL" ? "high" : item.risk_level.toLowerCase()}`}>{pretty(item.risk_level)}</span></td>
         <td><span className={`badge ${item.status.toLowerCase()}`}>{pretty(item.status)}</span></td>
-        <td>{item.due_at ? new Date(item.due_at).toLocaleDateString() : "—"}{item.due_at && new Date(item.due_at) < new Date() && item.status === "PENDING" ? <div><span className="badge overdue">Overdue</span></div> : null}</td>
+        <td>{item.due_at ? serverDate(item.due_at).toLocaleDateString() : "—"}{item.due_at && serverDate(item.due_at) < new Date() && item.status === "PENDING" ? <div><span className="badge overdue">Overdue</span></div> : null}</td>
         <td><Link className="row-link" href={`/reviews/${encodeURIComponent(item.review_id)}`}>{item.status === "PENDING" ? "Review →" : "View →"}</Link></td>
       </tr>)}</tbody></table></div>}
       {queue.data && <div className="pagination"><span>Showing {queue.data.total === 0 ? 0 : page * PAGE_SIZE + 1}–{Math.min((page + 1) * PAGE_SIZE, queue.data.total)} of {queue.data.total}</span><div className="pagination-actions"><button className="button" disabled={page === 0 || queue.isFetching} onClick={() => setPage((n) => Math.max(0, n - 1))}>Previous</button><button className="button" disabled={!queue.data.has_more || queue.isFetching} onClick={() => setPage((n) => n + 1)}>Next</button></div></div>}

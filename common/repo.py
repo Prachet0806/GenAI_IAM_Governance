@@ -950,6 +950,23 @@ def record_campaign_reviewer_event(conn, *, campaign_id: str, reviewer_sub: str,
     return event_id
 
 
+def is_own_access(conn, issuer: str, sub: str, account_id: str, principal_id: str) -> bool:
+    """Whether a confirmed identity link says this person is the principal, or is in the group that is.
+
+    An open dispute does not lift it. A group is known only from published Identity Center directories.
+    """
+    cur = conn.cursor()
+    db.execute(cur, """SELECT 1 FROM governance_identity_links l WHERE l.human_issuer=? AND l.human_sub=?
+        AND ((l.target_type='IAM_USER' AND l.target_ref=?) OR (l.target_type='IDC_USER' AND (l.target_ref=?
+            OR EXISTS (SELECT 1 FROM identity_center_directory_memberships m
+                JOIN source_publications p ON p.snapshot_id=m.snapshot_id
+                WHERE m.user_principal_id=l.target_ref AND m.group_principal_id=?))))
+        AND EXISTS (SELECT 1 FROM governance_identity_link_events e WHERE e.link_id=l.link_id AND e.event='CONFIRMED')
+        AND NOT EXISTS (SELECT 1 FROM governance_identity_link_events e WHERE e.link_id=l.link_id AND e.event='REVOKED')
+        LIMIT 1""", (issuer, sub, f"{account_id}:{principal_id}", principal_id, principal_id))
+    return cur.fetchone() is not None
+
+
 def is_campaign_reviewer(conn, campaign_id: str, reviewer_sub: str) -> bool:
     cur = conn.cursor()
     db.execute(

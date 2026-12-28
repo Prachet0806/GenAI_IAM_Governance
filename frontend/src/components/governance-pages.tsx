@@ -189,9 +189,9 @@ function BatchForm() {
   const [reviewer, setReviewer] = useState("");
   const [due, setDue] = useState("");
   const { message, saving, run } = useAction();
-  return <section className="panel create-panel"><SectionTitle title="Create a batch" detail="One item for each owned agent and each live delegation that has none open. You cannot decide items you create or assign."/><div className="panel-body">
+  return <section className="panel create-panel"><SectionTitle title="Create a batch" detail="One item for each owned agent and each live delegation that has none open, longest-waiting first. You cannot decide items you create or assign."/><div className="panel-body">
     <form onSubmit={(event) => { event.preventDefault(); void run("governance/certifications/batches", { account_id: account, name: name.trim(), reviewer_sub: reviewer.trim(), due_at: new Date(due).toISOString() },
-      (result) => `Batch created with ${text(result.items)} items.${result.more_to_certify ? " More remain: create another batch for the rest." : ""}`, () => { setName(""); setReviewer(""); setDue(""); }); }}>
+      (result) => `Batch created with ${text(result.items)} items.${result.more_to_certify ? ` More remain: another batch starts with those ${result.next_last_certified_at ? `last given an item on ${displayDate(result.next_last_certified_at, false)}` : "never certified"}.` : ""}`, () => { setName(""); setReviewer(""); setDue(""); }); }}>
       <div className="form-grid"><AccountField id="batch-account" account={account} setAccount={setAccount} scopes={scopes}/>
         <div className="field"><label htmlFor="batch-name">Batch name</label><input id="batch-name" className="input" value={name} maxLength={256} onChange={(e) => setName(e.target.value)}/></div>
         <div className="field"><label htmlFor="batch-reviewer">Agent reviewer (sign-in subject)</label><input id="batch-reviewer" className="input" value={reviewer} maxLength={255} onChange={(e) => setReviewer(e.target.value)}/></div>
@@ -226,12 +226,14 @@ export function CertificationItem({ itemId }: { itemId: string }) {
   const { message, saving, run } = useAction();
   const [reason, setReason] = useState("");
   const [declared, setDeclared] = useState(false);
+  const [gaps, setGaps] = useState(false);
   // The hash that was ticked, not a yes: if the path changes again, the tick no longer counts.
   const [seen, setSeen] = useState("");
   const [reviewer, setReviewer] = useState("");
   const [pending, setPending] = useState<"APPROVED" | "REJECTED" | null>(null);
   const data = item.data;
   const path = data?.current_path as Row | undefined;
+  const decided = data?.decided_path as Row | null | undefined;
   const hash = String(path?.path_sha256 ?? "");
   const excluded = (data?.you_are_excluded_as as string[] | undefined) ?? [];
   const open = data?.state === "PENDING";
@@ -246,25 +248,27 @@ export function CertificationItem({ itemId }: { itemId: string }) {
     <ErrorBox error={item.error}/><ActionNotice message={message} pending={saving}/>
     {data && <div className="detail-grid"><div className="stack">
       <section className="panel"><SectionTitle title="Item"/><div className="panel-body"><dl className="evidence-list">{field("Agent principal", data.principal_id, true)}{data.delegation_id ? field("Delegation", data.delegation_id, true) : null}{path ? field("Accountable owner", nodeName((path.accountable_owner as Row | undefined)?.from)) : null}{field("Assigned reviewer", data.assigned_reviewer_sub)}{field("State", pretty(data.state))}</dl></div></section>
-      {path ? <section className="panel"><SectionTitle title={`Access path: ${KIND[String(path.path_kind)]}`} count={rowsOf(path, "paths").length}/><div className="panel-body">
-        {Boolean(data.path_changed) && <div className="notice warning"><strong>The access changed after this item was created.</strong> What you see below is the current state.</div>}<PathList result={path}/></div></section>
+      {path ? <section className="panel"><SectionTitle title={`${open ? "Access path" : "Access path now"}: ${KIND[String(path.path_kind)]}`} count={rowsOf(path, "paths").length}/><div className="panel-body">
+        {Boolean(data.path_changed) && <div className="notice warning"><strong>{open ? "The access changed after this item was created." : "The agent has access now that this decision did not cover."}</strong> What you see below is the current state.</div>}<PathList result={path}/></div></section>
         : <section className="panel"><div className="panel-body"><p className="subhead">The access path is shown only to the assigned reviewer and auditors.</p></div></section>}
+      {path && !open && <section className="panel"><SectionTitle title="What the reviewer saw" detail="Kept with the decision"/><div className="panel-body">{decided ? <PathList result={decided}/> : <p className="subhead">Not recorded: this decision was made before the path was kept.</p>}</div></section>}
     </div><div className="stack">
       {mine && <section className="panel"><SectionTitle title="Your decision"/><div className="panel-body">
         {excluded.length > 0 && <div className="notice danger" role="alert"><strong>You cannot decide this item</strong> because {excluded.map((role) => EXCLUDED[role] ?? pretty(role)).join(", and ")}. A campaign admin must assign someone else.</div>}
         {Boolean(data.path_changed) && <label className="selection-label form-space"><input type="checkbox" checked={seen === hash} onChange={(e) => setSeen(e.target.checked ? hash : "")}/> I reviewed the changed access path</label>}
         {hasPaths && <label className="selection-label form-space"><input type="checkbox" checked={declared} onChange={(e) => setDeclared(e.target.checked)}/> I understand the server identity is declared, not verified</label>}
+        {Boolean(data.evidence_gaps) && <label className="selection-label form-space"><input type="checkbox" checked={gaps} onChange={(e) => setGaps(e.target.checked)}/> I understand that some evidence is missing, out of date or not shown <span className="optional">Required to approve</span></label>}
         <div className="field form-space"><label htmlFor="cert-reason">Reason <span className="optional">Required to reject</span></label><textarea id="cert-reason" className="textarea" maxLength={4000} value={reason} onChange={(e) => setReason(e.target.value)}/></div>
-        <div className="decision-actions"><button className="button primary" disabled={saving || !ready} onClick={() => setPending("APPROVED")}>Approve</button><button className="button danger" disabled={saving || !ready || !reason.trim()} onClick={() => setPending("REJECTED")}>Reject</button></div>
+        <div className="decision-actions"><button className="button primary" disabled={saving || !ready || Boolean(data.evidence_gaps) && !gaps} onClick={() => setPending("APPROVED")}>Approve</button><button className="button danger" disabled={saving || !ready || !reason.trim()} onClick={() => setPending("REJECTED")}>Reject</button></div>
       </div></section>}
       {open && can(me, "certifications:manage") && <section className="panel"><SectionTitle title="Reassign" detail="You cannot assign the item to yourself"/><div className="panel-body"><div className="field"><label htmlFor="cert-reviewer">Agent reviewer (sign-in subject)</label><input id="cert-reviewer" className="input" value={reviewer} maxLength={255} onChange={(e) => setReviewer(e.target.value)}/></div>
         <button className="button primary form-space" disabled={saving || !reviewer.trim()} onClick={() => void run(`${base}/assign`, { reviewer_sub: reviewer.trim() }, "Reviewer changed.", () => setReviewer(""))}>Assign reviewer</button></div></section>}
       <section className="panel"><SectionTitle title="Record" detail="Append-only"/><div className="panel-body"><ol className="timeline">{rowsOf(data, "events").map((event) => <li className="timeline-item" key={text(event.seq)}><span className="timeline-dot" aria-hidden="true"/><div>
-        <div className="timeline-title">{event.event === "ASSIGNED" ? `Assigned to ${text(event.reviewer_sub)}` : `${pretty(event.event)}: ${pretty(event.outcome)}`}</div><div className="timeline-meta">{displayDate(event.created_at)} · {text(event.actor_sub)}</div>{Boolean(event.reason) && <p>{text(event.reason)}</p>}{Boolean(event.sod_bypassed) && <p>Separation of duties was bypassed.</p>}</div></li>)}</ol></div></section>
+        <div className="timeline-title">{event.event === "ASSIGNED" ? `Assigned to ${text(event.reviewer_sub)}` : `${pretty(event.event)}: ${pretty(event.outcome)}`}</div><div className="timeline-meta">{displayDate(event.created_at)} · {text(event.actor_sub)}</div>{Boolean(event.reason) && <p>{text(event.reason)}</p>}{Boolean(event.evidence_gaps_acknowledged) && <p>Approved knowing that some evidence was missing, out of date or not shown.</p>}{Boolean(event.sod_bypassed) && <p>Separation of duties was bypassed.</p>}</div></li>)}</ol></div></section>
     </div></div>}
     {pending && <ConfirmDialog title={pending === "APPROVED" ? "Approve this item?" : ownership ? "Reject and suspend the agent?" : "Reject and revoke the delegation?"} danger={pending === "REJECTED"} busy={saving} confirmLabel={pending === "APPROVED" ? "Record approval" : ownership ? "Suspend agent" : "Revoke delegation"}
       summary={<><p>{pending === "APPROVED" ? "This records your decision and changes nothing else." : effect}</p>{reason.trim() && <dl className="evidence-list compact-evidence">{field("Reason", reason.trim())}</dl>}</>}
-      onCancel={() => setPending(null)} onConfirm={async () => { await run(`${base}/decision`, { decision: pending, reason: reason.trim(), acknowledge_declared_identity: declared, acknowledged_path_sha256: seen || null }, "Your decision is recorded."); setPending(null); }}/>}
+      onCancel={() => setPending(null)} onConfirm={async () => { await run(`${base}/decision`, { decision: pending, reason: reason.trim(), acknowledge_declared_identity: declared, acknowledge_evidence_gaps: gaps, acknowledged_path_sha256: seen || null }, "Your decision is recorded."); setPending(null); }}/>}
   </>;
 }
 
@@ -337,7 +341,8 @@ function IdentityLink({ link, me }: { link: Row; me: AppIdentity | undefined }) 
   const analyst = can(me, "identity_links:manage");
   const own = link.human_sub === me?.subject;
   const id = `reason-${text(link.link_id)}`;
-  const actions = LINK_ACTIONS.filter((item) => item.states.includes(String(link.state)) && (item.own && own || analyst && (item.own || !own)));
+  const confirmed = rowsOf(link, "events").some((event) => event.event === "CONFIRMED");
+  const actions = LINK_ACTIONS.filter((item) => item.states.includes(String(link.state)) && (own ? item.own && !(item.action === "revoke" && confirmed) : analyst));
   return <li className="panel"><SectionTitle title={`${text(link.human_sub)} is ${text(link.target_label)}`} detail={`${link.target_type === "IAM_USER" ? "IAM user" : "Identity Center user"} in account ${text(link.account_id)}`}/><div className="panel-body">
     <div className="hop-status"><StatusBadge value={link.state}/>{can(me, "governance_paths:read") && <Link className="row-link" href={`/access-paths?${new URLSearchParams({ template: "T2", subject: String(link.human_sub) })}`}>Show what this person holds</Link>}</div>
     <ol className="timeline form-space" aria-label="Link history">{rowsOf(link, "events").map((event) => <li className="timeline-item" key={text(event.seq)}><span className="timeline-dot" aria-hidden="true"/><div><div className="timeline-title">{pretty(event.event)}</div><div className="timeline-meta">{displayDate(event.created_at)} · {text(event.actor_sub)}</div><p>{text(event.reason)}</p></div></li>)}</ol>

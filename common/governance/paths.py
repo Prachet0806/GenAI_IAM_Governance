@@ -5,6 +5,7 @@ are declared exposure, never standing authority, because nothing has verified th
 T2: what a person holds. It is never joined to an agent's paths.
 """
 
+import hashlib
 import heapq
 from itertools import islice
 
@@ -20,7 +21,7 @@ UNEVALUATED = ("RUNTIME_IDENTITY_NOT_VERIFIED", "PERMISSIONS_BOUNDARY_NOT_EVALUA
                "RCP_NOT_EVALUATED", "RESOURCE_POLICY_NOT_EVALUATED", "SESSION_POLICY_NOT_EVALUATED")
 
 
-def _path(path_kind: str, hops: list[dict], limitations: tuple, terminal: str | None) -> dict:
+def _path(path_kind: str, hops: list[dict], limitations: tuple, terminal: str | None, hashed: bool = True) -> dict:
     broken = [{"index": index, **{key: item[key] for key in (
         "edge_type", "claim_status", "interpretation", "status_reason", "source")}}
         for index, item in enumerate(hops) if not claims.supports_current(item)]
@@ -31,11 +32,31 @@ def _path(path_kind: str, hops: list[dict], limitations: tuple, terminal: str | 
         "conditions": ["EXACT_CALL_APPROVAL"] if mode == "REQUIRE_APPROVAL" else [],
         "limitations": list(limitations), "hops": hops, "non_current_hops": broken,
         "as_of_window": {"oldest": times[0], "newest": times[-1]} if times else None,
-        # Content only: scan IDs and times are left out, so an unchanged rescan keeps the hash.
-        "path_sha256": sha256([[item[key] for key in (
-            "edge_type", "provenance", "claim_status", "status_reason", "interpretation", "evidence_sha256")]
-            + [(item["from"] or {}).get("ref"), (item["to"] or {}).get("ref")] for item in hops]),
+        # Content only: scan IDs, times and age are left out, so an unchanged rescan or a failed one keeps the hash.
+        "path_sha256": sha256([[item["edge_type"], item["provenance"], *(
+            ("CURRENT", None) if item["claim_status"] == "STALE" else (item["claim_status"], item["status_reason"])),
+            item["interpretation"], item["evidence_sha256"],
+            (item["from"] or {}).get("ref"), (item["to"] or {}).get("ref")] for item in hops]) if hashed else None,
     }
+
+
+def access_key(path: dict) -> str:
+    """What a path reaches and how, whatever the state of its evidence and whichever delegation gives it."""
+    parts = [part or "" for item in path["hops"] if item["edge_type"] != "STATEMENT_MATCH"  # the policy hash covers it
+             for part in (item["edge_type"], (item["from"] or {}).get("ref"), (item["to"] or {}).get("ref")
+                          or (item["to"] or {}).get("label"), item["evidence"].get("mode"))]
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()  # findings do this for every path of every agent
+
+
+def reaches_something(path: dict) -> bool:
+    """False for a path that only says no provider or no policy was found."""
+    return path["hops"][-1]["edge_type"] not in ("PROVIDES_TOOL", "IAM_GRANT")
+
+
+def evidence_gaps(exposure: dict) -> bool:
+    """Whether something on these paths was not found, is out of date or was left out."""
+    return exposure["truncated"] or any(
+        item["claim_status"] != "CURRENT" for path in exposure["paths"] for item in path["hops"])
 
 
 def _rank(tail: list[dict]) -> int:
@@ -60,24 +81,24 @@ class _Paths:
         self.add(prefix, exposure["pairs"],
                  limitations + (("DENY_PRESENT_NOT_SUBTRACTED",) if exposure["deny"] else ()))
 
-    def result(self, reader, template: str, subject: dict, **fields) -> dict:
+    def result(self, reader, template: str, subject: dict, hashed: bool = True, **fields) -> dict:
         chosen = list(islice(heapq.merge(*self.streams, key=lambda item: item[:3]), MAX_PATHS + 1))
         truncated = self.truncated or len(chosen) > MAX_PATHS
         return {
             "template": template, "path_kind": self.path_kind, "subject": subject, **fields,
             "evaluated_at": claims.iso(reader.now), "notice": NOTICE, "truncated": truncated,
             "complete": not truncated,
-            "paths": [_path(self.path_kind, hops, limitations, terminal)
+            "paths": [_path(self.path_kind, hops, limitations, terminal, hashed)
                       for *_, hops, limitations, terminal in chosen[:MAX_PATHS]],
         }
 
 
 def agent_exposure(reader: adapters.Reader, account_id: str, principal_id: str, scopes: list[str],
-                   trust: bool = False, delegation_id: str | None = None) -> dict | None:
+                   trust: bool = False, delegation_id: str | None = None, hashed: bool = True) -> dict | None:
     """Every E1 path of one agent that the caller may see in full, or None if they may not see the agent.
 
     With trust, each path takes one more step: into a role that trusts the configured identity.
-    With a delegation, only the paths through that one.
+    With a delegation, only the paths through that one. Without hashes, which take most of the time, none has one.
     """
     principal = adapters.principal_row(reader, account_id, principal_id) if adapters.in_scope(
         account_id, scopes) else None
@@ -121,7 +142,7 @@ def agent_exposure(reader: adapters.Reader, account_id: str, principal_id: str, 
                 else:
                     found.add_exposure([*start, edge, configured], adapters.iam_exposure(reader, identity), UNEVALUATED
                                        + (("ROLE_TRUST_NOT_EVALUATED",) if identity["type"] == "IAM_ROLE" else ()))
-    return found.result(reader, "E1_TRUST" if trust else "E1", adapters.agent_node(reader, principal),
+    return found.result(reader, "E1_TRUST" if trust else "E1", adapters.agent_node(reader, principal), hashed,
                         account_id=account_id, standing_authority=STANDING_AUTHORITY)
 
 
@@ -141,11 +162,12 @@ def owner_summary(reader: adapters.Reader, account_id: str, principal: dict, sco
             declared = None  # the same answer as an undeclared one
         found = [path for path in exposure["paths"] if any(
             hop["edge_type"] == "PROVIDES_TOOL" and (hop["from"] or {}).get("ref") == ref for hop in path["hops"])]
+        # A condition can only narrow a grant, so a conditional HIGH still counts as HIGH.
         ranks = [SEVERITY_ORDER.get(path["hops"][-1]["evidence"].get("grant_severity"), 0)
-                 for path in found if path["status"] == "CURRENT"]
+                 for path in found if all(hop["claim_status"] == "CURRENT" for hop in path["hops"])]
         worst = max(ranks, default=0)
         # Anything missing could hide something worse, so only HIGH and CRITICAL stand on partial evidence.
-        partial = exposure["truncated"] or len(ranks) < len(found) or 0 in ranks
+        partial = exposure["truncated"] or 0 in ranks or any(path["status"] != "CURRENT" for path in found)
         if partial and worst < SEVERITY_ORDER["HIGH"]:
             worst = 0
         result.append({

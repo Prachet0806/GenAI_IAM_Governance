@@ -24,7 +24,7 @@ owner_router = APIRouter()  # under /agents, hidden with the rest while the feat
 class RuntimeIdentityRequest(BaseModel):
     account_id: str = Field(min_length=12, max_length=12, pattern=r"^\d{12}$")
     server_asset_id: str = Field(min_length=1, max_length=128)
-    edge_type: Literal["CONFIGURED_TO_AUTHENTICATE_AS", "CONFIGURED_HOSTED_AS"] = "CONFIGURED_TO_AUTHENTICATE_AS"
+    edge_type: Literal["CONFIGURED_TO_AUTHENTICATE_AS"] = "CONFIGURED_TO_AUTHENTICATE_AS"
     target_type: Literal["IAM_ROLE", "IAM_USER", "NON_AWS"]
     target_ref: str = Field(min_length=1, max_length=640)
     reason: str = Field(min_length=1, max_length=4000)
@@ -66,6 +66,8 @@ class CertificationDecision(BaseModel):
         default=None, max_length=64, description="The current path_sha256, needed when the path has changed")
     acknowledge_declared_identity: bool = Field(
         default=False, description="You know the runtime identity on the path is configured, not verified")
+    acknowledge_evidence_gaps: bool = Field(
+        default=False, description="Needed to approve when evidence on the path is missing, out of date or not shown")
 
 
 def _issuer() -> str:
@@ -422,12 +424,12 @@ def create_certification_batch(request: CertificationBatchRequest, claims: dict 
     if request.due_at.tzinfo is None or request.due_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=422, detail="due_at must be in the future and include a timezone")
     _verify_agent_reviewer(reviewer_sub, request.account_id)
-    planned, more = _evaluate(
+    planned, left = _evaluate(
         "governance_certification_batch", lambda reader: certification.plan_batch(reader, request.account_id))
     created = _certification_write("governance_certification_batch", lambda conn: certification.create_batch(
         conn, request.account_id, name, reviewer_sub, request.due_at.astimezone(timezone.utc).isoformat(),
         claims["sub"], planned))
-    return {**created, "more_to_certify": more}
+    return {**created, **left}
 
 
 @router.get("/certifications/{item_id}")
@@ -440,8 +442,15 @@ def get_certification(item_id: str, claims: dict = Depends(current_reviewer)):
         reviewer = _in_group(claims, "AGENT_REVIEWER_GROUP") and item["assigned_reviewer_sub"] == claims["sub"]
         if not reviewer and not _in_group(claims, "AUDITOR_GROUP"):
             return item
-        path = certification.access_path(reader, item, auth.identity_summary(claims)["account_scopes"])
-        return {**item, "current_path": path, "path_changed": path["path_sha256"] != item["path_sha256"],
+        scopes = auth.identity_summary(claims)["account_scopes"]
+        path = certification.access_path(reader, item, scopes)
+        changed, decided = path["path_sha256"] != item["path_sha256"], None
+        if item["state"] != "PENDING":
+            decided, keys = certification.decided_path(reader, item, scopes)
+            changed = path["path_sha256"] != item["events"][-1]["path_sha256"] if keys is None else bool(
+                certification.not_covered(path["paths"], keys))
+        return {**item, "current_path": path, "decided_path": decided, "path_changed": changed,
+                "evidence_gaps": paths.evidence_gaps(path),
                 "you_are_excluded_as": certification.exclusions(reader, item, claims["sub"]) if reviewer else []}
     return JSONResponse(_evaluate("governance_certification", read))
 
@@ -466,7 +475,8 @@ def decide_certification(item_id: str, request: CertificationDecision, claims: d
         _visible_item(conn, item_id, claims, ())
     return _certification_write("governance_certification_decision", lambda conn: certification.decide(
         conn, item_id, claims["sub"], auth.identity_summary(claims)["account_scopes"], request.decision,
-        request.reason, request.acknowledged_path_sha256, request.acknowledge_declared_identity))
+        request.reason, request.acknowledged_path_sha256, request.acknowledge_declared_identity,
+        request.acknowledge_evidence_gaps))
 
 
 # --- activity (11) ---

@@ -168,7 +168,7 @@ def _observe(owner_of_notes="iris"):
 def _seed_findings(center):
     """In the second account, one finding of every type (docs/unified-governance.md, 10)."""
     external = _trusting("partner", "AROB2", _trust({"AWS": "arn:aws:iam::333333333333:root"}), account=OTHER)
-    _scan(_role([_document(ADMIN), None], name="billing-mcp", unique_id="AROB1", account=OTHER), external, account=OTHER)
+    _scan(_role([_document(READ)], name="billing-mcp", unique_id="AROB1", account=OTHER), account=OTHER)
     pins = _observe()
     invoices, exports = pins["billing-mcp/list_invoices"], pins["billing-mcp/read_exports"]
     with db.get_connection() as conn:
@@ -186,6 +186,17 @@ def _seed_findings(center):
             principal = agents.register(conn, OTHER, pins[agent]["asset_id"], owner, "adam")
             agents.accept_ownership(conn, OTHER, principal, owner)
             delegations.grant(conn, OTHER, principal, blueprint, [tool["asset_id"]], _soon(3), owner)
+    with read_snapshot() as reader:  # rita approved billing-agent, and then its role gained more access
+        planned = [item for item in certification.plan_batch(reader, OTHER)[0] if not item["delegation_id"]
+                   and agents.load(reader.conn, OTHER, item["principal_id"])["owner_sub"] == "gina"]
+    with db.get_connection() as conn:
+        certification.create_batch(conn, OTHER, "Q3 agents", "rita", _soon(7), "cara", planned)
+    with read_snapshot() as reader:
+        [item] = certification.export_items(reader.conn, [OTHER])
+    with db.get_connection() as conn:
+        certification.decide(conn, item["item_id"], "rita", [OTHER], "APPROVED", "", None, True, True)
+    _scan(_role([_document(ADMIN), None], name="billing-mcp", unique_id="AROB1", account=OTHER), external, account=OTHER)
+    with db.get_connection() as conn:
         blueprints.attest_tool(conn, OTHER, exports["asset_id"], "READ", "Looked again", "dana", disputed=True,
                                override_reason="It also writes")
     # gina has no link, hugo's was revoked, and iris has a disabled account and has been replaced in the inventory.

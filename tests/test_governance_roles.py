@@ -93,7 +93,7 @@ def scene(world, api, monkeypatch, tmp_path):  # noqa: F811
         method, path = endpoint.split(" ")
         body, query = None, ""
         if "{link_id}" in path:
-            confirmed = not path.endswith("/confirm")
+            confirmed = not path.endswith(("/confirm", "/revoke"))  # a person may withdraw only an unconfirmed one
             link = _link(user, "IAM_USER", confirm=confirmed)
             if path.endswith("/resolve"):
                 _act(link, "DISPUTED", "cat")
@@ -230,6 +230,14 @@ def _summary(world, scopes=(ACCOUNT,)):  # noqa: F811
 def _exposure(world, **kwargs):  # noqa: F811
     [row] = _summary(world, **kwargs)
     return row["declared_identity_exposure"]
+
+
+def test_a_condition_does_not_hide_high_severity_from_the_owner(world):  # noqa: F811
+    condition = {"Condition": {"Bool": {"aws:MultiFactorAuthPresent": "true"}}}
+    _scan(_role([_document({**ADMIN, **condition})]))
+    assert _exposure(world) in ("HIGH", "CRITICAL")
+    _scan(_role([_document({**READ, **condition})]))
+    assert _exposure(world) == "UNKNOWN"  # below HIGH, only complete evidence gives a value
 
 
 def test_owner_summary_returns_exactly_two_facts_per_server(world, api):  # noqa: F811

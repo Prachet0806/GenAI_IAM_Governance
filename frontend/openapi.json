@@ -273,6 +273,12 @@
             "title": "Acknowledge Declared Identity",
             "type": "boolean"
           },
+          "acknowledge_evidence_gaps": {
+            "default": false,
+            "description": "Needed to approve when evidence on the path is missing, out of date or not shown",
+            "title": "Acknowledge Evidence Gaps",
+            "type": "boolean"
+          },
           "acknowledged_path_sha256": {
             "anyOf": [
               {
@@ -636,11 +642,8 @@
             "type": "string"
           },
           "edge_type": {
+            "const": "CONFIGURED_TO_AUTHENTICATE_AS",
             "default": "CONFIGURED_TO_AUTHENTICATE_AS",
-            "enum": [
-              "CONFIGURED_TO_AUTHENTICATE_AS",
-              "CONFIGURED_HOSTED_AS"
-            ],
             "title": "Edge Type",
             "type": "string"
           },

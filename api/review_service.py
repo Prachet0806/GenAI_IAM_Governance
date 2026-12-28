@@ -34,7 +34,7 @@ from common.agent_runtime import gateway
 from common.agent_runtime import policy as agent_policy
 from common.blueprints import registry as blueprints
 from common.db import db
-from common.governance import certification, gateway_config, identity_links
+from common.governance import certification, gateway_config
 
 @asynccontextmanager
 async def lifespan(_app):
@@ -568,7 +568,7 @@ def create_campaign(request: CampaignCreateRequest, claims: dict = Depends(curre
 
 
 def _is_own_access(conn, claims: dict, account_id: str, principal_id: str) -> bool:
-    return identity_links.is_own_access(
+    return config.unified_governance_enabled() and repo.is_own_access(
         conn, os.getenv("OIDC_ISSUER", "").strip(), claims["sub"], account_id, principal_id)
 
 

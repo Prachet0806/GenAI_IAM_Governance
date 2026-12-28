@@ -68,7 +68,8 @@ _SOURCES = {
     "agent_certification_events": ("JOIN agent_certification_items i ON i.item_id=e.item_id", "i.account_id",
                                    "e.item_id||':'||e.seq", "e.seq", "e.created_at", "e.actor_sub", "e.event",
                                    "e.item_id", ("reviewer_sub", "reason", "path_sha256", "outcome",
-                                                 "declared_identity_acknowledged", "sod_bypassed")),
+                                                 "declared_identity_acknowledged", "evidence_gaps_acknowledged",
+                                                 "sod_bypassed")),
     # Log rows carry no account, so only those about a campaign or a review can be placed in one. Their
     # message and details stay out, as in the operations view.
     "audit_logs": ("""LEFT JOIN access_reviews r ON e.entity_type='access_review' AND r.review_id=e.entity_id

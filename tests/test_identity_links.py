@@ -202,10 +202,13 @@ def test_two_person_rule_and_state_changes(center):
     assert _act(link, "RESOLVED", "ann")["state"] == "CONFIRMED"
     with pytest.raises(ValueError, match="linked to another person"):
         _link("u-carol", person="mallory")
-    assert _act(link, "REVOKED", "carol")["state"] == "REVOKED"
+    refused("REVOKED", "carol", "dispute it")
+    assert _act(link, "REVOKED", "ann")["state"] == "REVOKED"
     for event in ("CONFIRMED", "DISPUTED", "REVOKED"):
         refused(event, "dan", "REVOKED")
     assert _link("u-carol") != link
+    proposed = _link("u-erin", person="erin", confirm=False)
+    assert _act(proposed, "REVOKED", "erin")["state"] == "REVOKED"  # one that nobody confirmed can be withdrawn
     for statement in ("UPDATE governance_identity_links SET human_sub='x'", "DELETE FROM governance_identity_link_events",
                       "UPDATE governance_identity_link_events SET event='REVOKED'"):
         with pytest.raises(Exception, match="immutable"):
@@ -429,15 +432,19 @@ def test_link_api_roles_scope_and_self_service(center, call):  # noqa: F811
     assert "u-carol" not in call("GET", paths_url, outsider).text
     assert call("POST", f"{link}/dispute", carol, json=reason).json()["state"] == "DISPUTED"
     assert call("POST", f"{link}/revoke", carol, json={"reason": " "}).status_code == 409
-    assert call("POST", f"{link}/revoke", carol, json=reason).json()["state"] == "REVOKED"
+    refused = call("POST", f"{link}/revoke", carol, json=reason)  # it stops carol reviewing carol's own access
+    assert (refused.status_code, "dispute it" in refused.text) == (409, True)
+    assert call("POST", f"{link}/revoke", bea, json=reason).json()["state"] == "REVOKED"
     assert call("GET", url + "?limit=1", ann).json()["next_offset"] is None
 
 
-@pytest.mark.parametrize("scope,target_type,target", [
-    (evidence.IAM_USER_POLICY_SCOPE, "IAM_USER", _arn("carol", kind="user")),
-    (evidence.IDENTITY_CENTER_SCOPE, "IDC_USER", "u-carol"),
+@pytest.mark.parametrize("scope,target_type,target,reviewed", [
+    (evidence.IAM_USER_POLICY_SCOPE, "IAM_USER", _arn("carol", kind="user"), "%/carol"),
+    (evidence.IDENTITY_CENTER_SCOPE, "IDC_USER", "u-carol", "%/u-carol"),
+    (evidence.IDENTITY_CENTER_SCOPE, "IDC_USER", "u-dave", "%/g-ops"),  # through a group
 ])
-def test_reviewer_cannot_decide_their_own_access(center, call, monkeypatch, scope, target_type, target):  # noqa: F811
+def test_reviewer_cannot_decide_their_own_access(  # noqa: F811
+        center, call, monkeypatch, scope, target_type, target, reviewed):
     monkeypatch.setenv("REVIEWER_GROUP", "reviewers")
     _iam_user()
     _collect()
@@ -447,7 +454,7 @@ def test_reviewer_cannot_decide_their_own_access(center, call, monkeypatch, scop
             repo.assign_campaign_reviewer(conn, campaign, reviewer, "admin")
         cur = conn.cursor()
         db.execute(cur, """SELECT r.review_id FROM access_reviews r JOIN grant_paths g ON g.grant_id=r.grant_id
-            WHERE r.campaign_id=? AND g.principal_arn LIKE ?""", (campaign, "%/carol" if target_type == "IAM_USER" else "%/u-carol"))
+            WHERE r.campaign_id=? AND g.principal_arn LIKE ?""", (campaign, reviewed))
         review = cur.fetchone()[0]
     carol, rita = (("carol", "reviewers", ACCOUNT), ("rita", "reviewers", ACCOUNT))
 
@@ -459,6 +466,11 @@ def test_reviewer_cannot_decide_their_own_access(center, call, monkeypatch, scop
     _act(link, "CONFIRMED", "bea")
     _act(link, "DISPUTED", "carol")  # disputing it yourself does not lift the block
     assert (reason(carol), reason(rita)) == ("OWN_ACCESS", None)
+    with pytest.raises(ValueError, match="dispute it"):
+        _act(link, "REVOKED", "carol")  # nor does revoking it, which takes someone else
+    with monkeypatch.context() as patch:  # with the feature off nobody could correct a link, so links do not count
+        patch.setenv("ENABLE_UNIFIED_GOVERNANCE", "false")
+        assert reason(carol) is None
     body = {"decision": "APPROVED", "comment": "Mine"}
     refused = call("POST", f"/reviews/{review}/decision", carol, json=body)
     assert (refused.status_code, "own access" in refused.text) == (403, True)

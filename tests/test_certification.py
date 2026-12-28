@@ -20,7 +20,7 @@ from tests.test_agent_runtime import _call, upstream  # noqa: F401
 from tests.test_ai_assets import ACCOUNT, OTHER, database  # noqa: F401
 from tests.test_blueprints import _content, _pins
 from tests.test_governance_paths import (  # noqa: F401
-    ADMIN, READ, _arn, _declare, _document, _owners, _role, _scan, call, world)
+    ADMIN, READ, _arn, _declare, _document, _failed_scan, _owners, _role, _scan, call, world)
 from tests.test_identity_links import _iam_user, _link
 from tests.test_migrations import postgres_schema  # noqa: F401
 from tests import helpers
@@ -38,7 +38,7 @@ def api(call, monkeypatch):  # noqa: F811
                         ("APP_ENV", "development"), ("OIDC_ALLOW_UNVERIFIED_REVIEWER_ASSIGNMENTS", "true")):
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(auth, "verify_access_token", lambda token: dict(zip(
-        ("sub", "groups", "accounts"), (lambda s, g, a: (s, g.split(","), [a]))(*token.split("|")))))
+        ("sub", "groups", "accounts"), (lambda s, g, a: (s, g.split(","), a.split(",")))(*token.split("|")))))
     return call
 
 
@@ -113,9 +113,18 @@ def test_batch_covers_each_agent_and_delegation_once(world, api):  # noqa: F811
 
 
 def test_a_batch_larger_than_the_cap_continues_with_the_next_one(world, api, monkeypatch):  # noqa: F811
+    _second_agent()
     monkeypatch.setattr(certification, "MAX_BATCH", 1)
-    first, second = _batch(api).json(), _batch(api).json()
-    assert [(b["items"], b["more_to_certify"]) for b in (first, second)] == [(1, True), (1, False)]
+    seen, left = [], []
+    for _ in range(5):  # four targets; each item is decided before the next batch
+        batch = _batch(api).json()
+        [item] = [row for row in api("GET", URL + "?state=PENDING", RITA).json()["items"]]
+        assert _decide(api, item["item_id"]).status_code == 200
+        seen.append((item["principal_id"], item["delegation_id"]))
+        left.append(batch["next_last_certified_at"])
+        assert (batch["items"], batch["more_to_certify"]) == (1, True)
+    assert len(set(seen[:4])) == 4 and seen[4] == seen[0]  # all of them, then the one that waited longest
+    assert left[:3] == [None] * 3 and all(left[3:])
 
 
 def test_a_batch_reads_in_bulk_what_single_items_would(world, monkeypatch):  # noqa: F811
@@ -175,6 +184,53 @@ def test_a_changed_path_blocks_the_decision_until_acknowledged(world, api):  # n
     now = shown["current_path"]["path_sha256"]
     decided = _decide(api, item_id, acknowledged_path_sha256=now)
     assert decided.status_code == 200 and decided.json()["events"][-1]["path_sha256"] == now
+
+
+def test_the_record_keeps_what_the_reviewer_saw(world, api):  # noqa: F811
+    _declare(world["p"], _arn(account=OTHER))
+    _scan(_role([_document(READ)], account=OTHER, unique_id="AROA2"), account=OTHER)
+    _declare(world["p"], _arn(account=OTHER))  # again, now that the ARN resolves
+    wide, narrow = ("rita", "agent-reviewers", f"{ACCOUNT},{OTHER}"), AUDITOR
+    item_id = _created(api)
+    url = f"{URL}/{item_id}"
+    shown = api("GET", url, wide).json()
+    assert shown["decided_path"] is None and len(shown["current_path"]["paths"]) == 1
+    assert _decide(api, item_id, who=wide, acknowledged_path_sha256=shown["current_path"]["path_sha256"]).status_code == 200
+    _scan(_role([_document(ADMIN)], account=OTHER, unique_id="AROA2"), account=OTHER)
+    later = api("GET", url, wide).json()
+    assert later["decided_path"]["path_sha256"] == later["events"][-1]["path_sha256"] == shown["current_path"]["path_sha256"]
+    statements = [[path["hops"][-1]["evidence"]["statement"] for path in found["paths"]] for found in (
+        shown["current_path"], later["decided_path"], later["current_path"])]
+    assert statements == [[READ], [READ], [ADMIN]]
+    assert later["path_changed"] is True
+    hidden = api("GET", url, narrow)  # the auditor has no scope on the other account
+    assert hidden.json()["decided_path"]["paths"] == [] and OTHER not in hidden.text
+
+
+def test_only_new_access_counts_as_a_change_after_a_decision(world, api):  # noqa: F811
+    _scan(_role([_document(READ), _document(ADMIN)]))
+    item_id = _created(api)
+    _decide(api, item_id)
+
+    def changed():
+        return api("GET", f"{URL}/{item_id}", AUDITOR).json()["path_changed"]
+    assert changed() is False
+    _scan(_role([_document(READ)]))
+    assert changed() is False  # less access
+    _failed_scan()
+    assert changed() is False  # older evidence
+    _scan(_role([_document(READ), _document({**READ, "Resource": "*"})]))
+    assert changed() is True
+
+
+def test_missing_evidence_must_be_acknowledged_to_approve(world, api):  # noqa: F811
+    _declare(world["p"], _arn("no-such-role"))
+    item_id = _created(api)
+    assert api("GET", f"{URL}/{item_id}", RITA).json()["evidence_gaps"] is True
+    refused = _decide(api, item_id)
+    assert refused.status_code == 409 and "missing" in refused.text
+    decided = _decide(api, item_id, acknowledge_evidence_gaps=True).json()
+    assert decided["state"] == "APPROVED" and decided["events"][-1]["evidence_gaps_acknowledged"] is True
 
 
 def test_a_cross_account_path_is_shown_only_in_scope_and_never_hinted(world, api):  # noqa: F811

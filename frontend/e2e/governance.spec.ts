@@ -42,7 +42,7 @@ test("a person signs in through the identity provider and out again", async ({ p
   await expect(page).toHaveURL(/\/access-paths$/);
   await page.goto("/risk");
   await page.getByLabel("AWS account").selectOption(messyAccount);
-  await expect(page.getByText("21 findings match.")).toBeVisible();
+  await expect(page.getByText("22 findings match.")).toBeVisible();
   await page.locator(".profile-menu > summary").click();
   await page.getByRole("button", { name: /sign out/i }).click();
   await expect(page.getByRole("button", { name: "Continue with your organization" })).toBeVisible();
@@ -51,11 +51,11 @@ test("a person signs in through the identity provider and out again", async ({ p
 test("analyst opens a finding of every type down to its source rows", async ({ page, baseURL }) => {
   await signIn(page, baseURL, "bea", "analysts", messyAccount);
   await page.goto("/risk");
-  await expect(page.getByText("21 findings match.")).toBeVisible();
+  await expect(page.getByText("22 findings match.")).toBeVisible();
   const titles = [
     "Grant assessed as high or critical risk", "Role trust policy assessed as high or critical risk", "Grant whose risk could not be assessed", "Published evidence is stale or invalidated",
     "Tool has no valid human attestation of its current contract", "Tool classification is disputed", "Published Blueprint does not match the current inventory", "Delegation expires within 7 days", "Delegation is active but the gateway would refuse it", "Agent owner no longer matches the inventory or the delegation",
-    "MCP server is declared to use a high-severity AWS identity", "MCP server has no usable declared runtime identity", "One gateway credential is used for several MCP servers", "Owner of a delegated agent has no confirmed identity link in scope", "Owner's identity link was revoked while delegations are live", "Owner's linked Identity Center account is disabled",
+    "MCP server is declared to use a high-severity AWS identity", "MCP server has no usable declared runtime identity", "One gateway credential is used for several MCP servers", "Agent has access that its approved certification did not include", "Owner of a delegated agent has no confirmed identity link in scope", "Owner's identity link was revoked while delegations are live", "Owner's linked Identity Center account is disabled",
   ];
   for (const title of titles) {
     const finding = page.locator(".access-path").filter({ has: page.locator("summary").getByText(title, { exact: true }) }).first();
@@ -239,6 +239,10 @@ test("agent reviewer approves the owner, then rejects the delegation", async ({ 
   await expect(page.getByRole("dialog")).toContainText("This revokes the delegation now.");
   await page.getByRole("button", { name: "Revoke delegation" }).click();
   await expect(page.getByText("Rejected: Delegation Revoked")).toBeVisible();
+  // The delegation is gone, and what was rejected is still on record.
+  const seen = page.locator(".panel").filter({ has: page.getByRole("heading", { name: "What the reviewer saw" }) });
+  await expect(seen.locator(".access-path").first()).toBeVisible();
+  await expectAccessible(page);
 });
 
 test("auditor sees the rejection in the activity of each source", async ({ page, baseURL }) => {

@@ -21,8 +21,9 @@ MAX_BATCH = 200
 _ITEM = ("item_id", "item_type", "batch_id", "batch_name", "account_id", "principal_id", "delegation_id",
          "path_sha256", "path_kind", "due_at", "created_by", "created_at")
 _EVENT = ("item_id", "seq", "event", "actor_sub", "reviewer_sub", "reason", "path_sha256",
-          "declared_identity_acknowledged", "outcome", "sod_bypassed", "created_at")
-_FLAGS = ("declared_identity_acknowledged", "sod_bypassed")
+          "declared_identity_acknowledged", "evidence_gaps_acknowledged", "outcome", "sod_bypassed", "created_at")
+_FLAGS = ("declared_identity_acknowledged", "evidence_gaps_acknowledged", "sod_bypassed")
+_SEEN = ("path_evidence", "access_keys")  # large, so read only where they are needed
 
 
 def _now() -> str:
@@ -67,9 +68,11 @@ def export_items(conn, scopes: list[str] | None) -> list[dict]:
 def _append(conn, item: dict, event: str, actor_sub: str, reviewer_sub: str, reason: str = "", **fields):
     row = {"item_id": item["item_id"], "seq": len(item["events"]) + 1, "event": event, "actor_sub": actor_sub,
            "reviewer_sub": reviewer_sub, "reason": reason, "path_sha256": None,
-           "declared_identity_acknowledged": 0, "outcome": None, "sod_bypassed": 0, "created_at": _now(), **fields}
-    db.execute(conn.cursor(), f"INSERT INTO agent_certification_events ({','.join(_EVENT)}) "
-                              f"VALUES ({','.join('?' * len(_EVENT))})", [row[field] for field in _EVENT])
+           "declared_identity_acknowledged": 0, "evidence_gaps_acknowledged": 0, "outcome": None, "sod_bypassed": 0,
+           "created_at": _now(), "path_evidence": None, "access_keys": None, **fields}
+    columns = _EVENT + _SEEN
+    db.execute(conn.cursor(), f"INSERT INTO agent_certification_events ({','.join(columns)}) "
+                              f"VALUES ({','.join('?' * len(columns))})", [row[field] for field in columns])
 
 
 # --- what an item is about ---
@@ -85,6 +88,56 @@ def access_path(reader, item: dict, scopes: list[str]) -> dict:
         sorted(path["path_sha256"] for path in exposure["paths"])])
     exposure["accountable_owner"] = owner
     return exposure
+
+
+def decided_path(reader, item: dict, scopes: list[str]) -> tuple[dict | None, set | None]:
+    """(what the reviewer saw, its access keys) of a decided item, or None twice if that was not recorded.
+
+    A path through an account this reader may not see is left out without a hint, as everywhere else.
+    """
+    [(seen, keys)] = reader.rows("""SELECT path_evidence,access_keys FROM agent_certification_events
+        WHERE item_id=? AND event<>'ASSIGNED'""", (item["item_id"],))
+    if seen is None:
+        return None, None
+    seen = json.loads(seen)
+    seen["paths"] = [path for path in seen["paths"] if not any(
+        hop["edge_type"] == "CONFIGURED_TO_AUTHENTICATE_AS" and adapters.hidden(hop["to"], scopes)
+        for hop in path["hops"])]
+    return seen, set(json.loads(keys))
+
+
+def not_covered(exposure_paths: list[dict], keys: set) -> list[dict]:
+    """Paths to access that is not among these keys. Access that ended since is no change to certify."""
+    return [path for path in exposure_paths if paths.reaches_something(path) and paths.access_key(path) not in keys]
+
+
+def beyond_approval(reader, principal: dict, scopes: list[str]) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Paths of this agent that its approvals do not cover, and those approvals as (item, decided at).
+
+    An approved owner stands for the whole agent; without one, only the delegations approved are compared.
+    """
+    account_id = principal["account_id"]
+
+    def load():
+        latest: dict[str, list] = {}
+        for principal_id, *approval in reader.rows("""SELECT principal_id,delegation_id,item_id,created_at,access_keys
+                FROM (SELECT i.principal_id,i.delegation_id,i.item_id,e.created_at,e.event,e.access_keys,ROW_NUMBER() OVER (
+                    PARTITION BY i.principal_id,i.delegation_id ORDER BY e.created_at DESC,i.item_id) AS age
+                    FROM agent_certification_items i JOIN agent_certification_events e
+                    ON e.item_id=i.item_id AND e.event<>'ASSIGNED' WHERE i.account_id=?) decided
+                WHERE age=1 AND event='APPROVED' AND access_keys IS NOT NULL ORDER BY item_id""", (account_id,)):
+            latest.setdefault(principal_id, []).append(approval)
+        return latest
+    approvals = reader.once(("approvals", account_id), load).get(principal["principal_id"], [])
+    if not approvals:
+        return [], []
+    found = paths.agent_exposure(reader, account_id, principal["principal_id"], scopes, hashed=False)["paths"]
+    approved = {delegation_id for delegation_id, *_ in approvals}
+    if None not in approved:
+        found = [path for path in found if any(hop["edge_type"] == "DELEGATED" and hop["source"]["key"] in approved
+                                               for hop in path["hops"])]
+    keys = {key for *_, stored in approvals for key in json.loads(stored)}
+    return not_covered(found, keys), [(item_id, created_at) for _, item_id, created_at, _ in approvals]
 
 
 def _grouped(rows) -> dict:
@@ -147,16 +200,23 @@ def without_eligible_reviewer(reader, item_ids: list[str]) -> set[str]:
 
 # --- batches and assignment ---
 
-def _open_targets(conn, account_id: str) -> set:
+def _previous(conn, account_id: str) -> tuple[set, dict]:
+    """Targets with an open item, and when each target last got an item."""
     cur = conn.cursor()
-    db.execute(cur, """SELECT i.principal_id,i.delegation_id FROM agent_certification_items i WHERE i.account_id=?
-        AND NOT EXISTS (SELECT 1 FROM agent_certification_events e WHERE e.item_id=i.item_id
-                        AND e.event<>'ASSIGNED')""", (account_id,))
-    return {tuple(row) for row in cur.fetchall()}
+    db.execute(cur, """SELECT i.principal_id,i.delegation_id,MAX(i.created_at),COUNT(*)-COUNT(e.item_id)
+        FROM agent_certification_items i LEFT JOIN agent_certification_events e
+        ON e.item_id=i.item_id AND e.event<>'ASSIGNED' WHERE i.account_id=?
+        GROUP BY i.principal_id,i.delegation_id""", (account_id,))
+    rows = cur.fetchall()
+    return {(principal, grant) for principal, grant, _, pending in rows if pending}, {
+        (principal, grant): created_at for principal, grant, created_at, _ in rows}
 
 
-def plan_batch(reader, account_id: str) -> tuple[list[dict], bool]:
-    """Items for every owned agent and live delegation that has none open, and whether more remain."""
+def plan_batch(reader, account_id: str) -> tuple[list[dict], dict]:
+    """Items for the owned agents and live delegations that have none open, and what is left for the next batch.
+
+    Those that waited longest come first, so batch after batch reaches every one of them.
+    """
     principals = [principal for principal in agents.list_principals(reader.conn, None, account_id=account_id)
                   if principal["status"] != "DECOMMISSIONED" and principal["owner_sub"]]
     adapters.preload(reader, account_id, principals)
@@ -164,15 +224,16 @@ def plan_batch(reader, account_id: str) -> tuple[list[dict], bool]:
     adapters.preload_delegated(reader, account_id)
     targets = [(principal["principal_id"], delegation_id) for principal in principals for delegation_id in (
         None, *(grant["delegation_id"] for grant in adapters.live_delegations(reader, principal)))]
-    already = _open_targets(reader.conn, account_id)
-    targets = [target for target in targets if target not in already]
+    already, last = _previous(reader.conn, account_id)
+    targets = sorted((target for target in targets if target not in already), key=lambda target: last.get(target, ""))
     items = []
     for principal_id, delegation_id in targets[:MAX_BATCH]:
         item = {"account_id": account_id, "principal_id": principal_id, "delegation_id": delegation_id}
         # Only this account's paths: a caller-dependent hash would show that something was withheld.
         path = access_path(reader, item, [account_id])
         items.append({**item, "path_sha256": path["path_sha256"], "path_kind": path["path_kind"]})
-    return items, len(targets) > MAX_BATCH
+    left = targets[MAX_BATCH:]
+    return items, {"more_to_certify": bool(left), "next_last_certified_at": last.get(left[0]) if left else None}
 
 
 def create_batch(conn, account_id: str, name: str, reviewer_sub: str, due_at: str, actor_sub: str,
@@ -180,7 +241,7 @@ def create_batch(conn, account_id: str, name: str, reviewer_sub: str, due_at: st
     if reviewer_sub == actor_sub and not config.separation_of_duties_bypassed():
         raise ValueError("You cannot assign items to yourself")
     runtime_identity.exclusive(conn, f"certification-batch:{account_id}")
-    already = _open_targets(conn, account_id)  # again, now that no other batch can be created
+    already, _ = _previous(conn, account_id)  # again, now that no other batch can be created
     batch = {"batch_id": str(uuid.uuid4()), "batch_name": name, "due_at": due_at, "created_by": actor_sub,
              "created_at": _now()}
     created = 0
@@ -235,7 +296,8 @@ def _reject(conn, item: dict, actor_sub: str, reason: str) -> str:
 
 
 def decide(conn, item_id: str, actor_sub: str, scopes: list[str], decision: str, reason: str,
-           acknowledged_path_sha256: str | None = None, acknowledge_declared_identity: bool = False) -> dict:
+           acknowledged_path_sha256: str | None = None, acknowledge_declared_identity: bool = False,
+           acknowledge_evidence_gaps: bool = False) -> dict:
     """Record a decision and its effect together, or neither."""
     reader, item = _locked(conn, item_id)
     if item["assigned_reviewer_sub"] != actor_sub:
@@ -250,10 +312,14 @@ def decide(conn, item_id: str, actor_sub: str, scopes: list[str], decision: str,
         raise ValueError("The access path changed since this item was created; review it and acknowledge the change")
     if path["paths"] and not acknowledge_declared_identity:
         raise ValueError("Acknowledge that the runtime identity on this path is configured, not verified")
+    if decision == "APPROVED" and paths.evidence_gaps(path) and not acknowledge_evidence_gaps:
+        raise ValueError("Acknowledge that some evidence on this path is missing, out of date or not shown")
     outcome = _reject(conn, item, actor_sub, reason.strip()) if decision == "REJECTED" else "RECORDED"
     _append(conn, item, decision, actor_sub, actor_sub, reason.strip(), path_sha256=path["path_sha256"],
-            declared_identity_acknowledged=int(acknowledge_declared_identity), outcome=outcome,
-            sod_bypassed=int(bool(conflicts)))
+            declared_identity_acknowledged=int(acknowledge_declared_identity),
+            evidence_gaps_acknowledged=int(acknowledge_evidence_gaps), outcome=outcome, sod_bypassed=int(bool(conflicts)),
+            path_evidence=json.dumps(path), access_keys=json.dumps(sorted({
+                paths.access_key(found) for found in path["paths"] if paths.reaches_something(found)})))
     return load(conn, item_id)
 
 

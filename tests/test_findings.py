@@ -11,10 +11,11 @@ from common.agent_identity import registry as agents
 from common.ai_assets import registry as inventory
 from common.blueprints import registry as bp
 from common.db import db
-from common.governance import adapters, findings, gateway_config
+from common.governance import adapters, certification, findings, gateway_config
 from tests.test_ai_assets import ACCOUNT, OTHER, database  # noqa: F401
 from tests.test_governance_paths import (  # noqa: F401
     ADMIN, READ, _arn, _declare, _document, _failed_scan, _refresh_inventory, _role, _scan, call, world)
+from tests.test_agent_runtime import _soon, _tool_ids
 from tests.test_blueprints import READ_SCHEMA, _content, _pins, _record_mcp
 from tests.test_identity_links import ISSUER, _act, _collect, _iam_user, _link, center  # noqa: F401
 from tests.test_migrations import postgres_schema  # noqa: F401
@@ -49,11 +50,28 @@ def _external_trust(name="deploy", unique_id="AROA9"):
     return role
 
 
+def _certify(*kinds, account=ACCOUNT):
+    """rita approves the account's open targets: ownership, delegations or both."""
+    with adapters.read_snapshot() as reader:
+        planned, _ = certification.plan_batch(reader, account)
+    planned = [item for item in planned if ("DELEGATION" if item["delegation_id"] else "OWNERSHIP") in kinds]
+    with db.get_connection() as conn:
+        batch = certification.create_batch(conn, account, "Q4", "rita", "2030-01-01T00:00:00+00:00", "cara", planned)
+        cur = conn.cursor()
+        db.execute(cur, "SELECT item_id FROM agent_certification_items WHERE batch_id=?", (batch["batch_id"],))
+        items = [row[0] for row in cur.fetchall()]
+    for item_id in items:
+        with db.get_connection() as conn:
+            certification.decide(conn, item_id, "rita", [account], "APPROVED", "", None, True, True)
+    return items
+
+
 def _assert_sources_exist(found):
     keys = {"grant_observations": "observation_id", "grant_risk_assessments": "assessment_id",
             "published_snapshots": "snapshot_id", "ai_tool_attestations": "attestation_id",
             "agent_delegations": "delegation_id", "agent_principals": "principal_id",
-            "governance_runtime_identity_claims": "claim_id", "governance_identity_links": "link_id"}
+            "governance_runtime_identity_claims": "claim_id", "governance_identity_links": "link_id",
+            "agent_certification_items": "item_id"}
     with db.get_connection() as conn:
         cur = conn.cursor()
         for item in found:
@@ -93,7 +111,11 @@ def test_every_type_is_produced_and_traces_to_rows(world, center, monkeypatch): 
         seen.extend(kinds)
         return found
 
+    [certified] = _certify("OWNERSHIP")
     _scan(_role([_document(ADMIN), None]), _external_trust())
+    [uncertified] = collect("ACCESS_NOT_CERTIFIED")
+    assert uncertified["severity"]["value"] == "CRITICAL" and uncertified["sources"][0]["key"] == certified
+    assert uncertified["path"] == {"template": "E1", "subject": world["principal"]}
     high, trust, _, server = collect("HIGH_RISK_GRANT", "POSSIBLE_TRUST_PATH", "GRANT_RISK_UNKNOWN",
                                      "SERVER_HIGH_SEVERITY_IDENTITY")
     assert high["severity"] == {"scale": "IAM_GRANT_SEVERITY", "value": "CRITICAL"}
@@ -146,6 +168,30 @@ def test_every_type_is_produced_and_traces_to_rows(world, center, monkeypatch): 
     _assert_sources_exist(found)
     assert {item["severity"]["scale"] for item in found} == {"AI_TOOL_RISK"}
     assert {*seen, "TOOL_NOT_ATTESTED"} == set(findings.TYPES)
+
+
+def test_access_beyond_an_approval_is_found_until_it_is_approved(world):  # noqa: F811
+    kind, more = "ACCESS_NOT_CERTIFIED", _document({**READ, "Resource": "*"})
+    _scan(_role([_document(READ), more]))
+    assert not _of(kind)  # nothing was approved yet
+    _certify("DELEGATION")
+    _scan(_role([_document(READ)]))
+    _failed_scan()
+    assert not _of(kind)  # less access, and then older evidence
+    _scan(_role([_document(READ), more, _document(ADMIN)]))
+    assert (_one(kind)["detail"]["new_paths"], _one(kind)["severity"]["value"]) == (1, "CRITICAL")
+    with db.get_connection() as conn:
+        grant = delegations.grant(conn, ACCOUNT, world["principal"], world["blueprint"], _tool_ids(world["p"])[1:],
+                                  _soon(), "alice")
+    assert _one(kind)["detail"]["new_paths"] == 1  # a delegation nobody certified is not a change to one
+    _certify("OWNERSHIP")
+    assert not _of(kind)
+    with db.get_connection() as conn:
+        delegations.revoke(conn, ACCOUNT, grant, "alice", "Renewing")
+        delegations.grant(conn, ACCOUNT, world["principal"], world["blueprint"], _tool_ids(world["p"]), _soon(), "alice")
+    assert not _of(kind)  # the same access under a new delegation
+    _declare(world["p"], "SaaS API key", "NON_AWS")
+    assert _one(kind)["severity"]["value"] == "UNKNOWN"  # declared elsewhere, so nobody approved where it goes
 
 
 # --- identity across scans, engines and time ---

@@ -16,15 +16,14 @@ from common.ai_assets.models import sha256
 from common.blueprints import models as blueprint_models
 from common.blueprints import registry as blueprints
 from common.db import db
-from common.governance import adapters, claims
+from common.governance import adapters, certification, claims, paths
 from common.governance.claims import node, source
 from common.policy_assessment import SEVERITY_ORDER, severity_sql
 
 PRODUCER_VERSION = "governance-findings-v1"
 EXPIRING_DAYS = 7
 IAM_SCALE, TOOL_SCALE = "IAM_GRANT_SEVERITY", "AI_TOOL_RISK"
-# Not built: declared identity changed since the last certification (needs UG5), and configured and
-# verified identities disagree (no verified source exists).
+# Not built: configured and verified identities disagree (no verified source exists).
 TYPES = {
     "HIGH_RISK_GRANT": ("IAM", "Grant assessed as high or critical risk"),
     "POSSIBLE_TRUST_PATH": ("IAM", "Role trust policy assessed as high or critical risk"),
@@ -39,6 +38,7 @@ TYPES = {
     "SERVER_HIGH_SEVERITY_IDENTITY": ("CROSS_DOMAIN", "MCP server is declared to use a high-severity AWS identity"),
     "SERVER_IDENTITY_UNKNOWN": ("CROSS_DOMAIN", "MCP server has no usable declared runtime identity"),
     "UPSTREAM_CREDENTIAL_SHARED": ("CROSS_DOMAIN", "One gateway credential is used for several MCP servers"),
+    "ACCESS_NOT_CERTIFIED": ("CROSS_DOMAIN", "Agent has access that its approved certification did not include"),
     "OWNER_IDENTITY_NOT_LINKED": ("CROSS_DOMAIN", "Owner of a delegated agent has no confirmed identity link in scope"),
     "OWNER_IDENTITY_LINK_REVOKED": ("CROSS_DOMAIN", "Owner's identity link was revoked while delegations are live"),
     "OWNER_IDENTITY_DISABLED": ("CROSS_DOMAIN", "Owner's linked Identity Center account is disabled"),
@@ -215,6 +215,9 @@ def _cross_domain(reader, found: _Findings, issuer, scopes):
                   sources=[adapters.upstream_source(row) for row in group])
     owned = [principal for principal, grants in _principals(reader, found.account_id)
              if principal["owner_sub"] and grants]
+    adapters.preload_delegated(reader, found.account_id)
+    for principal in owned:
+        _certified(reader, found, scopes, principal)
     adapters.preload_links(reader, issuer, {principal["owner_sub"] for principal in owned})
     for principal in owned:
         _owner(reader, found, issuer, scopes, principal)
@@ -244,6 +247,20 @@ def _server(reader, found: _Findings, scopes, asset: dict):
                       severity=(IAM_SCALE, worst[-1]["evidence"]["grant_severity"]),
                       confidence=worst[-1]["interpretation"], complete=not exposure["truncated"],
                       hops=[configured, *worst], path_kind="DECLARED_EXPOSURE", statements=len(high))
+
+
+def _certified(reader, found: _Findings, scopes, principal: dict):
+    """One finding per agent, however many approvals and new paths there are."""
+    new, approvals = certification.beyond_approval(reader, principal, scopes)
+    if not new:
+        return
+    worst = max(new, key=lambda path: SEVERITY_ORDER.get(path["hops"][-1]["evidence"].get("grant_severity"), 0))
+    found.add("ACCESS_NOT_CERTIFIED", adapters.agent_node(reader, principal),
+              pins=sorted({paths.access_key(path) for path in new}), hops=worst["hops"], path_kind=worst["path_kind"],
+              severity=(IAM_SCALE, worst["hops"][-1]["evidence"].get("grant_severity") or "UNKNOWN"),
+              sources=[*(source("agent_certification_items", item_id, decided_at) for item_id, decided_at in approvals),
+                       *(hop["source"] for hop in worst["hops"][3:] if hop["source"])],
+              path={"template": "E1", "subject": principal["principal_id"]}, new_paths=len(new))
 
 
 def _owner(reader, found: _Findings, issuer, scopes, principal: dict):

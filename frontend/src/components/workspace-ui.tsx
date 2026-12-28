@@ -18,9 +18,20 @@ export function pretty(value: unknown): string {
   return String(value).toLowerCase().replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
+/** The API's times are UTC, and some come without saying so; a browser would read those as local time. */
+export function serverDate(value: string): Date {
+  return new Date(/:\d\d(\.\d+)?$/.test(value) && !/[+-]\d\d:\d\d$/.test(value) ? `${value.replace(" ", "T")}Z` : value);
+}
+
+/** The value a datetime-local field needs to show this moment in the viewer's own time. */
+export function localInput(value: string): string {
+  const date = serverDate(value);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
 export function displayDate(value: unknown, includeTime = true): string {
   if (typeof value !== "string" || !value) return "Not recorded";
-  const date = new Date(value);
+  const date = serverDate(value);
   if (Number.isNaN(date.getTime())) return String(value);
   return new Intl.DateTimeFormat(undefined, includeTime
     ? { dateStyle: "medium", timeStyle: "short" }

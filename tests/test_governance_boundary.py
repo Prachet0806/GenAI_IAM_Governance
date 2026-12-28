@@ -60,8 +60,11 @@ def test_scanner_detects_every_import_form(tmp_path):
     assert detected == set(cases) - {"common/f.py"}
 
 
-def test_gateway_decides_the_same_when_every_governance_function_raises(tmp_path):
-    """Run the gateway tests in a process where any call into common.governance fails."""
+def test_gateway_and_iam_reviews_work_the_same_when_every_governance_function_raises(tmp_path):
+    """Run their tests in a process where any call into common.governance fails.
+
+    Audit exports are left out: they contain agent certifications, so they fail rather than omit them.
+    """
     import os
     import subprocess
     import sys
@@ -78,9 +81,10 @@ def test_gateway_decides_the_same_when_every_governance_function_raises(tmp_path
         "        if inspect.isfunction(value) and value.__module__ == module.__name__:\n"
         "            setattr(module, name, broken)\n            count += 1\n"
         "assert count > 15\n", encoding="utf-8")
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), str(ROOT)])}
+    env = {**os.environ, "ENABLE_UNIFIED_GOVERNANCE": "true", "PYTHONPATH": os.pathsep.join([str(tmp_path), str(ROOT)])}
     env.pop("POSTGRES_TEST_URL", None)  # the SQLite run is enough to show independence
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "broken_governance", "-p", "no:cacheprovider",
-         "tests/test_agent_runtime.py"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+         "tests/test_agent_runtime.py", "tests/test_campaign_workflow.py",
+         "-k", "not export"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
