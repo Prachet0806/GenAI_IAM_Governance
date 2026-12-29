@@ -1,4 +1,4 @@
-"""D13 benchmark: server-side time of GET /governance/paths on Postgres (docs/unified-governance.md, gate G1).
+"""Benchmark: server-side time of GET /governance/paths on Postgres (docs/unified-governance.md, 15).
 
 Creates and drops its own schema in POSTGRES_TEST_URL. Sequential requests, one client, no cache:
     python -m benchmarks.governance_paths --requests 1000 --warmup 50

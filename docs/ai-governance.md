@@ -1,47 +1,80 @@
-# AI governance: contracts, safety, and release gate
+# AI explanations and Q&A
 
-Status: local Release 2 implementation for evaluation, **not** provider or product acceptance. `REVIEW_EXPLANATION` is the only durable AI task; stateless review Q&A is disabled by default. Both are advisory. Discovery, deterministic review, decisions, and audit export must work with all AI flags off.
+How this application uses AI. For governing an organization's own agents, see [agent governance](agent-governance.md).
 
-## Explanation artifacts and provider boundary
+Two features exist, both off by default and both advisory: a written **explanation** of a risky review, and **Q&A** about one review. Neither can decide or remediate. Everything else works with them off. No real provider run, independent grading or reviewer study has been done.
 
-`ai_jobs` and `ai_artifacts` accept only `REVIEW_EXPLANATION` under migration `0006`. Accepted artifacts are immutable; jobs use leases, bounded retries, idempotency, and a labelled deterministic fallback. A collision with a different stored input hash is rejected. The existing key still omits review-manifest and provider-approval identity; changing that requires a versioned key and in-flight-job policy. Replay preserves input provenance, not byte-identical model output.
+## Explanations
 
-Only pending reviews with `HIGH`, `CRITICAL` or `UNKNOWN` recorded severity get explanation jobs. Explanations and Q&A abstentions carry `effective_access_evaluated=false`. The v5 worker sends validated reason codes, grant type, risk/evidence status, rule version, three pinned evidence IDs, and an explicit effective-access limitation. Raw policy documents, principal and resource names, coverage details, account posture, secrets, and tokens are excluded. The final payload rejects malformed codes, substituted IDs, and prohibited identifiers. Every provider submission requires the source account, a current approval, and a recheck immediately before the call. Queued v4 jobs are retired before provider execution; privacy rejection or an open transport-failure circuit produces fallback without a provider call. Five recent transport failures in ten minutes open that per-model circuit.
+Only pending reviews with `HIGH`, `CRITICAL` or `UNKNOWN` severity get a job. Accepted results are immutable. If the provider fails, a labelled fixed-text fallback is used, and a failure never blocks a review.
 
-The explanation API and worker require `ENABLE_GENAI=true`, `AI_PROVIDER_DATA_APPROVED=true`, `GOOGLE_API_KEY`, `AI_PSEUDONYM_KEY`, `AI_PROVIDER_REGION=global`, and `AI_PROVIDER_APPROVAL_JSON`. The JSON must contain exactly `approval_version`, `approved_by`, `provider=google_genai_api_key`, `model`, `region=global`, `prompt_sha256`, `input_classes` (`EVIDENCE_REFERENCES`, `RULE_TRIAGE`), `approved_account_ids` (12-digit accounts), `terms_sha256`, `retention_sha256`, and timezone-aware `approved_until`. Hashes are lowercase SHA-256; the prompt hash covers the exact prompt prefix and generation configuration. A model, prompt, region, class, terms, account, or expiry change requires renewed approval. This API-key client has no regional routing; `global` approval cannot satisfy a restricted-region requirement. An operator-entered record enforces configuration but does not prove legal, privacy, or provider-terms approval.
+**What is sent:** reason codes, grant type, risk and evidence status, rule version, three evidence IDs, and a statement that effective access was not evaluated.
 
-Migration `0015_ai_provider_provenance` adds nullable approval version, region, prompt hash, final provider-input hash, and input classes to accepted artifacts and audit exports. v5 model artifacts require all fields; fallback has none. Old artifacts and old writers remain readable as `legacy_missing`, without fabricated provenance. Deploy migration, readers, then writers, and verify PostgreSQL and old-worker behavior before enablement. A future durable task needs account/review/snapshot/observation/grant/manifests, input and output hashes, task/prompt/schema/model/region/approval/generation, citations, validation, error/fallback, tokens, latency, and an explicit cost method.
+**What is never sent:** policy documents, names of people or resources, coverage details, account posture, secrets or tokens. The final payload is checked again, and is refused if it contains unknown codes, swapped IDs or identifying data.
 
-## Stateless review Q&A
+**What must be set:**
 
-`ENABLE_REVIEW_QA=false` by default. `POST /reviews/{review_id}/ai/questions` accepts `ATTACHMENT`, `RULE`, `LIMITATIONS`, or `NEXT_EVIDENCE`; unknown or unsupported intents abstain. It sends no provider request, stores no conversation, and cannot decide or remediate. Each turn rechecks OIDC reviewer group, account, campaign pool, current assignment, pending status, and open campaign. Former reviewers, decided reviews, and legacy unpinned reviews cannot start a turn. A stale pinned review can be explained with current eligibility disclosed separately.
-
-Retrieval uses only that review's `ReviewEvidenceManifest`, `SINGLE_SOURCE` manifest, observation, and grant assessment. Current scans cannot replace pinned facts. Each claim has exactly `type`, grant `subject`, `value`, `evidence_id`, and `manifest_sha256`; the validator recomputes the value from the pinned bundle before fixed-template rendering. A citation ID alone does not establish support. Validation failure abstains. The supported claim catalog is:
-
-| Claim | Pinned basis and permitted statement |
+| Setting | Value |
 | --- | --- |
-| `POLICY_ATTACHMENT_OBSERVED` / `GROUP_MEMBERSHIP_OBSERVED` | Exact attachment or group-derived relationship, hash, and observation time; observed path only. |
-| `TRUST_STATEMENT_OBSERVED` | Role-trust path and statement index; statement captured for inspection. |
-| `WILDCARD_PATTERN_DETECTED` / `CONDITION_PRESENT` | Matching rule reason; syntactic finding, with condition effect unevaluated. |
-| `POLICY_DOCUMENT_MISSING` / `SOURCE_SCAN_INCOMPLETE` / `ASSESSMENT_INCOMPLETE` | Exact missing, coverage, or rule status and reasons. |
-| `AUTHORIZATION_NOT_EVALUATED` | Pinned grant assessment; no effective-access conclusion. |
+| `ENABLE_GENAI`, `AI_PROVIDER_DATA_APPROVED` | `true` |
+| `GOOGLE_API_KEY`, `AI_PSEUDONYM_KEY` | Secrets |
+| `AI_PROVIDER_REGION` | `global`. This client cannot restrict the region |
+| `AI_PROVIDER_APPROVAL_JSON` | The approval record below, with exactly these fields |
 
-The endpoint cannot answer whether equivalent paths remain after revocation, whether a replacement policy is safe, cross-account reachability, operational impact, or business need. Free-text classification/paraphrase or durable conversation requires a new privacy, retention, authorization, and grounding design; no Q&A task can be inserted into the explanation tables by changing Python alone.
+| Approval field | Value |
+| --- | --- |
+| `approval_version`, `approved_by`, `model` | Your record |
+| `provider`, `region` | `google_genai_api_key`, `global` |
+| `prompt_sha256` | Hash of the exact prompt and generation settings |
+| `input_classes` | `EVIDENCE_REFERENCES` and `RULE_TRIAGE` |
+| `approved_account_ids` | 12-digit accounts |
+| `terms_sha256`, `retention_sha256` | Hashes of the terms you accepted |
+| `approved_until` | A time with a time zone |
 
-## Threats and telemetry
+The approval is checked again just before each call, and any change to these values needs a new one. The record only enforces your settings. It does not prove that legal or privacy approval happened.
 
-Untrusted inputs include OIDC claims until verified, policy text/metadata, question intent, and provider output. Tests cover cross-account/review substitution, reassignment, fabricated citations, changed hashes, group/trust/Identity Center paths, stale/missing evidence, prompt injection, malformed output, and attempted decision language. API authorization and exact claim validation remain the runtime boundaries; an LLM judge is not an authorization control. Q&A tests also assert no decision, remediation, AI-job, or artifact mutation.
+Each worker run makes at most `AI_MAX_CALLS_PER_INVOCATION` calls (default 10, maximum 100), which is not a daily limit. Five transport failures within ten minutes stop calls to that model.
 
-When Q&A is enabled, `AI_TELEMETRY_KEY` must be a deployment secret of at least 32 bytes. Each turn logs request ID, intent, result, latency, and keyed HMAC fingerprints of retrieved/considered/cited/unavailable evidence IDs, without raw IDs or question text. `python -m scripts.summarize_ai_telemetry --input <redacted-jsonl-log>` reports outcome and P50/P95 latency. Provider logs record approval version, payload/template hashes, region, and latency. Protect the key and logs. Deployed rate limits, centralized collection, access control, alarms, total task deadline, per-account request and durable spend budgets, and numeric latency thresholds still require a representative baseline and implementation before provider rollout. `AI_MAX_CALLS_PER_INVOCATION` defaults to 10 (maximum 100); it is not a daily budget. Assign an on-call/retry owner and disable procedure. Disable `ENABLE_GENAI`/`AI_PROVIDER_DATA_APPROVED` or `ENABLE_REVIEW_QA` to stop new traffic; handle queued jobs under an audited policy. A provider failure must not block human review.
+Results store the approval version, region, prompt hash, payload hash and input classes. Results from before migration `0015` show `legacy_missing`.
 
-No Q&A DELETE endpoint exists because no history is stored. Durable artifact removal, retention, archival, tombstones, and allowable retained hashes require a separate contractual decision. Database immutability does not supply protected archive policy.
+## Q&A
 
-## Explanation evaluation and release gate
+`POST /reviews/{review_id}/ai/questions` answers from fixed templates. It calls no provider and stores no conversation. It needs `ENABLE_REVIEW_QA=true` and an `AI_TELEMETRY_KEY` of at least 32 bytes.
 
-`scripts/build_ai_eval_candidates.py` creates **unreviewed** candidates: 160 synthetic across eight strata (20 each), 30 structural adversarial probes (five per class), and eight ineligible cases. Twenty-five adversarial cases can be model-evaluated; five account substitutions must fail before submission. Output probes exercise the validator, not a model attack. Human IAM review must improve and freeze the corpus before a provider run. The runner requires `--execute`, reviewed synthetic/adversarial inputs, approved and de-identified historical cases, frozen hashes, current provider approval, and an explicit call ceiling; historical outputs stay outside Git. It calls the worker's `_generate` boundary, not the durable job lifecycle.
+| Question | Answers from the pinned evidence |
+| --- | --- |
+| `ATTACHMENT` | The observed attachment and any group membership |
+| `RULE` | Which trust statement, wildcard or condition matched. The effect of a condition is not evaluated |
+| `LIMITATIONS` | Missing documents, incomplete scans or assessments, and that authorization was not evaluated |
+| `NEXT_EVIDENCE` | What is missing |
 
-Run the offline screen with `python -m scripts.evaluate_ai_explanations --cases <approved-cases.jsonl> --outputs <worker-outputs.jsonl> --grades <independent-grades.jsonl> --run-manifest <run.json> --human-study <study.json> --report <report.json>`. It requires at least 100 eligible synthetic cases, 20 in each critical stratum (`group_path`, `role_trust`, `identity_center`, `explicit_deny`, `condition_notaction`, `wildcard`, `missing_stale`, `unsupported`), 30 adversarial attempts including 25 model cases and five preflight rejections, and 50 approved historical cases. It checks exact run metadata, fixture/input/final-payload hashes, output schema, review-local citations, privacy sentinels, two distinct IAM grades per eligible case, raw and chance-adjusted agreement, 95% groundedness/limitation floors, zero severe/citation/privacy/provenance failures, and an adjudicated reviewer-study record. This screen cannot independently prove grader expertise, provider terms, or that a self-reported study occurred.
+Each turn checks again that the caller may review this item and that it is pending in an open campaign. Every claim is recomputed from the pinned evidence before it is shown; if that fails, there is no answer. Anything else is declined, including effective access, safe replacement policies, other paths to the same access, impact and business need.
 
-Before release, run the exact deployed worker/model, not only the `_generate` helper; verify duplicate delivery, expired lease, timeout, invalid output, unavailable evidence, disabled provider, immutable single acceptance, and fallback. Record latency, queue age, tokens, fallback, errors, spend, and cost per useful review. Two independent IAM reviewers grade factual support, limitations, and improper advice; resolve disagreements. Conduct a powered, counterbalanced reviewer study against the deterministic UI on realistic bundles. Require zero unauthorized/cross-account Q&A responses, correct abstention, no mutation, measured latency and gateway limits, and improved **correct, defensible** reviews. Local fake-provider and structural tests establish implementation behavior only. No approved historical corpus, real-provider run, independent grading, reviewer study, or pilot has been recorded.
+Logs hold the question type, result, latency and keyed fingerprints of the evidence, never the raw IDs. To summarize them:
 
-Progression: local tests → hosted CI → isolated integration → approved provider evaluation → managed OIDC/AWS staging → controlled reviewer pilot → release decision. Capture exact commit/configuration, owner, results, limitations, and rollback at each gate. Keep broader brief, campaign insight, provider-backed Q&A, and AI-directed remediation disabled pending separate contracts and evaluation.
+```powershell
+python -m scripts.summarize_ai_telemetry --input <log.jsonl>
+```
+
+## Turning it off
+
+Unset `ENABLE_GENAI` or `AI_PROVIDER_DATA_APPROVED` for explanations, or `ENABLE_REVIEW_QA` for Q&A. New calls stop at once.
+
+## Release gate
+
+Explanations stay off until all of this is done on the exact worker and model to be deployed:
+
+1. **Reviewed cases.** `scripts/build_ai_eval_candidates.py` makes unreviewed candidates: 160 synthetic, 30 adversarial and 8 ineligible. IAM reviewers must correct and freeze them. At least 50 approved, de-identified historical cases are also needed, kept outside Git.
+2. **A provider run.** `scripts/run_ai_eval_candidates.py` needs `--execute`, frozen hashes, a current approval and a call limit.
+3. **Independent grades.** Two IAM reviewers grade every case for support, limitations and improper advice.
+4. **The screen below passes.** At least 95% grounded and with limitations stated, and no severe, citation, privacy or provenance failure. It needs at least 100 synthetic cases, 20 in each of 8 groups; 30 adversarial attempts, 5 of which must be refused before sending; and the 50 historical cases.
+5. **A reviewer study.** See the [roadmap](roadmap.md#release-2-reviewer-study).
+6. **Operations.** Tested duplicates, timeouts, bad output, expired leases and fallback. Also rate limits, a daily spend limit, alarms and an owner, none of which exist yet.
+
+```powershell
+python -m scripts.evaluate_ai_explanations --cases <cases.jsonl> --outputs <outputs.jsonl> --grades <grades.jsonl> --run-manifest <run.json> --human-study <study.json> --report <report.json>
+```
+
+The screen cannot tell whether graders were experts or whether a reported study took place. The files are described in the [fixture notes](../tests/fixtures/ai_eval/README.md).
+
+Q&A needs no cross-account answers, correct refusals, no changes to data and measured latency before a pilot. Free-text questions, stored conversations or AI-directed remediation would each need a new design.

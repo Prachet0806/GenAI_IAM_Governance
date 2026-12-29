@@ -1,42 +1,30 @@
-# Unified governance architecture (v5.2)
+# Unified governance
 
-Status: decisions D1–D15 approved by the owner on 2026-12-22, three with conditions (section 18). G0 closed the same day with the identity provider spike not run, so V1 ships with declared identity links only. UG1 is built behind `ENABLE_UNIFIED_GOVERNANCE`; the owner waived G1's buyer decision on 2026-12-22, so nothing here is evidence of demand, and G1 closed with the first CI run on `0dfae86`. UG2–UG6 are built behind the same flag, with their screens; only UG3's correlation headers are always sent. All of it is tested against Floci and fakes, not a real Identity Center. One gate item is open: a person tracing findings, in G4. Replaces v4 in full.
-Revision 5.1 (2026-12-22) applies an external review of v4; section 20 records each point and what changed.
-Revision 5.2 (2026-12-22) writes the approval conditions and the owner's notes on v5.1 into the contract; section 21 maps each to where it now lives.
-Checked against branch `upgrade` at `89530cf`, migration head `0025`.
+Built, and off unless `ENABLE_UNIFIED_GOVERNANCE=true`. [Section 15](#15-open-checks-and-measurements) lists what has not been checked. Code comments and applied migrations cite these section numbers, so do not renumber them.
 
 ## 1. Purpose
 
-Extend the platform so one reviewer can trace and certify the chain from a person, through an agent and its tools, to the AWS permissions behind them:
+It connects the two halves of the platform, so one reviewer can answer:
 
 1. Who is accountable for an agent?
 2. Which tools can it use, and which MCP servers provide them?
 3. Which AWS identities do those servers use, and what do those identities' policies grant?
-4. Which tools has the agent actually called?
-5. How current and trustworthy is each piece of evidence?
-6. Has an authorized, independent person certified the chain?
+4. How current and trustworthy is each piece of evidence?
+5. Has an authorized, independent person certified it?
 
-> Certify the complete chain of human accountability, agent delegation and infrastructure authority without making unsupported claims about effective access.
+It is a read model computed from existing records on each request. It does not decide authorization, replace the IAM or agent systems, or evaluate effective AWS access.
 
-The unified view is a read model. It does not replace the IAM or AI governance systems, decide authorization, or evaluate effective AWS access.
+## 2. Terms
 
-## 2. What changed from v4
+| Term | Meaning |
+|---|---|
+| Edge, or hop | One relationship, such as "this person owns this agent", with the exact row that supports it |
+| Path | A chain of edges from a person or agent to a policy statement |
+| Declared exposure | A path that rests on configuration somebody typed in. It shows what the agent could reach if that is true |
+| Standing authority | A path whose every hop is established by evidence or by a link that two people confirmed. Agents never have one today, because nothing verifies which AWS identity a server really uses |
+| PDP | The code in the MCP gateway that decides each tool call |
 
-| Area | v4 | v5 |
-|---|---|---|
-| Edges | Copied into `governance_edges` by projection runs | Computed on read from existing tables that are already immutable and versioned |
-| Subjects | Two new tables | Deterministic references, no tables |
-| Declared runtime identity | Attributes on the MCP server asset, through the configuration source | Separate table. The v4 route would stop agents working (section 7.2) |
-| Declared runtime identity | A declared hop could make a path standing authority | Its own edge type. Paths through it are *declared exposure*, never standing authority |
-| Identity Center groups | `SAME_PERSON` to a group | `MEMBER_OF` edge, with a new collection scope |
-| Federated links | Exact `iss` + `sub` | Exact match on a configured token claim |
-| Removed access | Undefined | Absent from the current publication means not current |
-| Findings | Stored, with lifecycle | Computed. Only acknowledgements are stored |
-| Handoff audit source | `agent_execution_handoffs` | `agent_executions`, because handoff rows are deleted on expiry |
-| Order of work | Identity links first | Agent exposure path (E1) first, then a buyer decision |
-| Migrations | `0026`–`0031` reserved | Next free number at merge |
-
-Section 17 lists where v5 also corrects the review of v4.
+Milestone names in code comments: UG1 agent paths, UG2 identity links and human paths, UG3 gateway configuration, UG4 findings, UG5 certification, UG6 screens and roles.
 
 ## 3. Invariants
 
@@ -46,11 +34,11 @@ Section 17 lists where v5 also corrects the review of v4.
 | I2 | Every edge carries claim type, provenance, interpretation and a derived status. |
 | I3 | Identities are never merged by inference. Every link has named evidence and can be revoked. |
 | I4 | Every edge names the exact source row it came from. |
-| I5 | Everything works with AI features disabled (FIN-38). |
+| I5 | Everything works with AI features disabled. |
 | I6 | Account scope and role checks run before any record, count, aggregate or export is produced. |
 | I7 | Relationships are not transitive. `CONFIGURED_TO_AUTHENTICATE_AS`, `HOSTED_AS`, `AUTHENTICATES_AS`, `ACTS_AS` and `DELEGATED` mean different things. |
-| I9 | Configuration is never standing authority. Only a path whose every hop is collected, federated, runtime, assessed or verified evidence can be called standing authority. |
 | I8 | `NOT_CURRENT` means the evidence does not support a current claim. It never means the access is absent, and the gateway may still allow the call. |
+| I9 | A server identity that somebody declared is never standing authority. The only declared hop allowed in standing authority is an identity link confirmed by two people (section 9.3). |
 
 Also:
 
@@ -65,7 +53,7 @@ Also:
 | `published_snapshots`, `grant_paths`, `grant_observations` | Immutable. A scan publishes only if it is complete for its declared scope; `source_publications` names the current one | A failed scan leaves the previous publication in place |
 | `collection_receipts` | Immutable digest of a scan's grant observations, stored apart from them | Covers grant rows only |
 | `grant_risk_assessments` | Immutable, versioned severity for one grant | A document-pattern triage, not an authorization result. `Deny` statements are not subtracted |
-| `ai_asset_observations`, `ai_assets`, `ai_asset_relationships` | Immutable, complete per source; the latest per source is current | No age limit exists today |
+| `ai_asset_observations`, `ai_assets`, `ai_asset_relationships` | Immutable, complete per source; the latest per source is current | Counts as stale after `AI_INVENTORY_MAX_AGE_HOURS` |
 | `agent_principals`, `agent_delegations`, `blueprint_versions` | Live authority, read by the PDP on every call | Can change at any moment |
 | `agent_policy_decisions`, `agent_tool_invocations`, `agent_executions` | Append-only | Prove calls through the gateway only |
 
@@ -107,12 +95,10 @@ The first matching row wins.
 | Reason | Applies to | Condition |
 |---|---|---|
 | `newer_attempt_unpublished` | IAM and Identity Center | `source_attempt_heads` points to a different run than the current publication |
-| `freshness_window_elapsed` | IAM and Identity Center | Older than `MAX_DISCOVERY_AGE_HOURS` (existing: default 24, maximum 168) |
-| `freshness_window_elapsed` | AI inventory | Older than `AI_INVENTORY_MAX_AGE_HOURS` (new: default 168, because discovery is run by hand today). It is the maximum age of the newest complete inventory, not a collection schedule |
+| `freshness_window_elapsed` | IAM and Identity Center | Older than `MAX_DISCOVERY_AGE_HOURS` (default 24, maximum 168) |
+| `freshness_window_elapsed` | AI inventory | Older than `AI_INVENTORY_MAX_AGE_HOURS` (default 168). This is a maximum age, not a collection schedule |
 
-The IAM rule must agree with `repo.eligible_published_snapshot`, so a snapshot cannot be current here and ineligible for a campaign. As with campaign eligibility today, paths read `STALE` while a new scan is running.
-
-There is no `projection_lag`, because nothing is projected.
+The IAM rule must agree with `repo.eligible_published_snapshot`, so a snapshot cannot be current here and ineligible for a campaign. Paths therefore read `STALE` while a new scan is running.
 
 ### 5.4 Removed access
 
@@ -150,7 +136,7 @@ A test compares this table with the PDP. For each fixture state, `DELEGATED` is 
 
 ### 6.1 Subject references
 
-A subject is a deterministic reference built from an immutable native ID. No subject table is needed.
+A subject is a reference built from an immutable native ID.
 
 | Type | Native ID |
 |---|---|
@@ -158,7 +144,6 @@ A subject is a deterministic reference built from an immutable native ID. No sub
 | `IAM_USER`, `IAM_ROLE` | Account and AWS unique ID (already stored as `principal_id`) |
 | `IDC_USER`, `IDC_GROUP` | Existing `stable_id(instance_arn, kind, principal_id)` |
 | `AGENT_PRINCIPAL` | `principal_id` |
-| `WORKLOAD_IDENTITY`, `SERVICE_CREDENTIAL` | Account and declared reference |
 
 ARNs, emails and names are display aliases taken from observations. A role recreated under the same ARN has a new unique ID, so it is a different subject.
 
@@ -166,50 +151,20 @@ ARNs, emails and names are display aliases taken from observations. A role recre
 
 An IAM user with no policies has no grant observation, so it cannot be resolved from pinned evidence. It reports `UNKNOWN / no_pinned_observation`.
 
-### 6.2 New collection scope
+### 6.2 Identity Center directory
 
-Group membership and `ExternalIds` are not collected today. Add a source scope, `identity-center-directory-v1`, separate from account assignments so a directory permission failure cannot block existing campaigns:
+The scope `identity-center-directory-v1` is separate from account assignments, so a directory permission failure cannot block campaigns. For each user or group assigned in the account it records the group's members and each user's `ExternalIds` and `UserStatus`. The rows are immutable and belong to one snapshot, and the receipt keeps a digest of them.
 
-- For each user or group assigned in the account, record group members (`ListGroupMemberships`) and each user's `ExternalIds` and `UserStatus`.
-- Publish through `publish_source`, with the directory rows written in the publication transaction to immutable, snapshot-keyed tables.
-- Record a digest of the directory rows in the receipt's coverage JSON, because the receipt digest covers grant observations only.
+### 6.3 Federated links (not built)
 
-### 6.3 Federated links
+Every link is declared today. A person creating their own link by matching a token claim to Identity Center's `ExternalIds` is deferred until a real Identity Center and provider can show which claim is immutable and unique. If it is built:
 
-`GOVERNANCE_FEDERATION_MAP` maps an `ExternalIds` issuer string to the name of the token claim that carries the same value, for example `{"<external issuer>": "sub"}`. If it is empty, federated linking is off.
-
-The person creates the link while signed in (`POST /governance/identity-links/self`). The server compares the configured claim from their validated token with the current directory publication. A link is created only on one exact match, storing the issuer, claim name, value and snapshot as evidence.
-
-This handles providers whose `sub` differs from their provisioning ID, because the server sees both values in one validated token. Email is never compared.
-
-The match is exact on both sides: the map's key must equal `ExternalIds[].Issuer`, and the claim value must equal `ExternalIds[].Id` (the API field is `Id`). Matching the issuer alone identifies a provider, not a person. The token's `iss` is not compared with `ExternalIds.Issuer`: they are usually different strings (an OIDC issuer URL versus the provisioning issuer), so the map records the pairing explicitly.
-
-| Case | Result |
-|---|---|
-| A user has several `ExternalIds` | Only entries whose issuer is in the map are used |
-| One value is found on two or more users | No link; existing links on that value become `DISPUTED / ambiguous_external_id` |
-| A user has two entries for one mapped issuer | No link for that user |
-| The value changes on the user | The old link is `INVALIDATED / source_withdrawn`; the person links again |
-| The directory publication is not current | Self-linking is refused until a complete scan publishes |
-
-Contract for the self-link request:
-
-| Rule | Detail |
-|---|---|
-| Trusted issuer | Only tokens already validated against `OIDC_ISSUER`, audience and JWKS by `common/auth.py`. A token from any other issuer never reaches the comparison |
-| Configured claim | Must be immutable and unique per person at the provider. Startup refuses `email`, `preferred_username`, `upn`, `name` and `unique_name`, because those can be reassigned. The spike in UG0 records which claim was chosen and why it qualifies |
-| Uniqueness | Enforced on the directory side: a value on two users, or two values for one mapped issuer on one user, never links (table above). Provider-side uniqueness cannot be checked here, so it is the configuration requirement above |
-| Self only | The linked person is always the token's `sub`. The request body carries no subject, claim or value |
-| Replay | The value comes only from the validated token of this request, which is refused after `exp`. Repeating the request while a link is active changes nothing. A link stores no token |
-| Identity store | The link records the `identity_store_id`, and holds only against publications of that store |
-| Account scope | A link is a fact about a person, not an account. Paths that use it still show only hops in accounts within the caller's scope (13) |
-| Claim changes | If the person's token later presents a different value for the mapped claim, their next governance request appends a `claim_mismatch` event and the link derives as `INVALIDATED / claim_changed`. They link again |
-
-If the external ID is missing from the current directory publication, the link derives as `INVALIDATED / source_withdrawn`. No job is needed, and a failed scan cannot withdraw a link because it never publishes. If the same external ID returns on the same Identity Center user, the link holds again unless someone revoked it.
+- An operator maps each `ExternalIds` issuer to one token claim. The token's `iss` is usually a different string, so it is not compared.
+- `email`, `preferred_username`, `upn`, `name` and `unique_name` are refused, because they can be reassigned.
+- Only an exact, unique match on a current directory publication links, and only for the signed-in person.
+- A changed claim, or a withdrawn external ID, ends the link.
 
 ### 6.4 Declared links
-
-IAM users have no external IDs, so their links are always declared.
 
 | Action | Who |
 |---|---|
@@ -223,9 +178,9 @@ Neither the proposer nor the confirmer may be the linked person. People are comp
 
 Tables: `governance_identity_links` (immutable terms) and `governance_identity_link_events` (append-only, per-link sequence). State is derived from the events.
 
-Rules settled while building UG2:
+Rules:
 
-- With federated linking deferred, Identity Center users are linked by declaration too. A declared link's state comes only from its events, so the withdrawal rule in 6.3 does not apply to it. A person who leaves the directory loses the hops after the link instead.
+- A link's state comes only from its events. A person who leaves the directory keeps the link but loses the hops after it.
 - The target must be an exact match in the account's current publication: an IAM user ARN, resolved to its unique ID, or an Identity Store user ID. Names and emails never match.
 - One user belongs to at most one person: a second person's link to it cannot be proposed or confirmed while the first stands.
 - A disputed proposal cannot be confirmed until the dispute is resolved. Resolving keeps the link; to reject it, revoke it. Revocation is final, and the person can be linked again with a new link.
@@ -235,9 +190,9 @@ Rules settled while building UG2:
 
 ## 7. Runtime identity
 
-### 7.1 Three relationships
+### 7.1 Relationships
 
-| Relationship | Meaning | V1 |
+| Relationship | Meaning | Today |
 |---|---|---|
 | `CONFIGURED_TO_AUTHENTICATE_AS` | Configuration says the server authenticates upstream as this identity | Emitted, `DECLARED` |
 | `CONFIGURED_HOSTED_AS` | Configuration says this identity runs the server | Reserved; the API refuses it, because nothing reads it |
@@ -245,11 +200,11 @@ Rules settled while building UG2:
 | `HOSTED_AS` | Trusted evidence shows the identity actually running the server | Reserved, `VERIFIED` only |
 | `ACTS_AS` | Trusted session evidence shows the identity used for one operation | Reserved |
 
-None implies another. A verified relationship does not supersede a declaration: they are different facts, and both stay visible. A disagreement between them is a finding.
+None implies another.
 
-### 7.2 Why declarations need their own table
+### 7.2 Why declarations have their own table
 
-v4 put declarations on the MCP server asset through the `CONFIG` inventory source. That would change live enforcement. An asset's attributes are part of its content hash, and `validated_inventory` rejects a Blueprint when any current sighting of a pinned asset has a different hash ([registry.py:68](../common/blueprints/registry.py)). A second sighting of a server with extra identity attributes would therefore make every Blueprint that uses it ineffective.
+Attributes of an MCP server in the inventory are part of its content hash, and every Blueprint pins that hash. Storing a declared identity there would make every Blueprint that uses the server stop working.
 
 ### 7.3 `governance_runtime_identity_claims`
 
@@ -282,7 +237,7 @@ Only `AGENT_ADMIN_GROUP` can declare, and not for a server that a Blueprint of a
 
 At API startup, record which credential and declared identity the gateway uses for each upstream.
 
-- New env `MCP_GATEWAY_UPSTREAM_IDENTITIES`, with the same nested shape as the token map: `{account_id: {https_url: identity}}`. A key that is not in the token map stops startup. A missing identity is allowed and reads as `UNKNOWN`.
+- `MCP_GATEWAY_UPSTREAM_IDENTITIES` has the same shape as the token map: `{account_id: {https_url: identity}}`. A key that is not in the token map stops startup. A missing identity is allowed and reads as `UNKNOWN`.
 - `credential_ref = HMAC-SHA256(GOVERNANCE_CREDENTIAL_REF_KEY, token)`. The raw token is never stored. Without the key the reference is null and the hop is `UNKNOWN`.
 - `credential_ref_key_id` comes from `GOVERNANCE_CREDENTIAL_REF_KEY_ID` and is stored with each reference. References are compared only within one key ID, so rotating the key does not look like a shared credential or hide one. To rotate, deploy the new key and ID together; the next startup records every upstream again under the new ID.
 - A shared-credential finding across accounts is shown only to a caller who may see every account involved.
@@ -292,16 +247,16 @@ At API startup, record which credential and declared identity the gateway uses f
 
 Failure to write an event is logged and never blocks startup or a gateway call.
 
-Rules settled while building UG3:
+Rules:
 
 - Settings are checked before startup completes; the write then runs in the background, once per start. If it fails, the change is recorded at the next start.
 - With the flag on, startup also stops if the reference key is under 32 bytes or has no ID, if an identity equals a token, or if an upstream URL carries a secret. The gateway already refuses to call such a URL.
 - Outside staging and production a missing deployment ID reads as `local`.
 - The hop is `UNKNOWN / identity_not_declared` or `UNKNOWN / credential_ref_not_recorded` when either half is missing.
 - Removing an upstream is recorded only by a later start with the same deployment ID. A retired deployment ID keeps its last recorded state.
-- UG3 has no endpoint. The hop and the shared-credential groups are read by the UG4 findings.
+- These records have no endpoint of their own. Findings read them.
 
-`UPSTREAM_IDENTITY` is the gateway's credential toward the MCP server. It is not the server's identity toward AWS and is not a hop in E1 or T1. Its provenance is `DECLARED`, because an operator sets it.
+`UPSTREAM_IDENTITY` is the gateway's credential toward the MCP server. It is not the server's identity toward AWS and is never part of an agent path. Its provenance is `DECLARED`, because an operator sets it.
 
 ### 7.5 Correlation headers
 
@@ -312,14 +267,10 @@ X-Governance-Execution: <execution_id>
 X-Governance-Decision: <evidence_sha256>
 ```
 
-- `forward()` receives the decision record; `mcp.http_rpc` gains `extra_headers`.
-- `http_rpc` refuses `Authorization`, `Host`, `Content-Type`, `Accept`, `Mcp-Session-Id` and `MCP-Protocol-Version` in `extra_headers`.
-- The caller-supplied `request_id` is never sent.
-- The upstream learns the execution ID. That grants nothing, because `owns_execution` also checks the credential.
-
-Together the two values identify exactly one invocation. The decision hash covers `request_id`, which is `<execution_id>:<JSON-RPC id>`, the primary key of `agent_policy_decisions`; a repeated id is refused as a replay, and `agent_tool_invocations` holds at most one row per `request_id`. Two identical calls in one execution therefore have different ids, decisions and hashes. The caller's JSON-RPC id is only trusted because the gateway scopes it to an execution it issued.
-
-The headers are part of the gateway, so they are sent whether or not `ENABLE_UNIFIED_GOVERNANCE` is on. Nothing reads these headers in V1. They let upstream logs be matched later, when `ACTS_AS` is built.
+- They are sent whether or not unified governance is on. An agent cannot set or change them.
+- Together they identify exactly one call: the decision hash covers the request ID, and a repeated request ID is refused.
+- Nothing in this platform reads them back. They let you match an upstream log line to a stored decision.
+- The upstream learns the execution ID, which grants nothing without the credential.
 
 ## 8. Edge catalogue
 
@@ -334,14 +285,13 @@ The headers are part of the gateway, so they are sent whether or not `ENABLE_UNI
 | `IAM_GRANT` | IAM user or role → policy version | `GRANT` | `COLLECTED` | `grant_observations`, direct, group and role grants |
 | `ROLE_TRUST` | Trusted principal → IAM role | `GRANT` | `ASSESSED` | Trust document of the target role |
 | `STATEMENT_MATCH` | Policy version or account assignment → statement | `RELATIONSHIP` | `ASSESSED` | `grant_risk_assessments` |
-| `SAME_PERSON` | Human → IAM or Identity Center user | `IDENTITY_LINK` | `FEDERATED` / `DECLARED` | `governance_identity_links` |
+| `SAME_PERSON` | Human → IAM or Identity Center user | `IDENTITY_LINK` | `DECLARED` | `governance_identity_links` |
 | `MEMBER_OF` | Identity Center user → group | `RELATIONSHIP` | `COLLECTED` | Directory publication |
 | `IDC_ASSIGNMENT` | Identity Center user or group → account assignment (account + permission set) | `GRANT` | `COLLECTED` | `grant_observations` |
 | `UPSTREAM_IDENTITY` | Gateway configuration → service identity | `RELATIONSHIP` | `DECLARED` | `gateway_upstream_config_events` |
-| `INVOKED` | Agent principal → tool | `EXERCISE` | `TELEMETRY` | `agent_tool_invocations` |
 | `ACTS_AS` | Execution → identity | `EXERCISE` | `TELEMETRY` | Reserved |
 
-`LISTED_OWNER`, `REPRESENTS`, `USES_TOOL`, `USES_MODEL` and `CONNECTS_TO` keep their v4 meanings (`RELATIONSHIP`, `COLLECTED`). v4's `ACCESSES` is named `REFERENCES_RESOURCE` here, because inventory shows that a tool names a resource, not that it touched it; the inventory's own relation stays `ACCESSES`. These edges get an adapter only when a path, finding or screen needs one.
+What an agent actually called is not an edge. It is a separate list (section 9.5).
 
 Node references:
 
@@ -388,7 +338,7 @@ The caller's `Allow` covers the role if its `Resource` names the role or matches
 
 ### 9.1 Templates
 
-**E1: agent declared exposure**, 6 hops. Built in V1.
+**E1: agent declared exposure**, 6 hops.
 
 ```
 HUMAN ─ACCOUNTABLE_OWNER→ AGENT_PRINCIPAL ─DELEGATED→ TOOL ←PROVIDES_TOOL─ MCP_SERVER
@@ -397,7 +347,7 @@ HUMAN ─ACCOUNTABLE_OWNER→ AGENT_PRINCIPAL ─DELEGATED→ TOOL ←PROVIDES_T
 
 **E1+trust** (`E1_TRUST` in the API), 7 hops: one `ROLE_TRUST` hop after the runtime identity hop. Only roles in accounts the caller may see are considered.
 
-**T1: agent standing authority.** The same chain with `AUTHENTICATES_AS` (verified) in place of the configured hop, and T1+trust likewise. Deferred until a trusted source of runtime identity exists; V1 never returns T1.
+**T1: agent standing authority** (not built). The same chain with a verified `AUTHENTICATES_AS` in place of the configured hop. It needs a trusted source of runtime identity.
 
 **T2: human standing authority**
 
@@ -433,9 +383,9 @@ An E1 path whose server is declared `NON_AWS` ends there with `terminal: NON_AWS
 | Kind | Templates | A `CURRENT` result means |
 |---|---|---|
 | `DECLARED_EXPOSURE` | E1, E1+trust | If the configuration is true, this agent can reach this grant through tools it holds now. It does not show the server really uses the identity |
-| `STANDING_AUTHORITY` | T1, T1+trust (deferred), T2 | Every hop is established by evidence |
+| `STANDING_AUTHORITY` | T2 | Every hop is established by evidence, or by a confirmed identity link |
 
-A path containing a `DECLARED` hop is never `STANDING_AUTHORITY` (I9). Screens, findings, certification items and exports always show the kind, in words.
+A path through a declared server identity is never `STANDING_AUTHORITY` (I9). Screens, findings and certification items always show the kind, in words.
 
 Every agent path response states the standing-authority result explicitly, so its absence is never an empty list:
 
@@ -443,7 +393,7 @@ Every agent path response states the standing-authority result explicitly, so it
 "standing_authority": {"status": "NOT_AVAILABLE", "reason": "NO_VERIFIED_RUNTIME_IDENTITY_SOURCE"}
 ```
 
-`NOT_AVAILABLE` means V1 cannot evaluate it, not that the agent has none. The interface shows the same state beside the E1 result.
+`NOT_AVAILABLE` means it cannot be evaluated, not that the agent has none. The screens show it beside the path.
 
 T2 counts as standing authority with a declared `SAME_PERSON` link because that link has two-person confirmation and its provenance is shown on the hop. A runtime identity declaration has one author and nothing that can check it.
 
@@ -452,7 +402,7 @@ T2 counts as standing authority with a declared `SAME_PERSON` link because that 
 One path or finding request reads its sources at one point:
 
 - The request time is taken once and used for every freshness and expiry check.
-- On Postgres, the whole evaluation runs in one `REPEATABLE READ READ ONLY` transaction, so every table is read from the same snapshot even if a scan publishes or a delegation is revoked meanwhile. The default `READ COMMITTED` would let each query see a different moment.
+- On Postgres, the whole evaluation runs in one `REPEATABLE READ READ ONLY` transaction, so every table is read from the same snapshot even if a scan publishes or a delegation is revoked meanwhile.
 - On SQLite, used for development and CI only, the evaluation runs inside one `BEGIN` transaction; its shared lock keeps writers out until the read ends, under the existing 15-second busy timeout.
 - Each result reports the snapshot and observation IDs it used, so two reads can be compared.
 
@@ -462,7 +412,7 @@ The boundary does not cover the gateway: a decision the PDP makes during the rea
 
 ### 9.5 Exercise history
 
-A separate query. It returns decisions and invocations with timestamps, execution and request IDs, and the result of `verify_decision`. It never supports a claim of current authority.
+What the agent actually called: decisions and results with their times, IDs and a check of each evidence hash, from `GET /agents/{id}/activity`. It never supports a claim of current authority.
 
 ### 9.6 Visibility
 
@@ -485,19 +435,16 @@ Findings are computed on read by pure functions over adapters and paths.
 |---|---|
 | IAM | High-risk grant; possible trust path; stale or invalidated evidence; incomplete coverage |
 | AI | Unattested or disputed tool; Blueprint pin mismatch; delegation expiring or invalid; owner changed |
-| Cross-domain | Server with a high-severity declared identity; no declared runtime identity; access that an approved certification did not include; upstream credential shared between servers; owner has no identity link; owner's identity link revoked or withdrawn while delegations are live; `OWNER_IDENTITY_DISABLED`; configured and verified runtime identities disagree (once verified evidence exists) |
+| Cross-domain | Server with a high-severity declared identity; no declared runtime identity; access that an approved certification did not include; upstream credential shared between servers; owner has no identity link; owner's identity link revoked or withdrawn while delegations are live; `OWNER_IDENTITY_DISABLED` |
 
-`OWNER_IDENTITY_DISABLED` (v4's `OWNER_INACTIVE`) means the owner's linked Identity Center user has `UserStatus = DISABLED` in the current, complete directory publication while delegations are live. It says the Identity Center account is disabled, nothing more. Its title and text must not say the owner is inactive, has left, or is no longer accountable, and no certification, finding or summary may infer any of those from it. A missing status, a stale publication or an owner without a link gives no finding and is reported as unknown. The reviewer directory's `active` field is not used, because it answers only for eligible reviewers.
+`OWNER_IDENTITY_DISABLED` means the owner's linked Identity Center user has `UserStatus = DISABLED` in the current, complete directory publication while delegations are live. It says the Identity Center account is disabled, nothing more. Its title and text must not say the owner is inactive, has left, or is no longer accountable, and no certification, finding or summary may infer any of those from it. A missing status, a stale publication or an owner without a link gives no finding and is reported as unknown. The reviewer directory's `active` field is not used, because it answers only for eligible reviewers.
 
-Every producer is evaluated on read against the request time, from current publications and live domain state. So a delegation passing its expiry, a freshness window elapsing or a Blueprint becoming ineffective appears or clears on the next read, with no write and no rebuild. Tool attestations have no expiry in the code, so none is modelled.
+Every producer is evaluated on read against the request time, from current publications and live domain state. So an expired delegation or stale scan appears or clears on the next read. Tool attestations do not expire.
 
-`governance_finding_acknowledgements` is append-only: finding key, evidence hash, actor, note, time. An acknowledgement stops applying when the evidence hash changes. V1 has no suppression and no first-seen date, since both need a scheduled job.
+`governance_finding_acknowledgements` is append-only: finding key, evidence hash, actor, note, time. An acknowledgement stops applying when the evidence hash changes. Findings cannot be suppressed and have no first-seen date.
 
-These findings replace the `agent_drift_findings` table planned as M8 in the AI roadmap. Only one is built.
+Rules:
 
-Rules settled while building UG4:
-
-- One listed finding is not built: "configured and verified identities disagree" needs verified evidence, which has no source.
 - `ACCESS_NOT_CERTIFIED` compares an agent's paths with its latest approvals. An approved owner stands for the whole agent; otherwise only the approved delegations are compared. It reports new tools, servers, identities and policy content, once per agent. Ended access, older evidence and a renewed delegation with the same access are not reported, nor is an approval from before migration `0033`, which kept no path.
 - Incomplete coverage is reported in two ways: a publication marked incomplete, and each grant whose risk could not be assessed. A source that has never published appears in `GET /governance/freshness`, not as a finding.
 - A tool is reported as unattested only if it is low or medium risk. Riskier tools always need per-call approval, so no attestation is expected.
@@ -508,7 +455,7 @@ Rules settled while building UG4:
 - An acknowledgement must name the evidence hash the person reviewed. If the evidence has changed since, it is refused with 409.
 - Rows with no timestamp of their own, such as a delegation, are reported as of the request time.
 - AI discovery does not record failed attempts, so freshness shows no latest attempt for AI sources.
-- Findings apply the PDP's own per-agent rules to rows read for the whole account at once, so the number of queries does not grow with agents or owners. It grows by four per MCP server. On the D13 data set (200 agents, 50 servers, 10,000 grants) the whole list, one finding or an acknowledgement takes about 1.1 s, measured 2026-12-23 over 3 requests, down from about 6 s when each agent was read on its own. When all 200 agents have an approval to compare, it takes about 1.9 s (2026-12-28). No target is set.
+- Findings apply the PDP's own per-agent rules to rows read for the whole account at once, so the number of queries does not grow with agents or owners. It grows by four per MCP server. See [section 15](#15-open-checks-and-measurements) for timings.
 
 ## 11. Activity timeline
 
@@ -516,7 +463,7 @@ A read-time union that keeps each source's own event ID, order and timestamp. It
 
 | Integrity | Sources |
 |---|---|
-| `APPEND_ONLY` | `review_decision_events`, `review_workflow_events`, `campaign_reviewer_events`, `remediation_approval_events`, `remediation_action_events`, `remediation_reconciliation_events`, `remediation_approval_declines`, `blueprint_events`, `agent_principal_events`, `agent_delegation_events`, `agent_executions`, `agent_policy_decisions`, `agent_tool_invocations`, `ai_tool_attestations`, `evidence_invalidations`, and the new event tables |
+| `APPEND_ONLY` | `review_decision_events`, `review_workflow_events`, `campaign_reviewer_events`, `remediation_approval_events`, `remediation_action_events`, `remediation_reconciliation_events`, `remediation_approval_declines`, `blueprint_events`, `agent_principal_events`, `agent_delegation_events`, `agent_executions`, `agent_policy_decisions`, `agent_tool_invocations`, `ai_tool_attestations`, `evidence_invalidations`, and the governance event tables |
 | `LOG` | `audit_logs` |
 
 - `APPEND_ONLY` means database triggers block updates and deletes. A database owner can still bypass them.
@@ -526,17 +473,17 @@ A read-time union that keeps each source's own event ID, order and timestamp. It
 
 ## 12. Certification
 
-`access_reviews` and its workflow do not change.
+Agent certification has its own records. `access_reviews` keeps its own workflow.
 
 ### 12.1 Records
 
 - `agent_certification_items`: type (`AGENT_OWNERSHIP` or `AGENT_DELEGATION`), target, batch, due date, and the path's `path_sha256` and kind when created. Never changed.
-- `agent_certification_events`: append-only. A decision keeps the whole access path the reviewer saw, about 0.6 MB for a typical agent of the D13 data set and at most 200 paths. Assignments and the decision share one numbered order per item, so a reassignment and a decision cannot both win.
+- `agent_certification_events`: append-only. A decision keeps the whole access path the reviewer saw, about 0.6 MB for a typical agent at the scale in section 15, and at most 200 paths. Assignments and the decision share one numbered order per item, so a reassignment and a decision cannot both win.
 - A read-only union with `access_reviews`, done in a query rather than a database view, serves the queue.
 
 Campaign admins create batches and assign reviewers. They cannot decide.
 
-`require_verified_reviewer_assignment` checks `REVIEWER_GROUP` only. It gains a group parameter so agent reviewers are checked against `AGENT_REVIEWER_GROUP`.
+The reviewer directory checks agent reviewers against `AGENT_REVIEWER_GROUP`.
 
 ### 12.2 Decisions
 
@@ -548,7 +495,7 @@ Campaign admins create batches and assign reviewers. They cannot decide.
 
 The decision and its effect commit in one transaction. If the delegation was already revoked, that is recorded as the outcome.
 
-This gives an assigned reviewer a power they do not otherwise have: today only the owner or an agent admin can revoke, and only an agent admin can suspend. It is limited as follows:
+Otherwise only the owner or an agent admin can revoke, and only an agent admin can suspend. The project owner accepted this extra reviewer power on 2026-12-24, with these limits:
 
 - It exists only inside the decision endpoint, for an item assigned to the caller. It is not a role and grants nothing elsewhere.
 - Rejecting a delegation revokes the one `delegation_id` stored on the item. Rejecting ownership suspends the one principal stored on the item.
@@ -578,7 +525,7 @@ If nobody assigned is eligible, the item shows `NO_ELIGIBLE_REVIEWER` to the cam
 
 A separation-of-duties bypass works only when `APP_ENV=development`. Any other value, or none, refuses to start with it enabled. Each bypassed decision stores `sod_bypassed = true`, which exports always show.
 
-Rules settled while building UG5:
+### 12.6 Batches, queue and export
 
 - A batch covers the whole account: every owned agent that is not decommissioned and every live delegation, except those with an open item. It holds at most 200 items. Targets that never had an item come first, then those that waited longest, so repeated batches reach all of them. `more_to_certify` says that some are left, and `next_last_certified_at` when the first of those last had an item.
 - The item's path hash covers the owner, every path in the item's own account, and whether the list was cut off. A reviewer with a wider account scope sees more paths, so they are asked to acknowledge the difference.
@@ -590,11 +537,10 @@ Rules settled while building UG5:
 - Agent items go into the evidence bundle of an account export, not a campaign export, and the CSV and JSON keep their format. No access path is exported; an auditor reads what the reviewer saw on the item, without paths through accounts outside the auditor's scope. If agent items cannot be read the export fails, rather than leave them out.
 - `path_changed` on an open item means the hash differs from the item's. On a decided one it means there is access now that the decision did not cover.
 - An activity response groups events by source and pages one source at a time. `audit_logs` has no account column, so only rows about a campaign or review appear, without message or details.
-- On the D13 data set, measured once on 2026-12-25: a decision takes about 0.2 s, a 200-row queue 0.2 s, activity 0.1 s and a full 200-item batch about 2.6 s. No target is set.
 
 ## 13. Authorization
 
-Two new groups: `GOVERNANCE_ANALYST_GROUP` and `AGENT_REVIEWER_GROUP`, added to `auth.identity_summary`. An unset group matches nobody, as with existing groups.
+This feature adds two groups: `GOVERNANCE_ANALYST_GROUP` and `AGENT_REVIEWER_GROUP`. An unset group matches nobody.
 
 | Role | Unified governance access |
 |---|---|
@@ -607,7 +553,7 @@ Two new groups: `GOVERNANCE_ANALYST_GROUP` and `AGENT_REVIEWER_GROUP`, added to 
 | Blueprint author or approver | No change: AI domain only |
 | Remediation approver or operator | No change |
 | Agent owner | The two-field summary below, for their own agents |
-| Any signed-in person | Create their own federated link. See or dispute links to themselves, and withdraw one nobody confirmed |
+| Any signed-in person | See or dispute links to themselves, and withdraw one nobody confirmed |
 
 Rules that apply to every role:
 
@@ -635,331 +581,70 @@ Rules for the severity:
 
 This deliberately reveals that an assessed grant exists. Each read is written to the audit log.
 
-Rules settled while building UG6:
+More rules:
 
 - **An identity outside the owner's accounts looks undeclared.** Naming the reason would tell the owner that something exists there.
 - **Analysts can read agents** while the feature is on, so they can choose one to trace. They cannot change one.
 - **People act on links to themselves whatever their account scope**, because the link is about them.
 - **A signed-in person without a role lands on their own identity links** instead of access denied, while the feature is on.
-- **Agent admins declare server identities on their own screen**, added on 2026-12-25. It lists what is declared and never says whether the ARN resolved. A declaration that points outside the admin's accounts is shown as existing, without its target, so nobody replaces it by accident.
-- **Browser tests use the real API on demo data** (`tests/governance_demo.py`), not mocked replies. Only token validation, AWS and the MCP server are stand-ins.
+- **Agent admins declare server identities on their own screen.** It lists what is declared and never says whether the ARN resolved. A declaration that points outside the admin's accounts is shown as existing, without its target, so nobody replaces it by accident.
 
 ## 14. API and interface
 
-| Method and path | Milestone |
-|---|---|
-| `POST /governance/runtime-identities`, `GET …` | UG1, UG6 |
-| `GET /governance/paths?template=&subject=` | UG1 |
-| `GET /governance/identity-links`, `POST …`, `POST …/self`, `POST …/{id}/{confirm,revoke,dispute,resolve}` | UG2 |
-| `GET /governance/findings`, `GET …/{key}`, `POST …/{key}/acknowledge` | UG4 |
-| `GET /governance/freshness` | UG4 |
-| `GET /governance/activity` | UG5 |
-| `GET /governance/certifications`, `GET …/{id}`, `POST …/batches`, `POST …/{id}/{assign,decision}` | UG5 |
-| `GET /agents/{id}/runtime-summary` (owner summary) | UG6 |
+[API and roles](frontend-api-contract.md#unified-governance) lists the routes. The screens are Access paths, Risk center, Identity explorer, Server identities, Certification and Evidence freshness; activity is part of the Audit workspace.
 
-Routes live in a new `api/governance.py` router, not in the 2,363-line `api/review_service.py`.
-
-Screens, in order: Access Path Explorer, Certification Workspace, Risk Center, Identity Explorer, Freshness. The activity union extends the existing Audit workspace. The Resource Explorer is cut from V1.
-
-Screens must show declared exposure, standing authority and exercise history separately, label every path with its kind, and state for `NOT_CURRENT` that access may still exist.
+Screens show declared exposure, standing authority and past calls separately, label every path with its kind, and say for `NOT_CURRENT` that access may still exist.
 
 ### 14.1 Operations
 
 | Area | Rule |
 |---|---|
-| Rollout | `ENABLE_UNIFIED_GOVERNANCE`, default off. When off: every governance route returns the same 404 as an unknown path, before authentication; the startup recorder does nothing; the frontend hides the new screens; the new groups grant nothing; and there are no background jobs, because V1 has none. Routes stay in the OpenAPI schema so generated types do not depend on the flag |
+| Rollout | `ENABLE_UNIFIED_GOVERNANCE`, default off. When off: every governance route returns the same 404 as an unknown path, before authentication; the startup recorder does nothing; the screens are hidden; and the two groups grant nothing. Routes stay in the OpenAPI schema so generated types do not depend on the flag |
 | Failure | A governance read that fails returns 503 for that request. Nothing is served from an older result, because nothing is stored |
-| Projection, recovery, backfill | None: no projection exists. New tables start empty and are filled by new writes |
-| Limits | Template depth is fixed. Proposed caps: 500 candidates per hop, 200 paths per response. When a cap is hit, each returned path is still complete, but the response sets `truncated: true` and `complete: false`, findings from it carry completeness `PARTIAL`, and the owner summary treats it as incomplete (13.1) |
-| Indexes | Add `grant_observations(snapshot_id, principal_arn)` for ARN resolution. Each adapter's query plan is checked on Postgres in the UG1 benchmark |
-| Caching | None in V1. Adding one later needs invalidation on publication, inventory observation, link event and declaration |
+| Limits | Path length is fixed. At most 500 candidates per hop, 200 paths per response. When a cap is hit, each returned path is still complete, but the response sets `truncated: true` and `complete: false`, findings from it carry completeness `PARTIAL`, and the owner summary treats it as incomplete (13.1) |
+| Caching | None. Adding one needs invalidation on publication, inventory observation, link event and declaration |
 | Observability | Log each path query's template, duration, hop counts and truncation, never the path itself |
-| Enforcement | Unaffected when governance fails (X3) |
-| Consistency | Section 9.4 |
+| Enforcement | The gateway, IAM review and remediation keep working when governance code fails; a test proves it. The agent packages may not import `common/governance` |
 
-## 15. Implementation plan
+## 15. Open checks and measurements
 
-Milestones are named UG0–UG6 because the AI roadmap already uses M1–M9. A milestone starts only when the previous gate has passed.
+Everything is tested on SQLite, PostgreSQL and Floci, and in CI. These checks are still open:
 
-### Checks at every gate
+- **Identity Center.** Directory collection has never run against a real instance. Floci returns neither `ExternalIds` nor `UserStatus`, so tests use fake replies for them. Real permissions and paging are untested.
+- **Findings by hand.** Tests trace one finding of each of the 17 types to its source rows. A person has not. `python -m tests.governance_demo` has one of each in account 222222222222.
+- **Accessibility.** Checked with Axe only, not with a screen reader.
+- **Demand.** Nobody has been asked whether declared exposure is useful without verified identity. The project owner waived that check on 2026-12-22 because this is a project, not a product for sale. The waiver is not evidence of demand.
 
-| # | Check |
-|---|---|
-| X1 | Full test suite passes on SQLite |
-| X2 | New test files are added to the `postgres-integration` job, which runs a fixed list, and pass there |
-| X3 | An import test proves `common/agent_runtime`, `common/agent_identity`, `common/blueprints` and `common/ai_assets` never import `common/governance`. The gateway tests also pass with every governance function patched to raise |
-| X4 | Tests run with `ENABLE_GENAI=false` |
-| X5 | OpenAPI and generated types are regenerated, and changes are listed in the PR |
-| X6 | Fixture tokens and keys appear in no new table and no log line |
-| X7 | Migration tests pass: fresh install, rerun, upgrade from the previous head, drift detection, and concurrent migration on Postgres |
-| X8 | Two-account test for each endpoint: the other account's caller gets no rows, counts or aggregates |
+**Known limits**
 
-### UG0: baseline and freeze
+- Approvals from before migration `0033` have no stored path.
+- Someone could declare a server's identity and later become the owner of an agent that uses it. No finding flags that.
 
-1. Add `.gitattributes`. Renormalize the 14 files stored with CRLF in a commit that changes nothing else. Two of them are the `0001` migration files. Their checksums should not change, because `load_sql` reads in text mode, but the gate confirms it.
-2. Add the import-boundary test (X3).
-3. Identity provider spike: for two or three real users, record the `ExternalIds` values and which token claim matches them. Also check that `UserStatus` is populated.
-4. Point the README and both roadmaps to this document. Mark AI roadmap M8 as replaced by section 10.
+**Measured times.** The data set has 200 agents with 20 tools each, 50 servers and 10,000 grants, on a 16-thread AMD laptop with PostgreSQL 17 in Docker and one client at a time.
 
-**Gate G0**
-- [x] No file is stored with CRLF, and the renormalizing commit is empty when line endings are ignored, except for the new `.gitattributes`.
-- [x] An existing database migrated before the change still starts without a drift error. Checked on SQLite with a database created by the code from before the change.
-- [x] Frontend `openapi.json` is byte-identical.
-- [x] The owner approves section 18. Approved 2026-12-22, with conditions on D5, D8 and D13.
-- [x] The spike result is recorded, including the chosen claim and why it is immutable and unique. If no claim matches, V1 ships with declared links only.
-
-**Spike result: not run.** No Identity Center environment was available, so no claim was chosen and none was shown to be immutable and unique. The owner's decision on 2026-12-22: V1 ships with declared links only, and federated linking (6.3) is deferred until a design partner can supply real `ExternalIds` and token claims. Floci is the stand-in until then. It cannot replace the spike: for a user created there, `DescribeUser` returned neither `ExternalIds` nor `UserStatus`.
-
-### UG1: agent exposure path (E1)
-
-1. Migration: `governance_runtime_identity_claims`.
-2. `common/governance/`: claim contract, adapters for the E1 edges, E1 path query.
-3. Declaration endpoint and path endpoint behind `ENABLE_UNIFIED_GOVERNANCE`, with both new groups added to `auth.py`. In UG1, paths are readable by analysts and auditors only.
-4. Migration: the `grant_observations(snapshot_id, principal_arn)` index.
-5. A benchmark at a stated scale. Proposed: 200 agents, 20 tools each, 50 servers, 10,000 grants.
-
-Tests
-- Every row in 5.2, 5.3, 5.5, 7.3, 8.2 and 9.2.
-- Freshness changes with the clock alone, without a write.
-- A grant removed by a new complete scan leaves the path. A failed scan makes the path `STALE`, not empty.
-- The IAM status rule agrees with `eligible_published_snapshot` for every fixture.
-- `DELEGATED` agrees with the PDP for every fixture.
-- A role's trust policy never appears as its `IAM_GRANT`.
-- Declaring an identity changes no asset hash, and the affected Blueprint stays effective.
-- Two concurrent declarations leave one active row (Postgres).
-- `CONNECTS_TO` alone yields no path. A capped query reports `truncated`.
-- No result through a configured identity is ever labelled `STANDING_AUTHORITY`.
-- With the flag off, every governance route returns the same response as an unknown path, unauthenticated or not, and the gateway tests pass unchanged.
-- Every agent path response carries `standing_authority: NOT_AVAILABLE / NO_VERIFIED_RUNTIME_IDENTITY_SOURCE`.
-- A delegation revoked or a scan published between the queries of one evaluation does not appear in it (Postgres, with a pause injected between queries).
-- A capped response sets `truncated` and `complete: false`.
-
-**Gate G1**
-- [x] X1–X8 and the tests above pass. Run locally on 2026-12-22 on SQLite and Postgres 17, and in CI on `0dfae86`.
-- [x] **D13 benchmark.** The targets are provisional until this measures them. It measures the server-side time of `GET /governance/paths?template=E1&subject=` for one agent, from request to response, over 1,000 requests after 50 warm-up requests, with no cache (V1 has none), on the CI Postgres version, on a stated machine. The dataset: 200 agents with 20 delegated tools each, across 50 servers, every server declared to a role, 10,000 grant observations, one Identity Center directory of 500 users, and a stated share of paths that hit a cap. The 300 ms p95 becomes an acceptance criterion only after the owner reviews the measurement; if it fails, optimize the slowest adapter first, and copying edges into a table needs a new decision.
-
-  Measured 2026-12-22 with `python -m benchmarks.governance_paths`. The owner was shown the result the same day and kept the 300 ms limit provisional, so it is not yet an acceptance criterion: **p50 147 ms, p95 187 ms, p99 203 ms**, maximum 223 ms. Machine: 16-thread AMD laptop, Windows 11, Python 3.12.10, Postgres 17.12 in Docker. 10% of requests hit the 200-path cap, the mean was 110 paths, and the largest response was 1.2 MB. One evaluation runs 35 statements, and none reads a table of over 1,000 rows in full. Limits of the measurement: one client at a time; requests run in-process, so network transfer and OIDC signature checks are not included; the directory is 500 users with Identity Center assignments, because the directory tables arrive in UG2; and 8,275 of the grants are copies held by roles no server uses.
-- [x] By hand, one demo path is followed from the API response to every source row. Each of the six hops led to exactly one row.
-- [x] **Buyer decision: waived by the owner on 2026-12-22.** This is not a "go": no buyer was asked and no demand was shown. The owner is building this as a project, not a product for sale, and chose to continue. If that changes, run the check below before claiming demand. The question: *does declared identity exposure give enough governance value to justify adoption before verified runtime identity is available?* Use the protocol in [product validation](product-validation.md), with the minimum effect and stop conditions written down before the first session. The demo is E1: the full chain, each hop's provenance, interpretation and status, and the explicit `NOT_AVAILABLE` standing-authority state beside it. Record for each partner whether they correctly say what the path does and does not prove, and whether they would act on it (certify, revoke, or ask for a verified source). A partner who reads declared exposure as proven access counts against go. Record go or no-go. On no-go, stop here.
-
-The buyer decision comes here because the agent chain is the differentiator, and nothing after it is needed to test demand. Partners must see that V1 shows declared exposure, not verified authority; whether that is valuable is part of the question. The IAM roadmap treats Release 3 and later as separate investments, so a "go" here is also the authorization for UG2 onward. The owner's waiver gives the same authorization without the evidence.
-
-### UG2: identity links and human path (T2)
-
-1. Collection scope `identity-center-directory-v1` and its snapshot-keyed tables.
-2. Migrations for identity links and events.
-3. Link endpoints for propose, confirm, revoke, dispute and resolve. `self` is deferred with federated linking (G0).
-4. Adapters `SAME_PERSON`, `MEMBER_OF`, `IDC_ASSIGNMENT`; T2 queries.
-5. `ROLE_TRUST` adapter and E1+trust.
-
-Tests
-- Emails never link. *Deferred with federated linking:* matching emails with different external IDs, the wrong claim, and a matching issuer alone never link.
-- *Deferred with federated linking:* every row of both tables in 6.3: a value on two users, two entries for one issuer, a refused mutable claim, a body carrying a subject, a repeated request, and a changed claim.
-- Confirming your own proposal is refused, as is proposing or confirming a link to yourself.
-- `OWNER_IDENTITY_DISABLED` source data distinguishes `ENABLED`, `DISABLED` and missing.
-- A failed directory scan withdraws nothing. A complete one without the membership removes the access. *Deferred with federated linking:* a complete one without the external ID withdraws the link.
-- A directory failure does not affect campaign eligibility for existing scopes.
-- Each T2 form resolves. Without directory evidence, a group assignment shows `UNKNOWN`.
-- Every row of 8.3.
-
-**Gate G2**
-- [x] X1–X8 and the tests above pass, except those marked deferred. Run locally on 2026-12-22 on SQLite, Postgres 17 and Floci 2.5.0, and in CI on `0dfae86`. `E1` was re-timed over 200 requests after the change: p95 210 ms, with the same 35 statements. `E1_TRUST` and `T2` have not been timed.
-- [x] Directory collection has run against a real Identity Center instance, or the gap is recorded as unverified. **Unverified:** no real instance was available, so real `UserStatus`, `ExternalIds`, permissions and paging are untested. Floci 2.5.0 answers the user, group, membership, permission set and assignment calls, but returned neither `ExternalIds` nor `UserStatus`, so tests that need those fields use fake responses.
-
-### UG3: gateway configuration and headers
-
-1. Migration: `gateway_upstream_config_events`.
-2. Startup recorder, identity map validation, credential references.
-3. `extra_headers` in `http_rpc` and the two correlation headers.
-4. `UPSTREAM_IDENTITY` adapter.
-
-Tests
-- Restarting unchanged writes nothing. A → B → A writes three events. Four workers starting at once write one event (Postgres).
-- A recorder failure does not stop startup or a gateway call.
-- A missing key gives a null reference. A rotated key reports no shared credential across key IDs.
-- The upstream receives both headers, and the decision hash matches the stored decision through `verify_decision`.
-- Two identical calls in one execution produce different decisions, hashes and invocation rows. Repeating a JSON-RPC id is refused as a replay and forwards nothing.
-- Agent-supplied `X-Governance-*` headers change nothing. Reserved names in `extra_headers` raise.
-- A child execution keeps its own ID and its verified parent.
-
-The fake `http_rpc` in `tests/test_agent_runtime.py` must accept `extra_headers`. No existing assertion should change.
-
-**Gate G3**
-- [x] X1–X8 and the tests above pass. Run locally on 2026-12-22 on SQLite, Postgres 17 and Floci 2.5.0; CI passed on `d77d80f`.
-- [x] PDP and gateway decisions are unchanged: every existing assertion in `tests/test_agent_runtime.py` passes as written.
-
-### UG4: findings and freshness
-
-1. Finding producers and endpoints.
-2. Migration: `governance_finding_acknowledgements`.
-3. Freshness endpoint: per source, last complete collection, current publication, latest attempt, window, status and reason.
-
-Tests
-- The same data gives the same findings and keys on SQLite and Postgres.
-- A new scan with unchanged content keeps the finding key and its acknowledgement. Changed content ends the acknowledgement.
-- Every evidence pin resolves to a row.
-- Filtering by one severity scale never returns another.
-- Moving the clock past a delegation's expiry or a freshness window changes findings with no write.
-- Findings built from withheld paths are not returned or counted.
-
-**Gate G4**
-- [x] X1–X8 and the tests above pass. Run locally on 2026-12-23 on SQLite, Postgres 17 and Floci 2.5.0; CI passed on `d77d80f`.
-- [ ] A person traces one finding of each type to its source rows. Tests do this for all 17 types, in Python and in the browser; a person has not. `python -m tests.governance_demo` has one of each in account 222222222222.
-
-### UG5: certification and activity
-
-1. Migration: certification items and events.
-2. Batch, assignment and decision endpoints; group parameter on reviewer verification.
-3. Separation of duties, acknowledgements, bypass rule.
-4. Activity union and certification exports.
-
-Tests
-- The `access_reviews` schema is unchanged, and the campaign and remediation tests pass as written.
-- Each excluded role in 12.3 is refused separately.
-- A changed path blocks the decision until acknowledged.
-- End to end: rejecting a delegation makes the gateway refuse the agent's next call.
-- If the domain call fails, no decision is recorded.
-- A reviewer cannot revoke anything outside their assigned item.
-- Rejecting ownership leaves the agent's delegations and every other agent unchanged, and reactivation restores the agent.
-- A reviewer who is also an agent admin or campaign admin is still refused by each exclusion in 12.3.
-- Startup refuses the bypass for `staging`, `production` and an unset `APP_ENV`.
-- Each activity row matches its source row and integrity class.
-
-**Gate G5**
-- [x] X1–X8 and the tests above pass. Run locally on 2026-12-23 on SQLite, Postgres 17 and Floci 2.5.0; CI passed on `d77d80f`.
-- [x] The owner explicitly accepts the reviewer power described in 12.2. Accepted on 2026-12-24.
-
-### UG6: interface and role completion
-
-1. Agent owner summary.
-2. A role × endpoint table that generates the authorization tests, so an endpoint without a row fails CI.
-3. The five screens, the Audit workspace extension, and entries in the frontend proxy's route allowlist.
-
-Tests
-- The full role × endpoint table, including withheld paths and exports.
-- The owner summary returns exactly two fields, and never a low severity while evidence is incomplete.
-- No text for `OWNER_IDENTITY_DISABLED` says inactive, left or not accountable.
-- One browser test per new screen. Existing browser tests pass.
-
-**Gate G6: V1 complete**
-- [x] X1–X8 and the tests above pass. Run locally on 2026-12-24 on SQLite, Postgres 17 and Floci 2.5.0; CI passed on `7eb3efe`.
-- [x] E1, E1+trust and all three T2 forms are traced in the browser on demo data. Playwright does this in `frontend/e2e/governance.spec.ts`.
-- [x] Each row of section 16 has a named test.
-- [x] The accessibility checks used for existing screens pass on the new ones. Axe only; nobody has tried them with a screen reader.
-
-### Migrations
-
-Take the next free number at merge. `scripts/migrate.py` refuses gaps in the sequence, so reserving numbers for later phases would stop earlier or parallel work from migrating. Applied migrations are never edited. Each new table gets immutability triggers on SQLite and Postgres, and account-scoped tables carry `account_id`.
-
-### Effort
-
-v4's line counts are dropped. v5 removes the subject, edge, projection-run and finding tables and the projection jobs, but adds a directory collector. Re-estimate UG2–UG6 from what UG1 actually took.
-
-## 16. Definition of done
-
-A reviewer can trace E1 and T2 as in section 9, and the system keeps these apart. The v4 goal of tracing agent *standing authority* (T1) needs verified runtime identity, which is deferred:
-
-| Distinction | Shown by | Test |
+| Request | Time | Date |
 |---|---|---|
-| Federated and declared identity links | `provenance`; V1 has declared links only | `test_each_human_form_resolves_to_a_statement` |
-| Ownership and inherited permission | Agent and human paths are never joined | `test_complete_path_is_declared_exposure_and_names_every_source_row` |
-| Registered, delegated and invoked tools | Separate edge types and queries | `governance.spec.ts`: "analyst traces what an agent could reach" |
-| Declared exposure and standing authority | `path_kind`, and separate edge types for configured and verified identity | `test_complete_path_is_declared_exposure_and_names_every_source_row` |
-| Policy grant and effective access | Statement interpretation and `limitations` | `test_deny_is_a_limitation_and_downgrades_nothing` |
-| Possible and definite | `interpretation` | `test_statement_interpretation` |
-| Exercised and standing authority | Separate queries | `governance.spec.ts`: "analyst traces what an agent could reach" |
-| Current, stale, historical, invalidated and disputed | `claim_status` with a reason | `test_status_precedence_and_reasons` |
-| Unsupported by evidence and absent | I8, and the notice on every path response | `governance.spec.ts`: "analyst traces what a person holds" |
-| Undeclared and not using AWS | `not_declared` and `NON_AWS` | `test_not_declared_and_non_aws_are_different` |
+| Agent path (`E1`), 1,000 requests | p50 147 ms, p95 187 ms, p99 203 ms | 2026-12-22 |
+| Agent path after identity links were added, 200 requests | p95 210 ms | 2026-12-22 |
+| Findings list | About 1.1 s | 2026-12-23 |
+| Findings list when all 200 agents have an approval | About 1.9 s | 2026-12-28 |
+| One decision; a 200-row queue | About 0.2 s each | 2026-12-25 |
+| Activity | About 0.1 s | 2026-12-25 |
+| A batch of 200 items | About 2.6 s | 2026-12-25 |
 
-It also shows that enforcement, IAM review and remediation work with governance code failing (`test_gateway_and_iam_reviews_work_the_same_when_every_governance_function_raises`) and AI disabled (X4).
+The path target is 300 ms p95 and is provisional. Nothing else has a target. `E1_TRUST` and `T2` have not been timed. Network transfer and token checks are not included. Repeat the path measurement with `python -m benchmarks.governance_paths`.
 
-## 17. Corrections to the v4 review
+## 16. Settled choices
 
-`unified-governance-plan-review.md` led to v5, but checking its fixes against the code showed some were wrong. v5 is correct where they differ.
+Reopening one of these needs a new decision by the project owner.
 
-| Review item | Problem | v5 |
-|---|---|---|
-| B4: `STALE/source_incomplete` | IAM scans never publish incomplete data. `evidence_status` describes one grant's policy document, not a scan | 5.3, 5.4 |
-| B6: a pending transfer is `UNKNOWN` | The current owner stays accountable until the new one accepts | 5.5 |
-| B2: map to `oid` | The app stores only `sub`, so it had no way to compare another claim | 6.3 |
-| B7: auditors can dispute | Auditors are read-only | 6.4 |
-| B3: Identity Center path is 3 hops | 4 through a group, once statements are included | 9.1 |
-| S2: role trust always needs `sts:AssumeRole` | Not when a same-account trust policy names the principal directly | 8.3 |
-| S4: `UNIQUE(deployment_id, fingerprint)` | Would miss a change back to an earlier configuration | 7.4 |
-| S7: evidence pins in the finding fingerprint | Every scan would create new findings and drop acknowledgements | 10 |
-| S6: `OWNER_INACTIVE` has no source | Identity Center's `DescribeUser` returns `UserStatus` | 6.2, 10 |
-| X3: make governance unimportable | The API itself imports it, so the test could not run | 15 |
-| Minor M4: new IAM freshness settings | `MAX_DISCOVERY_AGE_HOURS` already exists | 5.3 |
-| Buyer decision after T2 | T1 alone is enough to test demand | G1 |
+- Edges, paths and findings are computed on read. Only declarations, links, acknowledgements and certifications are stored.
+- An agent path is declared exposure and never standing authority.
+- `NOT_CURRENT` never means that access is absent.
+- Declared identities stay out of the asset inventory, and only agent admins declare them.
+- Identity links follow a two-person rule.
+- An assigned agent reviewer can revoke that delegation or suspend that agent.
+- The owner summary shows `UNKNOWN` rather than a severity that may be too low.
+- The feature is off by default, and the separation-of-duties bypass works only in development.
 
-## 18. Decisions approved at G0
-
-Approved by the owner on 2026-12-22: 13 as written, D5 and D8 with conditions, D13 as provisional targets. None was rejected. The core choices (computed on read, declared exposure only in V1, separate identity-link governance, native certification records, default-off rollout) are not to be reopened without a new decision.
-
-| ID | Decision |
-|---|---|
-| D1 | Compute edges, subjects and findings on read. Copying them into tables needs a new decision |
-| D2 | Configured runtime identity is its own edge type; paths through it are `DECLARED_EXPOSURE`, never standing authority; V1 has no agent standing-authority path |
-| D3 | `NOT_CURRENT` never means access is absent (I8) |
-| D4 | Keep runtime identity declarations out of the asset inventory; agent admins only |
-| D5 | Federated links are created by the signed-in person, by exact match on a configured claim. *Condition: the contract in 6.3; verified at G2* |
-| D6 | Governance analysts manage declared links under a two-person rule |
-| D7 | Add the `identity-center-directory-v1` collection scope |
-| D8 | An assigned agent reviewer can revoke that delegation or suspend that agent. *Condition: the limits in 12.2; verified at G5* |
-| D9 | The owner summary shows `UNKNOWN` instead of a possibly understated severity |
-| D10 | Label no timeline source `HASH_VERIFIABLE` |
-| D11 | Separation-of-duties bypass in development only |
-| D12 | UG order, with the buyer decision at G1 (waived 2026-12-22) |
-| D13 | Provisional targets: 300 ms p95, the benchmark scale, a 168-hour AI inventory window, and the fan-out caps. *Condition: measured as defined at G1 before they become acceptance criteria* |
-| D14 | `ACCOUNTABLE_OWNER` and `STATEMENT_MATCH` are `RELATIONSHIP`; v4's `ACCESSES` is `REFERENCES_RESOURCE` |
-| D15 | Governance ships behind `ENABLE_UNIFIED_GOVERNANCE`, default off |
-
-## 19. Deferred
-
-- Verified runtime identity (`AUTHENTICATES_AS`, `HOSTED_AS`), agent standing authority (T1) and `ACTS_AS`, until trusted infrastructure or session evidence exists.
-- Effective AWS authorization, until the missing policy layers are evaluated.
-- AI-generated cross-domain explanations, until the Release 2 evaluation gates pass.
-- Finding suppression, first-seen dates and scheduled evaluation.
-- Resource Explorer.
-- Links between permission sets and the `AWSReservedSSO` roles they create.
-
-## 20. Response to the external review of v4
-
-The review was written against v4. Each point is listed with what v5.1 does.
-
-| Point | Outcome | Where |
-|---|---|---|
-| 1. A declared identity could become standing authority | Adopted. Configured identity is a separate edge type and path kind; V1 returns declared exposure only. This goes further than v5's `assurance` flag, which still let a declared path read as `CURRENT` standing authority | 7.1, 9.3, I9, D2 |
-| 1. The owner summary reused the T1 result | Adopted. `declared_identity_exposure` is computed from E1 | 13.1 |
-| 2A. `ACCOUNTABLE_OWNER` is not authorization | Adopted | 8, D14 |
-| 2B. `STATEMENT_MATCH` is not a grant | Adopted. Only `Allow` statements are hops, as before; `Deny` stays a limitation | 8, 8.2 |
-| 2C. `ACCESSES` overstates inventory | Adopted in the graph only; the inventory relation is not renamed | 8 |
-| 3. Correlation may not identify one invocation | Already true in the code: the decision hash covers the unique `request_id`. Explained, and tests added | 7.5, UG3 |
-| 4. Match `iss` with `ExternalIds.Issuer` | Not adopted. They are usually different strings, so v5's explicit issuer-to-claim map stays. Its ambiguity rules are adopted | 6.3 |
-| 5. Findings lack a freshness lifecycle | Already covered: findings are computed on read, so time-driven changes need no write. Evaluation model stated, and a clock test added | 10, UG4 |
-| 6. No authority for owner inactivity | Partly adopted. The source is Identity Center `UserStatus`, renamed `OWNER_IDENTITY_DISABLED` because it shows a disabled account, not ended employment | 10 |
-| 7A. Several groups at once | Adopted | 12.3, 13 |
-| 7B. Where account scope comes from | Already exists: the OIDC account-scope claim. Stated | 13 |
-| 7C. Owner matched by identity bridge | Owners are matched by `sub`, as today. Stated | 13 |
-| 7D. Owner severity rules | Adopted, including the owner's account scope | 13.1 |
-| 8. `IDC_ASSIGNMENT`, statement nodes, `relationship_key` | Adopted | 7.3, 8 |
-| 9. Projection failure, recovery, backfill, concurrency | Not applicable: v5 projects nothing, so there is no old result to serve | 14.1 |
-| 9. Rollout, limits, indexes, caching, observability, availability | Adopted | 14.1, D15 |
-| P2. HMAC key versioning and scope | Adopted | 7.4 |
-| "Make v4.1, keep the v4 phases and tables" | Not adopted. v5 already replaces v4's tables with reads of existing sources; the review's points fit v5 without restoring them | 2 |
-
-## 21. Approval conditions and owner notes on v5.1
-
-| Note | Where it now lives |
-|---|---|
-| D5: issuer, claim uniqueness, identity store binding, replay, claim change, self only | 6.3 contract table |
-| D6: a proposer cannot confirm through other groups | 6.4 |
-| D8: assignment-scoped, one delegation or principal, no cascade, exclusions over groups, native events | 12.2, UG5 tests |
-| D13: what 300 ms measures, dataset, truncation | G1, 14.1. The 168-hour window is a maximum age, not a collection interval (5.3) |
-| D15: disabled mode adds no route, screen, job or permission | 14.1 rollout row, UG1 test |
-| E1 is the G1 demo, showing provenance and uncertainty | G1 buyer decision |
-| Absent standing authority is an explicit state | 9.3 |
-| `OWNER_IDENTITY_DISABLED` stays narrow | 10, UG6 test |
-| Read-time computation still needs a consistency boundary | 9.4 |
-| The buyer question, stated so it can be answered | G1 |
+Not built: verified server identities and agent standing authority, effective AWS authorization, federated links, AI-written explanations of findings, scheduled evaluation, and links between permission sets and the `AWSReservedSSO` roles they create.

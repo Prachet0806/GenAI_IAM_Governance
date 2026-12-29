@@ -1,40 +1,125 @@
-# Frontend and API contract
+# API and roles
 
-The Next.js frontend calls **unversioned** FastAPI routes through a same-origin BFF. `frontend/openapi.json` and `frontend/src/lib/api/schema.d.ts` are generated from the current API. `/api/v1`, cursor pagination, generic idempotency keys, and metadata `If-Match` are proposals, not routes used by this app. The API is authoritative for role, resource, account scope, and decision eligibility; hidden UI controls are navigation only.
+The Next.js frontend calls these FastAPI routes through its own server, which keeps the access token out of the browser. The full schema is `frontend/openapi.json`. The API decides every permission; hidden buttons are only navigation.
 
-## Current route and workspace map
+## Rules for every route
 
-| Workspace | Current endpoints and behavior | Access |
-| --- | --- | --- |
-| Reviewer | `GET /reviews/queue`, `/reviews/summary`, `/reviews/{id}`, `/reviews/{id}/history`; `POST /reviews/{id}/decision`. Detail includes pinned path/policy/assessment, uncertainty, current eligibility, `principal_access_status=not_evaluated`, AI artifact/provenance, and API-computed `can_decide`. Queue uses bounded `limit`/`offset`, filters and sort. | OIDC reviewer group, account scope, campaign reviewer pool; explicit assignment narrows a review to its assignee. OPEN campaign, pending review, no open exception, and evidence that was not invalidated for a decision; a newer scan does not block it. `REVOKED` needs a comment. Reviewers with a confirmed identity link to the reviewed user, or to a member of the reviewed group, get `403` (`can_decide_reason` is `OWN_ACCESS`); duplicate/racing decisions conflict. |
-| Campaign administrator | `GET /campaigns`, `/campaigns/{id}` plus progress/reviews/reviewers/events; `GET /snapshots`, `/snapshots/{id}/readiness`, `/discovery-attempts`, `/sources/{account}/coverage`, `/snapshots/{id}/compare/{other}`; `POST /campaigns`, reviewer pool, single and bulk assignment (`/campaigns/{id}/assignments`), state, owner, deadline, exception resolution, and snapshot invalidation. State `CANCELLED` is final and allowed only when the campaign's snapshot was invalidated, else `409`; campaign detail returns `evidence_invalidated`. Comparison is same-account/scope observed paths, with windows and hashes. | Admin group and account scope. Creation rechecks current published evidence/risk; assignment in shared environments checks the reviewer directory: `503` when it is unconfigured or unavailable, `403` when the reviewer is not eligible. Admin evidence read does not grant decision permission. |
-| Remediation approver | `GET /approvals`, `/approvals/{review_id}`, `/reviews/{id}/remediation`; `POST /approvals/{review_id}/decision` (approve/decline with reason). Older `/reviews/{id}/remediation-approval` is an approval-only compatibility route. | Approver group, account scope, independent `sub` from reviewer. Approval does not prove AWS mutation. |
-| Auditor | `GET /audit/events`, `/audit/reviews/{id}`; `/exports` list/create/detail/verify/download (CSV, JSON, evidence bundle, manifest; at most 25,000 reviews, else `413`). Historical pins and current eligibility are labelled separately. A review carries `source_manifest_sha256`; the full source manifest is in the evidence bundle. | Auditor or scoped campaign admin; authorize **before** counts, aggregates, artifact access, or download. |
-| Operator | `GET /operations/health`, `/integrations`, `/jobs`, `/audit`; `POST /reviews/{id}/remediation/reconciliation`. Integrations reports current provider-approval status separately from its flag. | Operator group; resource-bound records remain account-scoped. Recorded jobs do not establish worker heartbeat or integration connectivity. Reconciliation is read-only, scoped, and needs a reason. |
-| AI | `POST /reviews/{id}/ai/explanation`, `GET /ai/jobs/{id}`, `POST /ai/jobs/{id}/retry`, `POST /reviews/{id}/ai/questions`. Q&A accepts four bounded intents and returns validated pinned claims or abstention. | Explanation needs current provider approval and assigned review; retry needs admin authority. Q&A is default-off and reauthorizes current reviewer/account/assignment on every turn. See [AI governance](ai-governance.md). |
-| AI Blueprints | `GET /ai-assets?account_id=` (current inventory: latest observation of each source; each discovered tool carries `telemetry_fingerprint`, the value AI Telemetry Intelligence expects in `tool_hashes`, which is not `contract_sha256` or `content_sha256`); `GET /blueprints`, `/blueprints/{id}` (versions, history, current effectiveness), `/blueprints/{id}/versions/{n}` (content plus current inventory problems), `/blueprints/{id}/compare/{a}/{b}`; `POST /blueprints`, `/blueprints/{id}/versions`, `/blueprints/{id}/versions/{n}/content` (draft only), `/blueprints/{id}/versions/{n}/{submit,approve,reject,deprecate,revoke}`; `POST /ai-assets/{id}/attestations` (records a tool's `READ`/`WRITE` capability with evidence; `override_reason` is required when it differs from the classification or `disputed` is true). | Readers: `BLUEPRINT_AUTHOR_GROUP`, `BLUEPRINT_APPROVER_GROUP` or `AUDITOR_GROUP`, always account-scoped. Create/edit/submit: author group. Approve/reject/deprecate/revoke and tool attestations: approver group; reject/deprecate/revoke need a reason. Anyone who created, edited or submitted a version cannot approve it, nor can whoever attested a classification override it relies on (`409`). Content errors are `422`, lifecycle conflicts `409`. See [AI identity and runtime governance roadmap](ai-governance-platform-roadmap.md). |
-| AI agents | `GET /agents` (`?account_id=`), `/agents/{principal_id}` (history, current effectiveness); `POST /agents`, `/agents/{principal_id}/owner`, `/agents/{principal_id}/accept-ownership`, `/agents/{principal_id}/{suspend,reactivate,decommission}`. | Always account-scoped. Readers (`AGENT_ADMIN_GROUP`, Blueprint groups, `AUDITOR_GROUP`) see every principal in scope; anyone else sees only agents they own or are proposed to own. Register, propose owner, suspend, reactivate, decommission: agent admin group, with a reason except for registration. Accept: only the proposed owner, and not whoever proposed them (`409`). Registration and ownership need the owner to be a `USER` owner of the agent in the current inventory (`409`). |
-| Agent delegation and runtime | `GET /agents/{id}/delegations`, `/delegable`, `/approvals`, `/activity`; `POST /agents/{id}/delegations`, `/delegations/{did}/{revoke,credentials}`, `/credentials/{jti}/revoke`, `/approvals/{aid}/{approve,deny}`. Agents (not the browser) call `POST /agent-gateway/mcp/{server}` with a delegation credential (body at most 1 MiB with `Content-Length`, else `413`/`411`; `initialize` and `tools/list` answer `403` once the delegation, principal or Blueprint stops being effective); approvals expire 24 hours after the request and then list as `EXPIRED`; it is not in the BFF allowlist, and the shipped compose file does not publish the API, so expose it to agents through a reverse proxy. | Same visibility as AI agents. Grant, issue credentials and decide approvals: the agent's current owner only (`409`/`403`). Revoke delegations or credentials: owner or agent admin, delegation revocation needs a reason; denying an approval needs a reason. Credentials are returned once with `Cache-Control: no-store`; `503` when `AGENT_CREDENTIAL_SIGNING_KEY` is unset. |
-| Unified governance | `POST /governance/runtime-identities` records which IAM role or user (`IAM_ROLE`, `IAM_USER`) or non-AWS credential (`NON_AWS`) an MCP server is configured to use, and replaces the earlier declaration; it never says whether the ARN resolved. `GET /governance/paths?template=E1&subject={principal_id}` returns each declared-exposure path from the accountable owner to a policy statement, with the status, reason and source row of every hop, and always `standing_authority: NOT_AVAILABLE`. `template=E1_TRUST` adds one step into a role that trusts the configured identity. `template=T2&subject={person's sub}` returns what a person holds through their confirmed IAM and Identity Center users. `GET /governance/identity-links`, `POST /governance/identity-links` (person, account, and an IAM user ARN or Identity Store user ID) and `POST …/{id}/{confirm,revoke,dispute,resolve}`, each with a reason, manage those links. `GET /governance/findings?account_id=` lists what needs attention, 50 per page (`limit`, `offset`, `next_offset`), filtered by `producer`, `type`, or `severity_scale` with `severity`; `unknown` lists checks that could not be answered and `complete: false` means a cap was reached. `GET /governance/findings/{key}?account_id=` returns one. `POST …/{key}/acknowledge` (account, `evidence_sha256`, note) records that a person has seen it; it hides nothing and stops applying when the evidence changes. `GET /governance/freshness?account_id=` shows how current each source is. `POST /governance/certifications/batches` (account, name, reviewer, `due_at`) creates one item per owned agent and live delegation; `POST …/{id}/assign` changes the reviewer. `GET /governance/certifications` lists IAM reviews and agent items together; `GET …/{id}` returns one agent item, with `current_path`, `path_changed`, `evidence_gaps` and `you_are_excluded_as` for its reviewer, and `decided_path`, what the reviewer saw, once decided. `POST …/{id}/decision` approves or rejects: a rejection revokes that delegation or suspends that agent at once. `GET /governance/activity?account_id=` returns the newest events of each source; page with `source` and `offset`. `GET /agents/{id}/runtime-summary` tells the agent's owner two things per MCP server: its declared identity and the highest IAM severity through it. | Off unless `ENABLE_UNIFIED_GOVERNANCE` is true; then `404` as for an unknown route. Declare: agent admin group, except for a server used by an agent the caller owns (`409`). Paths: `GOVERNANCE_ANALYST_GROUP` or `AUDITOR_GROUP`; a path with any hop outside the caller's accounts is withheld, an unknown or out-of-scope agent is `404`, and unavailable evidence is `503`. A person with nothing visible gets an `UNKNOWN` step whose reason ends in `_in_scope`, never a hint about another account. Links: a governance analyst proposes and a different one confirms, neither being the linked person; whoever raised a dispute cannot resolve it (`409`). Auditors read links. Any signed-in person sees and disputes links to themselves, and revokes one until it is confirmed (`409` after). Findings and freshness: analyst or auditor for that account, `403` otherwise; only an analyst acknowledges, and a stale evidence hash is `409`. Certification: a campaign admin creates and assigns, and never sees a path; only the assigned `AGENT_REVIEWER_GROUP` member decides, and anyone else gets `404`. A conflict of interest, a changed path without its current hash in `acknowledged_path_sha256`, a missing `acknowledge_declared_identity`, or an approval without `acknowledge_evidence_gaps` while `evidence_gaps` is true is `409`. Activity: auditor only; its sources have no common order. Never sort or compare two severity scales together. Owner summary: the current owner only, `404` for anyone else; each read is audited, and incomplete evidence is `UNKNOWN`, never a low severity. `GET /me` returns `unified_governance`, which shows or hides the screens. `GET /governance/runtime-identities?account_id=` lists each MCP server with its current declaration for agent admins; one that points outside their accounts is `withheld: true` without its target. |
+- **Sign-in.** The API checks the token's signature, issuer, audience, expiry and `sub`. People are identified by `sub`, never by email or name.
+- **Account scope** comes from the `OIDC_ACCOUNT_SCOPE_CLAIM` in the token. A missing or malformed scope gives no access. Scope is applied before counts, totals and exports.
+- **Roles add up**, but each change checks its own role again. An unset group matches nobody.
+- **Times are UTC**, including those without an offset.
+- **Lists** use `limit` and `offset`. There is no `/api/v1`, cursor paging or `Idempotency-Key`.
+- **Status codes:** `401` not signed in, `403` wrong role or account, `404` unknown or hidden, `409` conflicts with the current state, `422` invalid content, `503` a dependency or key is missing.
 
-The frontend routes users after sign-in by available role (reviewer, campaign admin, approver, auditor, operator, Blueprint author/approver, agent admin, governance analyst, agent reviewer). Users without a role see access denied, or their own identity links when unified governance is on. Its BFF keeps bearer tokens in the server-side Auth.js session, enforces route/method allowlists and write-origin checks, and forwards to `IAM_API_BASE_URL`. The API checks the OIDC signature, issuer, audience, expiry, `sub`, group, account scope, and object binding. Missing/empty/malformed scope grants no account access; an explicit trusted wildcard grants global scope under configured policy. Email/display name are presentation data, never assignment keys.
+## AWS access reviews
 
-| Action | Reviewer | Campaign admin | Approver | Auditor | Operator |
-| --- | --- | --- | --- | --- | --- |
-| Read/decide assigned pending review | Read/decide | Scoped read; decide only with separate reviewer eligibility | Approval-item read | Authorized read only | No full evidence by default |
-| Create/manage campaign and assignments | No | Yes | No | No | No |
-| Approve direct-path remediation | No | No | Yes, not own review | No | No |
-| Audit/export | No by default | Campaign scope | Approval scope | Authorized scope | Redacted operations only |
-| Health/integrations/reconciliation | No | No | No | No | Yes |
+| Role (group setting) | Can |
+| --- | --- |
+| Reviewer (`REVIEWER_GROUP`) | Read and decide reviews in campaigns they are assigned to; open an exception; ask for AI help |
+| Campaign admin (`CAMPAIGN_ADMIN_GROUP`) | Create and manage campaigns, assign reviewers, resolve exceptions, invalidate snapshots, read evidence and audit records, export |
+| Remediation approver (`REMEDIATION_APPROVER_GROUP`) | Approve or decline remediation, but not of their own decision |
+| Auditor (`AUDITOR_GROUP`) | Read history and audit records, export. No changes |
+| Operator (`REMEDIATION_OPERATOR_GROUP`) | See health, integrations and recorded jobs; start a read-only reconciliation |
 
-Multiple roles are additive, but every mutation checks the role and resource anew. Reviewer-pool membership and individual assignment are separate. An unassigned review is available to the campaign pool; reassignment removes the former reviewer's access. Auditor reads cannot mutate. Neither an operator nor AI can bypass remediation approval.
+### Reviewer
 
-## API and acceptance rules
+`GET /reviews/queue`, `/reviews/summary`, `/reviews/{id}`, `/reviews/{id}/history`; `POST /reviews/{id}/decision`, `/reviews/{id}/exception`
 
-Every time is UTC, including those without an offset. Current list routes use bounded offset pages and stable ordering; apply authorization predicates **before** filters, totals, and aggregates. Validate filter enums and never accept SQL or arbitrary sort expressions. Return UTC timestamps and format in the browser. The current API has route-specific error shapes; a future normalized `/api/v1` contract should add stable error codes, opaque filter-bound cursors, `Idempotency-Key` for retriable creates/exports, and version checks for metadata edits without pretending they exist today.
+- A decision needs an open campaign, a pending review, no open exception and evidence that was not invalidated. A newer scan does not block it. `REVOKED` needs a comment.
+- An unassigned review is open to the whole campaign pool. Assigning it to one person closes it to the others.
+- With unified governance on, nobody can decide a review of their own access, or of a group they belong to. This uses their confirmed identity links; `can_decide_reason` is `OWN_ACCESS`.
+- A decision covers **one observed grant**. The API always returns `principal_access_status=not_evaluated`.
 
-For each endpoint, test `401` unauthenticated, `403` wrong role or scoped `404`, guessed cross-account/review IDs, filtered totals, concurrent mutations, stale pins, replay, and failure states. Decisions and workflow changes record immutable actor, entity, time, outcome, and request ID; operational logs omit secrets and raw policies. Verify that review detail and export use the **pinned** manifest, not a mutable current record; downloads require scope before file access. Worker result states must distinguish approval, action, reconciliation, and verified outcome. The frontend exposes uncertainty rather than treating one removed grant path as total access removal.
+### Campaign admin
 
-When changing a route or response, update `api/review_service.py`, BFF allowlist in `frontend/src/app/api/backend/[...path]/route.ts`, frontend types, generated OpenAPI/schema, and API/UI/security tests. Browser journeys with mocked BFF responses verify UI behavior and accessibility, not real OIDC, API authorization, worker execution, or AWS readiness. See [frontend setup](../frontend/README.md) and [deployment acceptance](production-readiness.md).
+`GET /campaigns`, `/campaigns/{id}` with `/progress`, `/reviews`, `/reviewers` and `/events`; `GET /snapshots`, `/snapshots/{id}/readiness`, `/snapshots/{id}/compare/{other}`, `/discovery-attempts`, `/sources/{account}/coverage`
 
-`POST /campaigns/{campaign_id}/assignments` accepts `reviewer_sub` and up to 100 distinct `review_ids` from that campaign. All assignments commit together. The response includes an `operation_id` shared by the campaign audit log entry and individual review events, and an `assigned` or `unchanged` outcome per review. A failed batch commits no changes.
+`POST /campaigns`, `/campaigns/{id}/{reviewers,assignments,state,owner,deadline}`, `/reviews/{id}/{assignment,deadline}`, `/reviews/{id}/exception/resolve`, `/snapshots/{id}/invalidate`; `DELETE /campaigns/{id}/reviewers`
+
+- In staging and production, assignment asks the [reviewer directory](production-readiness.md#reviewer-directory): `503` when it is missing or down, `403` when the person is not eligible.
+- `/campaigns/{id}/assignments` takes one reviewer and up to 100 reviews. All of them are saved or none.
+- State `CANCELLED` is final, and allowed only after the campaign's snapshot was invalidated.
+- Snapshots can be compared only within one account and scope.
+- Reading evidence does not let an admin decide.
+
+### Remediation approver
+
+`GET /approvals`, `/approvals/{review_id}`, `/reviews/{id}/remediation`; `POST /approvals/{review_id}/decision`
+
+Approval does not prove that AWS changed. `POST /reviews/{id}/remediation-approval` is an older approve-only route.
+
+### Auditor
+
+`GET /audit/events`, `/audit/reviews/{id}`; `GET /exports`, `/exports/{id}` with `/verify` and `/download`; `POST /exports`
+
+An export holds CSV, JSON, an evidence bundle and a manifest, for at most 25,000 reviews (`413` above that). Campaign admins can use these routes too.
+
+### Operator
+
+`GET /operations/{health,integrations,jobs,audit}`; `POST /reviews/{id}/remediation/reconciliation` with a reason
+
+Recorded jobs do not show that a worker is alive.
+
+### AI help
+
+`POST /reviews/{id}/ai/explanation`, `/reviews/{id}/ai/questions`; `GET /ai/jobs/{id}`; `POST /ai/jobs/{id}/retry` (campaign admin)
+
+Off by default. See [AI explanations and Q&A](ai-governance.md).
+
+## Agent governance
+
+| Role (group setting) | Can |
+| --- | --- |
+| Blueprint author (`BLUEPRINT_AUTHOR_GROUP`) | Create, edit and submit Blueprints |
+| Blueprint approver (`BLUEPRINT_APPROVER_GROUP`) | Attest tools; approve, reject, deprecate and revoke versions |
+| Agent admin (`AGENT_ADMIN_GROUP`) | Register, suspend, reactivate and decommission agents; propose owners; revoke delegations and credentials |
+| Agent owner (no group) | Accept ownership; delegate, issue and revoke credentials, and decide tool calls for their own agents |
+
+Auditors can read all of it. Governance analysts can read agents while unified governance is on. An agent's owner, or proposed owner, sees only their own agents.
+
+**Blueprints:** `GET /ai-assets`, `/blueprints`, `/blueprints/{id}`, `/blueprints/{id}/versions/{n}`, `/blueprints/{id}/compare/{a}/{b}`; `POST /blueprints`, `/blueprints/{id}/versions`, `/blueprints/{id}/versions/{n}/{content,submit,approve,reject,deprecate,revoke}`, `/ai-assets/{id}/attestations`
+
+- Whoever created, edited or submitted a version cannot approve it. Nor can whoever attested an override it relies on.
+- Reject, deprecate and revoke need a reason.
+- A discovered tool's `telemetry_fingerprint` is the value AI Telemetry Intelligence expects in `tool_hashes`. It is not `contract_sha256` or `content_sha256`.
+
+**Agents:** `GET /agents`, `/agents/{id}` with `/delegations`, `/delegable`, `/approvals` and `/activity`; `POST /agents`, `/agents/{id}/{owner,accept-ownership,suspend,reactivate,decommission}`, `/agents/{id}/delegations`, `/agents/{id}/delegations/{did}/{revoke,credentials}`, `/agents/{id}/credentials/{jti}/revoke`, `/agents/{id}/approvals/{aid}/{approve,deny}`
+
+- Only the proposed owner can accept, and not if they proposed themselves.
+- Only the current owner can delegate, issue credentials and decide calls.
+- A credential is shown once. Without `AGENT_CREDENTIAL_SIGNING_KEY` the answer is `503`.
+- Admin actions on an agent, revoking a delegation and denying a call need a reason. Registering does not.
+
+**Gateway:** agents, not browsers, call `POST /agent-gateway/mcp/{server}`. The frontend does not proxy it, and the shipped compose file does not publish it. See the [gateway rules](agent-governance.md#mcp-gateway).
+
+## Unified governance
+
+Every route here answers `404` unless `ENABLE_UNIFIED_GOVERNANCE=true`. [Unified governance](unified-governance.md) explains the terms and [who may do what](unified-governance.md#13-authorization).
+
+| Route | What it does |
+| --- | --- |
+| `GET /governance/paths?template=&subject=` | Paths of an agent (`E1`, or `E1_TRUST` with one more role) or of a person (`T2`). Analyst or auditor. A path with a hop outside the caller's accounts is withheld |
+| `GET`, `POST /governance/runtime-identities` | Which AWS identity an MCP server uses. Agent admin, but not for a server their own agent uses. It never says whether the ARN exists |
+| `GET`, `POST /governance/identity-links`; `POST …/{id}/{confirm,revoke,dispute,resolve}` | Links between a person and their AWS users. One analyst proposes, another confirms. Everyone sees links to themselves, can dispute them, and can withdraw an unconfirmed one |
+| `GET /governance/findings`, `…/{key}` | What needs attention. Filter by `producer`, `type`, or `severity` with its `severity_scale`. `unknown` lists checks that could not be answered; `complete: false` means a limit was reached |
+| `POST /governance/findings/{key}/acknowledge` | Records that an analyst saw this exact evidence. It hides nothing and ends when the evidence changes |
+| `GET /governance/freshness` | How current each source is |
+| `GET /governance/certifications`, `…/{id}` | IAM reviews and agent items together. Agent reviewers see only their own items. Once decided, `decided_path` is what the reviewer saw |
+| `POST /governance/certifications/batches`, `…/{id}/assign` | Campaign admin creates and assigns. They never see a path |
+| `POST /governance/certifications/{id}/decision` | The assigned agent reviewer decides. Rejecting revokes that delegation or suspends that agent at once |
+| `GET /governance/activity` | Newest events of each source, for auditors. Page with `source` and `offset`. Sources share no common order |
+| `GET /agents/{id}/runtime-summary` | For the agent's owner: each server's declared identity and the highest severity through it |
+
+A decision answers `409` when the reviewer has a conflict of interest, or when one of these is missing:
+
+| Field | Needed when |
+| --- | --- |
+| `acknowledged_path_sha256` | The path changed since the item was created. Send its current hash |
+| `acknowledge_declared_identity` | The path rests on a declared identity |
+| `acknowledge_evidence_gaps` | Approving while `evidence_gaps` is true |
+
+`GET /me` returns the caller's roles, accounts, agents and whether unified governance is on.
+
+## Changing a route
+
+Update the API, the allowlist in `frontend/src/app/api/backend/[...path]/route.ts`, the generated schema (`pnpm api:types`), and the tests. Test sign-in, wrong role, another account's IDs, filtered totals and concurrent changes.

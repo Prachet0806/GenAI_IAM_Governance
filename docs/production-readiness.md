@@ -1,45 +1,83 @@
 # Deployment and acceptance
 
-This repository is a local prototype, not a production deployment. Its source-scoped discovery, risk triage, reviewer authorization, evidence exports, and gated remediation need managed identity, AWS, database, worker, secret, network, backup, and monitoring acceptance at the **exact release revision**. See [evidence and risk](evidence-and-risk.md), [AI governance](ai-governance.md), and [Floci tests](floci.md) for their detailed contracts.
+This is a prototype, not a production deployment. The local stack, image builds and Floci tests do not replace the checks here. Do them all on the exact commit you release.
 
-## Operating boundaries
+## What the deployment must add
 
-| Area | Application safeguard | Deployment or acceptance still needed |
-| --- | --- | --- |
-| Discovery | IAM user/group, role/trust, and Identity Center assignment scopes publish independently. Incomplete/newer attempts block new campaigns and live remediation; old publication remains historical. Real IAM scans require `AWS_ACCOUNT_ID` and STS account verification. | Least-privilege read roles; live pagination/coverage and account checks. Boundaries, SCPs, resource/session policies, and effective access remain unassessed. Identity Center group members come from a separate directory scope that never starts a campaign; it has run against Floci and fakes, not a real Identity Center. |
-| Risk/review | Append-only policy and grant assessments; campaigns pin eligible snapshots. Missing/unsupported evidence routes to manual review. Decisions require open campaign, pool and individual assignment, no open exception, and evidence that was not invalidated. | Independently labeled IAM corpus; real reviewer workflow and buyer validation. A revoked path does not prove equivalent access gone. |
-| Identity | API verifies OIDC signature, issuer, audience, expiry, subject, groups and account scope; missing/malformed scopes deny access. `sub` identifies actors. CLI decisions are `LOCAL_DEMO` on seeded `MOCK` pins only and cannot authorize remediation. | Managed OIDC, HTTPS JWKS, TLS gateway, WAF/rate limits, directory-backed reviewer lookup. Shared-environment assignment requires a configured, verified directory adapter. |
-| AI | Default-off explanation and Q&A; minimized provider payload, versioned approval, immutable artifact provenance, per-turn Q&A authorization and telemetry. | Approved provider/data terms, real-provider quality study, daily request/spend limits, latency baseline and alarms, deployed kill switch/worker role. See [AI governance](ai-governance.md). |
-| Data/audit | Ordered transactional migrations; immutable pins/events, scoped CSV/JSON/evidence/manifest exports with SHA-256, surfaced S3 upload failure. Staging and production start only with `AUDIT_S3_BUCKET` set and `LOCAL_ONLY=false`. | Managed PostgreSQL TLS/backups, protected append-only audit/archive, S3 versioning/retention/KMS and least-privilege roles. |
-| Agent runtime | Agents call tools only through the MCP gateway with short-lived delegation credentials; every call is decided from current state and recorded before forwarding; upstream tokens stay in the gateway; MCP hosts are allowlisted with public-address checks. | Network isolation so the gateway is the only path to protected MCP servers: each server accepts connections only from the gateway's address or security group and only with the gateway's upstream token. Accept it by test: from an agent host, a direct connection to every server in `MCP_ALLOWED_HOSTS` must fail while the same tool call through the gateway succeeds. Also a reverse proxy exposing only `/agent-gateway/`, a managed `AGENT_CREDENTIAL_SIGNING_KEY` and upstream tokens. To rotate that key without refusing live agents: set the new key as `AGENT_CREDENTIAL_SECONDARY_KEY` on every instance, then swap the two, then remove the old one after an hour, the longest a credential lasts. If a key leaks, replace it with no secondary, which ends every credential at once. See [AI identity and runtime governance](ai-governance-platform-roadmap.md). |
-| Runtime | Local Compose starts PostgreSQL, migrations, API, frontend, and Floci; frontend binds loopback and keeps tokens in server-side Auth.js/BFF session. Operations reports recorded jobs, not worker heartbeat. | Public TLS/domain, managed workers/scheduler, observability, alerts, secrets, recovery, and infrastructure deployment. Compose is not AWS staging. |
+| Area | Needed |
+| --- | --- |
+| AWS discovery | Read-only roles, separate from remediation credentials. The Identity Center directory scan also needs `identitystore:ListGroupMemberships`. Check paging and coverage against real accounts; no scan has run against a real Identity Center |
+| Sign-in | A managed OIDC provider, HTTPS, a TLS gateway, rate limits and a [reviewer directory](#reviewer-directory) |
+| AI worker | Read access to pinned evidence and write access to AI jobs and artifacts only; none to decisions or remediation. See the [release gate](ai-governance.md#release-gate) |
+| Data | Managed PostgreSQL with TLS and backups, and an S3 bucket with versioning, retention and encryption. `AUDIT_S3_KMS_KEY_ID` selects a KMS key |
+| Agent gateway | [Network isolation](#gateway-isolation), a reverse proxy that exposes only `/agent-gateway/`, and managed keys |
+| Operations | Scheduled workers, monitoring, alerts, secrets and recovery. The app shows recorded jobs, not whether a worker is alive. Reminders for review deadlines are not sent |
 
-The discovery principal needs the IAM list/get calls used by the scanner, including users, groups, attached/inline policies, managed policy versions, roles/trust, and configured Identity Center reads (the directory scope adds `identitystore:ListGroupMemberships`; run `discover_identity_center_directory({"account_id": …})` from `lambdas/identity_center_discovery/handler.py`). Keep its role separate from remediation credentials. A deployed AI worker should have SELECT on pinned evidence and write access only to AI jobs, attempts, and artifacts; deny it decision and remediation-table mutation. The repository does not provision these roles.
+Staging and production refuse to start without `AUDIT_S3_BUCKET`, with `LOCAL_ONLY=true`, without an account-scope claim, or with `GOVERNANCE_SOD_BYPASS` or `MCP_ALLOW_PRIVATE_NETWORK` turned on. A token with a missing or malformed account scope gets no access.
 
-Configure `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL`, `OIDC_ACCOUNT_SCOPE_CLAIM`, group mappings, and frontend Auth.js credentials. Staging/production require account-scope configuration; `OIDC_ALLOW_GLOBAL_SCOPE` and `OIDC_ALLOW_UNVERIFIED_REVIEWER_ASSIGNMENTS` are local development opt-ins. Keep tokens and secrets out of logs and Git. Campaign deadlines are visible, but reminders/escalation remain operational work. Production live remediation is blocked in code.
+## Reviewer directory
 
-## Staging remediation acceptance record
+Assigning a reviewer needs proof that the person is an eligible reviewer now. Set `OIDC_REVIEWER_DIRECTORY_URL` to an HTTPS adapter for the same provider as `OIDC_ISSUER`, and `OIDC_REVIEWER_DIRECTORY_TOKEN` to its bearer token.
 
-Only direct managed IAM **user** policy detachment (`DetachUserPolicy`) and direct inline user policy deletion (`DeleteUserPolicy`) have a live worker path. Group, role, trust, and Identity Center grants are ineligible. Approval and a verified direct-path removal never prove all effective access disappeared.
+- The API sends a POST with `sub` and `account_id`.
+- The adapter returns `404` for an unknown person, or `200` with `sub`, `iss`, a boolean `active`, the groups in `OIDC_GROUP_CLAIM` and the accounts in `OIDC_ACCOUNT_SCOPE_CLAIM`.
+- Without the adapter, or when it is down, assignment returns `503`.
 
-1. Use a dedicated staging AWS account and restricted remediation role. Record account, role, operator, independent approver, change ticket, user/policy target, and planned action. Grant only required IAM reads and target-specific detach/delete permissions.
-2. Apply all migrations at the deployed revision to staging PostgreSQL. Confirm hosted PostgreSQL migration, concurrency, and evidence checks at that same revision. Complete real AWS discovery/risk assessment; confirm a fresh, complete published snapshot with no newer nonpublished attempt. Create a review pinned to its exact path.
-3. Record `REVOKED` through the OIDC reviewer API. A different authenticated approver records an immutable approval bound to that decision. Legacy/projection-only approval is ineligible. Run `DRY_RUN=true`, inspect the exact candidate and allowlist, and confirm mandatory administrator/break-glass deny patterns.
-4. Independently verify preflight user ID/ARN, attachment, policy hash/version, and action. Record `STAGING_REMEDIATION_ACCEPTANCE_ID` tied to the review and ticket. For this controlled run only set `LIVE_AWS=true`, `SEEDED_IAM=false`, `APP_ENV=staging`, matching `AWS_ACCOUNT_ID`, `DRY_RUN=false`, `ENABLE_REMEDIATION=true`, `ALLOW_LIVE_REMEDIATION=true`, and a nonempty exact `REMEDIATION_ALLOWLIST`.
-5. Inspect `/reviews/{id}/remediation` and the export: `PREFLIGHT_PASSED → ACTION_REQUESTED → ACTION_VERIFIED`, approval event, fencing token, absent direct attachment, and `principal_access_status=not_evaluated`. Failures record a `failure_code` such as `LEASE_EXPIRED`, `POLICY_CHANGED` or `AWS_PERMISSION_DENIED`. Test changed policy, newer/failed scan, expired lease, concurrent worker, lost AWS response, and still-present attachment. Uncertainty must require read-only reconciliation and a **new** snapshot/review/approval, never an unapproved repeat action.
+For local work only, `OIDC_ALLOW_UNVERIFIED_REVIEWER_ASSIGNMENTS=true` with `APP_ENV=development` accepts any subject.
 
-Record timestamp, revision, tests, account, review/decision/approval/action IDs, manifest hash, people, and disposition in the controlled change record. Remove live flags and acceptance ID afterward. The ID is an operator assertion, not proof that this procedure happened. Production needs a separate security and deployment decision; do not remove the code gate because staging passed.
+## Gateway isolation
 
-## Historical local result and open acceptance
+Each protected MCP server must accept connections only from the gateway, and only with the gateway's upstream token.
 
-The **2026-11-03** pre-staging record reported 86 Python passes/9 skips, TypeScript/ESLint/build success, eight Vitest passes, five mocked Playwright role journeys with automated accessibility scans, and a clean diff check. It used test-only Auth.js sessions and mocked BFF responses. OIDC environment values were absent, so authenticated Compose, real identity-provider, multi-account, AWS, and directory-backed reviewer assignment were **not** tested. These counts describe that dated run only and must not be reused as current release evidence.
+Test it from an agent's host: a direct connection to every server in `MCP_ALLOWED_HOSTS` must fail, while the same tool call through the gateway succeeds.
 
-For a new release, collect local SQLite/PostgreSQL and frontend results, hosted CI at the exact commit, managed OIDC/API account isolation, AWS staging discovery and remediation where applicable, real provider evaluation where applicable, backups/recovery, monitoring, and an owner-approved go/no-go record. Image builds and Floci tests do not substitute for those checks.
+## Agent credential keys
 
-### Reviewer directory
+To rotate `AGENT_CREDENTIAL_SIGNING_KEY` without refusing live agents:
 
-Set `OIDC_REVIEWER_DIRECTORY_URL` and inject `OIDC_REVIEWER_DIRECTORY_TOKEN` from the deployment's secret manager. The URL points to a trusted HTTPS adapter for the same identity provider as `OIDC_ISSUER`. The API sends a bearer-authenticated POST with `sub` and `account_id`. Return 404 for an unknown subject, or 200 with the canonical `sub`, `iss`, boolean `active`, current groups in `OIDC_GROUP_CLAIM`, and authorized AWS accounts in `OIDC_ACCOUNT_SCOPE_CLAIM`. Resolve these fields from current directory membership for the requested account. The API checks the returned issuer, account, and `REVIEWER_GROUP` membership before any assignment. Outages fail closed. Verify the adapter with the actual identity provider before enabling production assignments.
+1. Set the new key as `AGENT_CREDENTIAL_SECONDARY_KEY` on every instance. It is accepted but never signs.
+2. Swap the two keys.
+3. After an hour, the longest a credential lasts, remove the old one.
 
-### PostgreSQL scale regression
+If a key leaks, replace it and set no secondary key. That ends every credential at once.
 
-With `POSTGRES_TEST_URL` pointed at a disposable PostgreSQL database, set `RUN_GOVERNANCE_SCALE=1` and run `python -m pytest -q -s tests/test_postgres_governance_scale.py`. The test uses an isolated schema and checks account scoping and pagination with 20,000 assessed grants and campaign reviews, 24 historical snapshots, 5,000 audit events, and four concurrent MCP inventory publishers. The printed query time excludes fixture creation and is a local measurement.
+## Staging remediation
+
+The live worker can do two things: detach a managed policy from an IAM user (`DetachUserPolicy`) and delete a user's inline policy (`DeleteUserPolicy`). Group, role, trust and Identity Center grants are not eligible. Production is blocked in code. A verified removal never proves that all access is gone.
+
+1. **Prepare.** Use a dedicated AWS account and a restricted role that can change only the target. Record the account, role, operator, approver, ticket and planned action.
+2. **Collect.** Apply all migrations. Scan and assess real AWS. Confirm a complete published snapshot with no newer failed attempt, then create a review.
+3. **Approve.** A reviewer records `REVOKED` through the API. A different person approves it. Run with `DRY_RUN=true`, and check the candidate, the allowlist, and that administrator and break-glass accounts are denied.
+4. **Run.** Check the user, attachment and policy hash yourself. For this run only, set:
+
+   ```
+   APP_ENV=staging
+   LIVE_AWS=true
+   SEEDED_IAM=false
+   AWS_ACCOUNT_ID=<the staging account>
+   DRY_RUN=false
+   ENABLE_REMEDIATION=true
+   ALLOW_LIVE_REMEDIATION=true
+   REMEDIATION_ALLOWLIST=<the exact target>
+   STAGING_REMEDIATION_ACCEPTANCE_ID=<your record>
+   ```
+
+5. **Verify.** The review's remediation history must read `PREFLIGHT_PASSED`, `ACTION_REQUESTED`, `ACTION_VERIFIED`, and still say `principal_access_status=not_evaluated`. A failure records a `failure_code`.
+6. **Try the failures.** A changed policy, a newer or failed scan, an expired lease, two workers, a lost AWS reply and a policy that is still attached. An uncertain result needs read-only reconciliation, then a new snapshot, review and approval. Never repeat the action.
+7. **Clean up.** Remove the live settings and the acceptance ID. Keep the commit, IDs, manifest hash, people and outcome in your change record. The ID is only the operator's word that this procedure was followed.
+
+Passing in staging is not a reason to remove the production block. That needs its own security decision.
+
+## Release record
+
+For each release, keep local and CI results, account isolation with real sign-in, AWS staging results, any AI provider evaluation, backup recovery, monitoring, and the owner's go or no-go decision. None of the real-environment checks has been done yet.
+
+## Scale test
+
+With `POSTGRES_TEST_URL` set to a disposable database and `RUN_GOVERNANCE_SCALE=1`, run:
+
+```powershell
+python -m pytest -q -s tests/test_postgres_governance_scale.py
+```
+
+It checks account scoping and paging with 20,000 grants and reviews, 24 snapshots, 5,000 audit events and four concurrent inventory publishers.
