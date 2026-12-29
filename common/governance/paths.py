@@ -146,6 +146,15 @@ def agent_exposure(reader: adapters.Reader, account_id: str, principal_id: str, 
                         account_id=account_id, standing_authority=STANDING_AUTHORITY)
 
 
+def with_exercise(reader: adapters.Reader, exposure: dict) -> dict:
+    """An agent's exposure with its past calls, for a person to read. No hash covers them: using a tool changes no access."""
+    used = adapters.exercised(reader, exposure["account_id"], exposure["subject"]["ref"])
+    for path in exposure["paths"]:
+        provided = path["hops"][2]
+        path["exercised"] = used.get(((provided["from"] or {}).get("ref"), provided["to"]["ref"]))
+    return exposure
+
+
 def owner_summary(reader: adapters.Reader, account_id: str, principal: dict, scopes: list[str]) -> list[dict]:
     """Two facts per MCP server this agent has delegated tools on (13.1), and nothing about how they were found."""
     exposure = agent_exposure(reader, account_id, principal["principal_id"], scopes)

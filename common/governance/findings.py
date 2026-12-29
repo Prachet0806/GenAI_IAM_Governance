@@ -202,9 +202,11 @@ def _ai(reader, found: _Findings, issuer, scopes):
 # --- cross-domain ---
 
 def _cross_domain(reader, found: _Findings, issuer, scopes):
+    adapters.preload_delegated(reader, found.account_id)
+    holders = _tool_holders(reader, found.account_id)
     for asset in _assets(reader, found.account_id):
         if asset["node"]["type"] == "MCP_SERVER":
-            _server(reader, found, scopes, asset)
+            _server(reader, found, scopes, asset, list(holders.get(asset["node"]["ref"], {}).values()))
     for group in adapters.shared_credentials(reader, scopes):
         if found.account_id not in {row["account_id"] for row in group}:
             continue
@@ -215,7 +217,6 @@ def _cross_domain(reader, found: _Findings, issuer, scopes):
                   sources=[adapters.upstream_source(row) for row in group])
     owned = [principal for principal, grants in _principals(reader, found.account_id)
              if principal["owner_sub"] and grants]
-    adapters.preload_delegated(reader, found.account_id)
     for principal in owned:
         _certified(reader, found, scopes, principal)
     adapters.preload_links(reader, issuer, {principal["owner_sub"] for principal in owned})
@@ -223,7 +224,20 @@ def _cross_domain(reader, found: _Findings, issuer, scopes):
         _owner(reader, found, issuer, scopes, principal)
 
 
-def _server(reader, found: _Findings, scopes, asset: dict):
+def _tool_holders(reader, account_id: str) -> dict[str, dict[str, dict]]:
+    """Agents with a live delegation for a tool of each MCP server, so a server's finding leads to them."""
+    holders: dict[str, dict[str, dict]] = {}
+    for principal, grants in _principals(reader, account_id):
+        agent = adapters.agent_node(reader, principal)
+        for grant in grants:
+            servers = [server["asset_id"] for server in adapters.blueprint_content(reader, grant)["mcp_servers"]]
+            for edges in adapters.providers(reader, account_id, servers, grant["tools"]).values():
+                for edge in edges:
+                    holders.setdefault(edge["from"]["ref"], {})[agent["ref"]] = agent
+    return holders
+
+
+def _server(reader, found: _Findings, scopes, asset: dict, agents_using: list[dict]):
     # shortcut: four queries per server, batch them when an account has hundreds of servers.
     configured = adapters.configured_identity(reader, found.account_id, asset["node"])
     identity = configured["to"]
@@ -233,7 +247,7 @@ def _server(reader, found: _Findings, scopes, asset: dict):
     if configured["claim_status"] != "CURRENT":
         found.add("SERVER_IDENTITY_UNKNOWN", asset["node"], sources=[asset["source"], *declared],
                   pins=[configured["status_reason"], configured["evidence_sha256"]], hops=[configured],
-                  reason=configured["status_reason"])
+                  reason=configured["status_reason"], agents=agents_using)
     elif identity["type"] != "NON_AWS":
         exposure = adapters.iam_exposure(reader, identity)
         high = [pair for pair in exposure["pairs"]
@@ -246,7 +260,8 @@ def _server(reader, found: _Findings, scopes, asset: dict):
                       sources=[asset["source"], *declared, *(hop["source"] for hop in worst)],
                       severity=(IAM_SCALE, worst[-1]["evidence"]["grant_severity"]),
                       confidence=worst[-1]["interpretation"], complete=not exposure["truncated"],
-                      hops=[configured, *worst], path_kind="DECLARED_EXPOSURE", statements=len(high))
+                      hops=[configured, *worst], path_kind="DECLARED_EXPOSURE", statements=len(high),
+                      agents=agents_using)
 
 
 def _certified(reader, found: _Findings, scopes, principal: dict):

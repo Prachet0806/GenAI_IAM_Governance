@@ -193,6 +193,16 @@ def delegated(reader: Reader, principal: dict, grant: dict, status, tool: dict, 
                          "blueprint_version": grant["blueprint_version"]})
 
 
+def exercised(reader: Reader, account_id: str, principal_id: str) -> dict[tuple[str, str], dict]:
+    """(server, tool) pairs this agent called successfully through the gateway (9.5), whichever delegation allowed it."""
+    # shortcut: counts the agent's whole call history on each read; keep a summary table when agents have millions of calls.
+    return {(server_id, tool_id): {"calls": calls, "last_at": claims.iso(last)} for server_id, tool_id, calls, last
+            in reader.rows("""SELECT d.server_asset_id,d.tool_asset_id,COUNT(*),MAX(i.completed_at)
+                FROM agent_policy_decisions d JOIN agent_tool_invocations i ON i.request_id=d.request_id
+                WHERE d.account_id=? AND d.principal_id=? AND i.outcome='SUCCEEDED'
+                GROUP BY d.server_asset_id,d.tool_asset_id""", (account_id, principal_id))}
+
+
 # --- AI inventory ---
 
 def _provided_rows(reader: Reader, account_id: str, where: str = "", params=()) -> list:

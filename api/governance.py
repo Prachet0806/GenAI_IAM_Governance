@@ -135,6 +135,7 @@ def get_paths(
                 account_id = agents.principal_account(reader.conn, subject)
                 result = account_id and paths.agent_exposure(
                     reader, account_id, subject, scopes, trust=template == "E1_TRUST")
+                result = result and paths.with_exercise(reader, result)
     except Exception as exc:
         logger.log("governance_paths", "error", "Path evaluation failed", level="ERROR",
                    details={"template": template, "error_type": type(exc).__name__})
@@ -443,7 +444,7 @@ def get_certification(item_id: str, claims: dict = Depends(current_reviewer)):
         if not reviewer and not _in_group(claims, "AUDITOR_GROUP"):
             return item
         scopes = auth.identity_summary(claims)["account_scopes"]
-        path = certification.access_path(reader, item, scopes)
+        path = paths.with_exercise(reader, certification.access_path(reader, item, scopes))
         changed, decided = path["path_sha256"] != item["path_sha256"], None
         if item["state"] != "PENDING":
             decided, keys = certification.decided_path(reader, item, scopes)

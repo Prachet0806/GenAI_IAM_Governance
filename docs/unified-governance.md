@@ -374,6 +374,7 @@ Every result also returns:
 | `limitations` | Surfaces not evaluated, plus document limitations such as unsubtracted `Deny` |
 | `as_of_window` | Oldest and newest evidence time, because hops come from separate scans |
 | `path_sha256` | Canonical hash of hops, statuses and evidence content hashes, used by certification. `STALE` counts as `CURRENT`: a failed or missing scan is not a change of access |
+| `exercised` | Agent paths only. The number and latest time of this agent's successful calls to the path's tool through the gateway, or null (section 9.5). Not in the hash, because using a tool changes no access |
 | `truncated` | True if a fan-out cap was reached. A truncated path is never called complete |
 
 An E1 path whose server is declared `NON_AWS` ends there with `terminal: NON_AWS`.
@@ -414,6 +415,8 @@ The boundary does not cover the gateway: a decision the PDP makes during the rea
 
 What the agent actually called: decisions and results with their times, IDs and a check of each evidence hash, from `GET /agents/{id}/activity`. It never supports a claim of current authority.
 
+Each agent path repeats the count and last time of successful calls to its tool. A call shows that the agent used the tool. It does not show which AWS permissions the server used. The assigned agent reviewer sees these two values with the path, and they are kept with the decision.
+
 ### 9.6 Visibility
 
 A path is returned only if the caller may see every hop, including hops in another account. Otherwise the whole path is withheld, with no count or hint.
@@ -445,6 +448,8 @@ Every producer is evaluated on read against the request time, from current publi
 
 Rules:
 
+- A finding about an MCP server lists the agents with a live delegation for one of its tools, so an analyst can go from the server to each agent's paths.
+- Every finding type names who can act on it and what to do next. An analyst cannot do most of these steps, because the person who finds a problem should not also decide it.
 - `ACCESS_NOT_CERTIFIED` compares an agent's paths with its latest approvals. An approved owner stands for the whole agent; otherwise only the approved delegations are compared. It reports new tools, servers, identities and policy content, once per agent. Ended access, older evidence and a renewed delegation with the same access are not reported, nor is an approval from before migration `0033`, which kept no path.
 - Incomplete coverage is reported in two ways: a publication marked incomplete, and each grant whose risk could not be assessed. A source that has never published appears in `GET /governance/freshness`, not as a finding.
 - A tool is reported as unattested only if it is low or medium risk. Riskier tools always need per-call approval, so no attestation is expected.
@@ -593,7 +598,19 @@ More rules:
 
 [API and roles](frontend-api-contract.md#unified-governance) lists the routes. The screens are Access paths, Risk center, Identity explorer, Server identities, Certification and Evidence freshness; activity is part of the Audit workspace.
 
-Screens show declared exposure, standing authority and past calls separately, label every path with its kind, and say for `NOT_CURRENT` that access may still exist.
+Screens show declared exposure and standing authority separately, label every path with its kind, and say for `NOT_CURRENT` that access may still exist.
+
+Every step also says how it is known. This is separate from its status: an observed step can be stale.
+
+| Label | Shown when | It does not mean |
+|---|---|---|
+| Observed | Provenance is `COLLECTED`, `RUNTIME` or `ASSESSED`: read from AWS, the AI inventory or this system's records | The access is effective |
+| Declared | Provenance is `DECLARED`: a person entered it | It is true. An identity link also names who confirmed it |
+| Verified | Provenance is `VERIFIED`. Nothing produces this today | |
+| Exercised | Added to the tool step when `exercised` is not null | AWS access was used, or still exists |
+| Unknown | Status is `UNKNOWN`, or the policy is `UNANALYZABLE` | There is no access |
+
+A finding takes the weakest label of its evidence: unknown, then declared, then observed.
 
 ### 14.1 Operations
 

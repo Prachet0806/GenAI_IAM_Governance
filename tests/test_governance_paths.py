@@ -10,13 +10,14 @@ import pytest
 from common import evidence, repo, source_scanner
 from common.agent_identity import delegation as delegations
 from common.agent_identity import registry as agents
+from common.agent_runtime import gateway
 from common.agent_runtime import policy as pdp
 from common.ai_assets import registry as inventory
 from common.blueprints import registry as bp
 from common.db import db
 from common.governance import adapters, claims, paths, runtime_identity
 from lambdas.risk_evaluation.handler import evaluate_risk
-from tests.test_agent_runtime import KEY, _soon, _tool_ids, _world
+from tests.test_agent_runtime import KEY, _call, _soon, _tool_ids, _world, upstream  # noqa: F401
 from tests.test_ai_assets import ACCOUNT, OTHER, database  # noqa: F401
 from tests.test_blueprints import READ_SCHEMA, _content, _pins, _record_mcp
 from tests.test_migrations import postgres_schema  # noqa: F401
@@ -155,6 +156,21 @@ def test_complete_path_is_declared_exposure_and_names_every_source_row(world):
             else:
                 db.execute(cur, f"SELECT COUNT(*) FROM {table} WHERE {keys[table]}=?", (key,))
             assert cur.fetchone()[0] == 1, table
+
+
+def test_a_path_says_whether_its_tool_was_really_called(world, upstream):  # noqa: F811
+    def shown():
+        with adapters.read_snapshot() as reader:
+            return paths.with_exercise(reader, paths.agent_exposure(reader, ACCOUNT, world["principal"], [ACCOUNT]))["paths"][0]
+    before = shown()
+    assert before["exercised"] is None
+    _, headers = gateway.handle(world["token"], "files-mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, None, None)
+    for rpc_id, file in enumerate(("a", "b", "broken"), 2):
+        _call(world["token"], headers["Mcp-Session-Id"], rpc_id, "read_file", {"path": f"/srv/share/{file}"})
+    _call(world["token"], headers["Mcp-Session-Id"], 9, "read_file", {"path": "/etc/passwd"})  # denied
+    after = shown()
+    assert after["exercised"]["calls"] == 2 and after["exercised"]["last_at"]
+    assert after["path_sha256"] == before["path_sha256"] and after["path_kind"] == "DECLARED_EXPOSURE"
 
 
 def test_approval_condition_and_unchanged_rescan_keeps_path_hash(world):

@@ -62,7 +62,11 @@ test("analyst opens a finding of every type down to its source rows", async ({ p
     await finding.locator("summary").first().click();
     // A header and at least one row naming where the evidence is.
     expect(await finding.getByRole("region", { name: "Source rows" }).getByRole("row").count(), title).toBeGreaterThan(1);
+    await expect(finding, title).toContainText(/Next step, for the .+: .+/);
+    await expect(finding, title).toContainText(/(Observed|Declared|Unknown) evidence\./);
   }
+  // The reason is on the screen, not only in the API.
+  await expect(page.locator(".access-path").filter({ hasText: "Delegation is active but the gateway would refuse it" }).filter({ hasText: "Blueprint Not Effective" })).toHaveCount(1);
   await expectAccessible(page);
 });
 
@@ -102,6 +106,16 @@ test("analyst traces what an agent could reach, with and without a trusting role
   await expect(path.locator("summary").first()).toContainText(/Declared exposure.*through files-mcp\//);
   await expect(path.getByRole("list", { name: "Path steps" }).getByRole("listitem")).toHaveCount(6);
   for (const step of ["alice Is accountable for ops-agent", "ops-agent Was delegated files-mcp/", "files-mcp Provides the tool files-mcp/", "files-mcp Is configured to use (declared, not verified) arn:aws:iam::111111111111:role/mcp-files", "Holds the policy inline-1", "Allows, by policy statement"]) await expect(path).toContainText(step);
+  const hops = path.getByRole("list", { name: "Path steps" }).getByRole("listitem");
+  await expect(hops.filter({ hasText: "Is configured to use" }).locator(".status-badge").first()).toHaveText("Declared");
+  await expect(hops.filter({ hasText: "Holds the policy" }).locator(".status-badge").first()).toHaveText("Observed");
+  await expect(path).toContainText("5 observed, 1 declared");
+  // Only the tool that was called says so, and using a tool is not proof that AWS access was used.
+  const called = page.locator(".access-path").filter({ hasText: "through files-mcp/read_file" }).first();
+  await expect(called).toContainText("Successful calls through the gateway: 1");
+  await expect(called).toContainText("This does not show that AWS access was used.");
+  await page.getByText("What the evidence labels mean").click();
+  await expect(page.getByText("Checked against a trusted source. Nothing produces this today.")).toBeVisible();
   await expect(page.getByText(/No source verifies which identity an MCP server really uses/)).toBeVisible();
   const history = page.getByRole("region", { name: "Exercise history table" });
   await expect(history.getByRole("row")).toHaveCount(3);
@@ -126,6 +140,7 @@ test("analyst traces what a person holds, three ways", async ({ page, baseURL })
   const iam = steps(page, "Holds the policy");
   await expect(iam.getByRole("list", { name: "Path steps" }).getByRole("listitem")).toHaveCount(3);
   await expect(iam).toContainText("carol Is the same person as arn:aws:iam::111111111111:user/carol");
+  await expect(iam).toContainText("Declared evidence, confirmed by bea");
   const direct = steps(page, "Is assigned the permission set");
   await expect(direct.getByRole("list", { name: "Path steps" }).getByRole("listitem")).toHaveCount(3);
   await expect(direct).toContainText("Reader");
@@ -254,4 +269,60 @@ test("auditor sees the rejection in the activity of each source", async ({ page,
   await expectAccessible(page);
   await page.getByLabel("Source", { exact: true }).selectOption("agent_certification_events");
   await expect(page.getByRole("region", { name: "Agent Certification Events table" }).getByRole("row").filter({ hasText: "rita" })).toHaveCount(2);
+});
+
+test("one investigation, from a risky server to the agent, its person and the action", async ({ page, baseURL }) => {
+  await signIn(page, baseURL, "bea", "analysts", messyAccount);
+  await page.goto("/risk");
+  await page.getByLabel("Area").selectOption("CROSS_DOMAIN");
+  const finding = (title: string) => page.locator(".access-path").filter({ has: page.locator("summary").getByText(title, { exact: true }) });
+  const server = finding("MCP server is declared to use a high-severity AWS identity");
+  await server.locator("summary").first().click();
+  await expect(server).toContainText("Declared evidence. A person entered this.");
+  await expect(server).toContainText("check which identity the server really uses");
+  await server.getByRole("link", { name: "Show paths of billing-agent" }).click();
+
+  // Person, agent, tool, server, declared identity, policy: and how each step is known.
+  await expect(page.getByRole("heading", { name: "Declared exposure: billing-agent" })).toBeVisible();
+  const agent = new URL(page.url()).searchParams.get("subject")!;
+  const path = page.locator(".access-path").first();
+  for (const step of ["gina Is accountable for billing-agent", "billing-agent Was delegated billing-mcp/list_invoices", "billing-mcp Is configured to use (declared, not verified) arn:aws:iam::222222222222:role/billing-mcp", "No successful call through the gateway is recorded."]) await expect(path).toContainText(step);
+  // The role's second policy could not be read, so that step is unknown and never observed.
+  const unread = page.locator(".access-path").nth(1);
+  await unread.locator("summary").first().click();
+  await expect(unread).toContainText("4 observed, 1 declared, 1 unknown");
+  await expectAccessible(page);
+
+  await page.goto("/risk");
+  const uncertified = finding("Agent has access that its approved certification did not include");
+  await uncertified.locator("summary").first().click();
+  await expect(uncertified).toContainText("Next step, for the campaign admin: Create a certification batch.");
+  await expect(uncertified.getByRole("link", { name: "Open Certification" })).toHaveCount(0); // an analyst cannot
+  await expectAccessible(page);
+
+  await signIn(page, baseURL, "cara", "campaign-admins", messyAccount);
+  await page.goto("/certifications");
+  await page.getByLabel("Batch name").fill("New access");
+  await page.getByLabel("Agent reviewer (sign-in subject)").fill("rita");
+  await page.getByLabel("Due", { exact: true }).fill("2099-01-01T09:00");
+  await page.getByRole("button", { name: "Create batch" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Batch created" })).toBeVisible();
+
+  await signIn(page, baseURL, "rita", "agent-reviewers", messyAccount);
+  await page.goto("/certifications");
+  await page.getByRole("row").filter({ hasText: "Agent Ownership" }).filter({ hasText: agent }).getByRole("link", { name: "Open item" }).click();
+  await expect(page.locator(".access-path").first()).toContainText("1 declared");
+  await page.getByLabel(/declared, not verified/).check();
+  await page.getByLabel(/Reason/).fill("The billing role should not have full access");
+  await page.getByRole("button", { name: "Reject" }).click();
+  await page.getByRole("button", { name: "Suspend agent" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Your decision is recorded." })).toBeVisible();
+
+  // The question is settled, and what is left says why the agent can no longer call anything.
+  await signIn(page, baseURL, "bea", "analysts", messyAccount);
+  await page.goto("/risk");
+  await expect(page.getByText(/findings match/)).toBeVisible();
+  await expect(uncertified).toHaveCount(0);
+  await trace(page, "E1", agent);
+  await expect(page.locator(".access-path").first()).toContainText("Principal Not Effective");
 });

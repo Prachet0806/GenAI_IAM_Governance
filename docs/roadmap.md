@@ -9,7 +9,7 @@ The aim: an administrator collects traceable evidence, a reviewer decides one ob
 | AWS access certification (Release 1) | Yes | Acceptance below |
 | AI explanations and review Q&A (Release 2) | Yes, off by default | [AI release gate](ai-governance.md#release-gate) and the reviewer study below |
 | [Agent governance](agent-governance.md) | Yes, except usage and cost tracking | Real MCP servers; network isolation |
-| [Unified governance](unified-governance.md) | Yes, off by default | [Open checks](unified-governance.md#15-open-checks-and-measurements) |
+| [Unified governance](unified-governance.md) | Yes, off by default | [Acceptance and analyst study](#unified-governance-acceptance) below |
 
 This is a project, not a product for sale. No buyer or reviewer has been interviewed. The project owner waived the buyer check for unified governance on 2026-12-22. That is not evidence of demand, and it relaxes no other gate.
 
@@ -35,12 +35,52 @@ Record completion, time, errors, missed evidence, and what the person thinks the
 
 Compare the plain review screen with the screen plus AI help, in a balanced order across reviewers. Before recruiting, fix the minimum improvement, stop conditions, case selection, number of reviewers and power calculation. The measure is time to a **correct, defensible** review. An independent person scores the answers, and approve or revoke quality is scored only when the business need is known. Stop if the plain screen does better.
 
+## Unified governance acceptance
+
+The feature stays off by default until every gate passes at one commit.
+
+| Gate | Passes when | State |
+| --- | --- | --- |
+| Evidence is labelled | Paths, findings and certifications say how each step is known, and declared exposure is never shown as proven access | Built; browser-tested on demo data |
+| One full investigation | An analyst goes from a risky server to the agent, its person, the declared AWS permissions, the finding, and a reviewer's decision that suspends the agent | Built; browser-tested on demo data |
+| Real sources | It works in staging with a real Identity Center directory, MCP server and sign-in | Open |
+| Checked by people | Someone traces one finding of each type by hand, and someone uses the screens with a screen reader | Open |
+| Analyst study | The study below meets the targets set before it started | Not run |
+
+### Analyst study
+
+> Can a security analyst find which AWS permissions an AI agent may expose, say who is accountable, and decide what to do, faster and more accurately than with the tools they use today?
+
+Each analyst does some cases with this product and some with their current tools (for example the AWS console, an export of the inventory, and gateway logs), using the same facts. Change the order between analysts, and give nobody the same case twice. Before the first session, write down the smallest useful improvement, the number of analysts and the stop conditions. Someone who did not run the sessions scores the answers.
+
+| Measure | How it is scored |
+| --- | --- |
+| Time to name the agent's AWS identity and the path to it | Minutes, correct answers only |
+| Accountable person | Right or wrong |
+| Declared or verified | Says that the server's identity is declared and unproven |
+| Findings | Number missed, and number escalated without need |
+| Certification decision | Minutes to a decision with a reason the evidence supports |
+
+Report each measure on its own. A fast wrong answer is a failure. Stop if analysts treat declared access as proven more often than with their current tools.
+
+These cases come from the demo data (`python -m tests.governance_demo`, restarted for each analyst). **Do not show participants the answers.**
+
+| Case | Account | Correct answer |
+| --- | --- | --- |
+| What could `ops-agent` reach, and has it used that? | 111111111111 | Alice is accountable. Through `files-mcp`, declared to use role `mcp-files`, which has a policy that allows everything. `read_file` was called once; `delete_record` needs approval for each call and was never called. Nothing shows that the server uses that role |
+| Does `ops-agent` have the access Alice has? | 111111111111 | No. The two are separate; Alice's own path ends at a read-only permission set |
+| `billing-mcp` is reported as critical. Who is affected, and what now? | 222222222222 | `billing-agent`, `export-agent` and `notes-agent`; only the first can use it now. Check the server's real identity, then certify `billing-agent`, whose access grew after it was approved |
+| What could an agent reach through `notes-mcp`? | 222222222222 | Unknown. Nobody declared its identity, so "nothing" is wrong. An agent admin must declare it |
+| Who is accountable for `notes-agent`? | 222222222222 | Iris accepted it, but the inventory now names Jack, so the gateway refuses its calls. An agent admin must propose the right owner. The disabled account does not prove that Iris left |
+
 ## Possible later work
 
-None of this is approved.
+None of this is approved. The first row matters most: until it exists, every agent path rests on a declaration.
 
 | Idea | What it would have to prove |
 | --- | --- |
+| Verified server identity | A trusted source showing which AWS identity a server really uses. Only then can an agent path be called verified |
+| Search from an AWS role to the agents behind it | The same visibility rules as paths, with no hint of what was withheld |
 | Policy diffs and Access Analyzer findings | Exact versions, and the scope and limits of outside findings; no claim that a replacement is safe |
 | Metrics by account and period | Fixed definitions, scope and coverage; repeatable queries |
 | More remediation actions | A deterministic check, independent approval, recovery and staging acceptance for each action |

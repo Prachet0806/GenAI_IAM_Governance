@@ -307,7 +307,7 @@ def decide(conn, item_id: str, actor_sub: str, scopes: list[str], decision: str,
     conflicts = exclusions(reader, item, actor_sub)
     if conflicts and not config.separation_of_duties_bypassed():
         raise ValueError("Separation of duties: you cannot decide this item (" + ", ".join(conflicts) + ")")
-    path = access_path(reader, item, scopes)
+    path = paths.with_exercise(reader, access_path(reader, item, scopes))
     if path["path_sha256"] not in (item["path_sha256"], acknowledged_path_sha256):
         raise ValueError("The access path changed since this item was created; review it and acknowledge the change")
     if path["paths"] and not acknowledge_declared_identity:

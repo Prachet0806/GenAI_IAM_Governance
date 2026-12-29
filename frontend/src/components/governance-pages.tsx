@@ -16,7 +16,7 @@ const KIND: Record<string, string> = {
 };
 const KIND_MEANING: Record<string, string> = {
   DECLARED_EXPOSURE: "If the declared configuration is true, the agent can reach this grant through tools it holds now. Nothing has verified that the server uses this identity.",
-  STANDING_AUTHORITY: "Every step is established by collected evidence.",
+  STANDING_AUTHORITY: "Every step is established by collected evidence, or by an identity link that two people confirmed.",
 };
 const EDGE: Record<string, string> = {
   ACCOUNTABLE_OWNER: "Is accountable for",
@@ -30,6 +30,23 @@ const EDGE: Record<string, string> = {
   MEMBER_OF: "Is a member of",
   IDC_ASSIGNMENT: "Is assigned the permission set",
 };
+/** How a step is known. Whether it still holds is its status, which is separate. */
+const EVIDENCE: Record<string, string> = {
+  OBSERVED: "Read from AWS, the AI inventory or this system's own records.",
+  DECLARED: "A person entered this. Nothing has checked it against a real system.",
+  VERIFIED: "Checked against a trusted source. Nothing produces this today.",
+  EXERCISED: "The agent called this tool successfully through the gateway. That does not show that AWS access was used, or that it is still there.",
+  UNKNOWN: "This step is needed, but there is no usable evidence for it.",
+};
+const DECLARED_TABLES = ["governance_runtime_identity_claims", "governance_identity_links", "gateway_upstream_config_events"];
+// A policy that could not be read is no more known than a missing one.
+const noEvidence = (hop: Row) => hop.claim_status === "UNKNOWN" || hop.interpretation === "UNANALYZABLE";
+const evidenceOf = (hop: Row) => noEvidence(hop) || !hop.provenance ? "UNKNOWN"
+  : hop.provenance === "DECLARED" || hop.provenance === "VERIFIED" ? String(hop.provenance) : "OBSERVED";
+const evidenceOfRow = (source: Row) => DECLARED_TABLES.includes(String(source.table)) ? "DECLARED" : "OBSERVED";
+/** A finding is only as strong as its weakest evidence. */
+const evidenceOfFinding = (finding: Row) => rowsOf(finding, "non_current_hops").some(noEvidence) ? "UNKNOWN"
+  : rowsOf(finding, "sources").some((source) => evidenceOfRow(source) === "DECLARED") ? "DECLARED" : "OBSERVED";
 const EXCLUDED: Record<string, string> = {
   AGENT_OWNER: "you own this agent or are proposed as its owner",
   DELEGATION_GRANTOR: "you granted the delegation",
@@ -96,15 +113,18 @@ function Pager({ offset, limit, next, busy, onPage }: { offset: number; limit: n
 
 // --- one path, hop by hop ---
 
-function Hop({ hop }: { hop: Row }) {
+/** `calls` is null if no successful call is recorded, and undefined where that was not looked up. */
+function Hop({ hop, calls }: { hop: Row; calls?: Row | null }) {
   const source = hop.source as Row | null;
+  const state = evidenceOf(hop);
   const evidence = (hop.evidence as Row | undefined) ?? {};
   // A tool is drawn as provided by its server, so that hop reads against the direction of the path.
   return <li className="timeline-item"><span className="timeline-dot" aria-hidden="true"/><div>
     <div className="timeline-title">{nodeName(hop.from)} <span className="hop-edge">{EDGE[String(hop.edge_type)] ?? pretty(hop.edge_type)}</span> {nodeName(hop.to)}</div>
-    <div className="hop-status"><StatusBadge value={hop.claim_status}/>{hop.interpretation === "POSSIBLE" && <StatusBadge value="POSSIBLE"/>}
+    <div className="hop-status"><StatusBadge value={state}/>{state !== "UNKNOWN" && <StatusBadge value={hop.claim_status}/>}{calls && <StatusBadge value="EXERCISED"/>}{(hop.interpretation === "POSSIBLE" || hop.interpretation === "UNANALYZABLE") && <StatusBadge value={hop.interpretation}/>}
       {Boolean(hop.status_reason) && <span className="secondary">{pretty(hop.status_reason)}</span>}</div>
-    <div className="timeline-meta">{hop.provenance ? `${pretty(hop.provenance)} evidence` : "No evidence"}{source && <> · {displayDate(source.as_of)} · <span className="mono">{text(source.table)} {text(source.key)}</span></>}</div>
+    {calls !== undefined && <div className="secondary">{calls ? `Successful calls through the gateway: ${text(calls.calls)}, last on ${displayDate(calls.last_at)}. This does not show that AWS access was used.` : "No successful call through the gateway is recorded."}</div>}
+    <div className="timeline-meta">{hop.provenance ? `${pretty(hop.provenance)} evidence${evidence.confirmed_by ? `, confirmed by ${text(evidence.confirmed_by)}` : ""}` : "No evidence"}{source && <> · {displayDate(source.as_of)} · <span className="mono">{text(source.table)} {text(source.key)}</span></>}</div>
     {Boolean(evidence.statement) && <details className="event-details"><summary>Policy statement</summary><pre className="policy" tabIndex={0}>{JSON.stringify(evidence.statement, null, 2)}</pre></details>}
   </div></li>;
 }
@@ -118,12 +138,13 @@ function AccessPath({ path, open }: { path: Row; open: boolean }) {
   const end = last.edge_type === "STATEMENT_MATCH" ? last.from : last.to ?? last.from; // the policy says more than a statement number
   const list = (value: unknown, name = pretty as (item: string) => string) => ((value as string[] | undefined) ?? []).map(name).join(", ") || "None";
   const window = path.as_of_window as Row | null;
+  const states = Object.keys(EVIDENCE).map((state) => [state, hops.filter((hop) => evidenceOf(hop) === state).length] as const).filter(([, count]) => count);
   return <details className="access-path" open={open}><summary>
     <StatusBadge value={path.status}/><span className="status-badge neutral">{KIND[String(path.path_kind)] ?? pretty(path.path_kind)}</span>
     {severity ? <StatusBadge value={severity}/> : null}<strong>{nodeName(hops[0].from ?? hops[0].to)} to {nodeName(end)}{tool ? ` through ${nodeName(tool)}` : ""}</strong></summary>
     {broken.length > 0 && <div className="notice warning"><strong>This path is not current, but the access may still exist.</strong> {broken.map((hop) => `${EDGE[String(hop.edge_type)] ?? pretty(hop.edge_type)}: ${pretty(hop.status_reason ?? hop.interpretation)}`).join(". ")}.</div>}
-    <ol className="timeline" aria-label="Path steps">{hops.map((hop, index) => <Hop hop={hop} key={index}/>)}</ol>
-    <dl className="evidence-list compact-evidence">{field("Conditions", list(path.conditions))}{field("Not evaluated or verified", list(path.limitations, limitation))}{field("Evidence from", window ? `${displayDate(window.oldest)} to ${displayDate(window.newest)}` : null)}{path.terminal ? field("Ends at", "An identity outside AWS") : null}{field("Path hash", path.path_sha256, true)}</dl>
+    <ol className="timeline" aria-label="Path steps">{hops.map((hop, index) => <Hop hop={hop} calls={hop.edge_type === "DELEGATED" ? path.exercised as Row | null | undefined : undefined} key={index}/>)}</ol>
+    <dl className="evidence-list compact-evidence">{field("How the steps are known", states.map(([state, count]) => `${count} ${state.toLowerCase()}`).join(", "))}{field("Conditions", list(path.conditions))}{field("Not evaluated or verified", list(path.limitations, limitation))}{field("Evidence from", window ? `${displayDate(window.oldest)} to ${displayDate(window.newest)}` : null)}{path.terminal ? field("Ends at", "An identity outside AWS") : null}{field("Path hash", path.path_sha256, true)}</dl>
   </details>;
 }
 
@@ -133,6 +154,7 @@ export function PathList({ result }: { result: Row }) {
   const kind = String(result.path_kind);
   return <div className="stack">
     <p className="subhead">{KIND_MEANING[kind]}</p>
+    <details className="event-details"><summary>What the evidence labels mean</summary><dl className="evidence-list compact-evidence">{Object.entries(EVIDENCE).map(([state, meaning]) => field(pretty(state), meaning))}</dl></details>
     {Boolean(result.truncated) && <div className="notice warning">There are more paths than can be shown. The most severe are listed first, and this list is incomplete.</div>}
     {found.length === 0 && <EmptyState title="No path to show" detail={text(result.notice)}/>}
     {found.slice(0, shown).map((path, index) => <AccessPath path={path} open={index === 0} key={`${text(path.path_sha256)}-${index}`}/>)}
@@ -280,8 +302,42 @@ const SCALES = [
 ];
 const scaleName = (scale: unknown) => SCALES.find((item) => item.scale === scale)?.label ?? pretty(scale);
 
-export function Finding({ finding, mayAcknowledge }: { finding: Row; mayAcknowledge: boolean }) {
+const PAGES: Record<string, { label: string; needs: string }> = {
+  "/campaigns": { label: "Campaigns", needs: "campaigns:manage" },
+  "/certifications": { label: "Certification", needs: "certifications:read" },
+  "/blueprints": { label: "AI Blueprints", needs: "blueprints:read" },
+  "/agents": { label: "the agent", needs: "agents:read" },
+  "/identity-links": { label: "Identity explorer", needs: "identity_links:manage" },
+  "/server-identities": { label: "Server identities", needs: "runtime_identities:declare" },
+  "/freshness": { label: "Evidence freshness", needs: "governance_findings:read" },
+};
+const REVIEW_GRANT = { who: "Campaign admin", what: "Put the grant in an access review campaign, so that a reviewer decides whether to keep it.", page: "/campaigns" };
+const LINK_OWNER = { who: "Governance analyst", what: "Propose the owner's IAM or Identity Center user as a link. A second analyst confirms it.", page: "/identity-links" };
+/** Who can act on each type, and how. The link shows only for people who can open it. */
+const NEXT: Record<string, { who: string; what: string; page?: string }> = {
+  HIGH_RISK_GRANT: REVIEW_GRANT,
+  POSSIBLE_TRUST_PATH: REVIEW_GRANT,
+  GRANT_RISK_UNKNOWN: { ...REVIEW_GRANT, what: "Find out why the policy could not be assessed. Until then, have a reviewer read it in a campaign." },
+  EVIDENCE_NOT_CURRENT: { who: "Platform operator", what: "Run the scan again and check that it completes. Do not read an old result as removed access.", page: "/freshness" },
+  TOOL_NOT_ATTESTED: { who: "Blueprint approver", what: "Read what the tool does, then attest its capability or dispute it.", page: "/blueprints" },
+  TOOL_DISPUTED: { who: "Blueprint approver", what: "Settle the dispute with a new attestation, or publish a Blueprint without the tool.", page: "/blueprints" },
+  BLUEPRINT_NOT_EFFECTIVE: { who: "Blueprint author", what: "Draft a version that matches the inventory, for a different person to approve.", page: "/blueprints" },
+  DELEGATION_EXPIRING: { who: "Agent owner", what: "Grant a new delegation if the agent still needs these tools. Otherwise let it end.", page: "/agents" },
+  DELEGATION_INVALID: { who: "Agent owner", what: "Fix the reason shown, or revoke the delegation.", page: "/agents" },
+  OWNER_CHANGED: { who: "Agent admin", what: "Propose the right owner, or correct the inventory. The new owner must accept and delegate again.", page: "/agents" },
+  SERVER_HIGH_SEVERITY_IDENTITY: { who: "Campaign admin", what: "First check which identity the server really uses. Then have the agents that use this server certified, or have the identity's policies reviewed in a campaign.", page: "/certifications" },
+  SERVER_IDENTITY_UNKNOWN: { who: "Agent admin", what: "Declare which identity the server signs in as. Until then, nobody can say what the agents that use it could reach.", page: "/server-identities" },
+  UPSTREAM_CREDENTIAL_SHARED: { who: "Platform operator", what: "Give each MCP server its own gateway credential." },
+  ACCESS_NOT_CERTIFIED: { who: "Campaign admin", what: "Create a certification batch. The reviewer approves the new access, or rejects it, which suspends the agent or revokes the delegation.", page: "/certifications" },
+  OWNER_IDENTITY_NOT_LINKED: LINK_OWNER,
+  OWNER_IDENTITY_LINK_REVOKED: LINK_OWNER,
+  OWNER_IDENTITY_DISABLED: { who: "Agent admin", what: "Ask the directory team why the account is disabled. If someone else should own the agent, propose them.", page: "/agents" },
+};
+const AGENTS_SHOWN = 10;
+
+export function Finding({ finding }: { finding: Row }) {
   const { message, saving, run } = useAction();
+  const me = useMe();
   const [note, setNote] = useState("");
   const subject = finding.subject as Row;
   const objects = rowsOf(finding, "objects");
@@ -290,20 +346,24 @@ export function Finding({ finding, mayAcknowledge }: { finding: Row; mayAcknowle
   const person = [subject, ...objects].find((item) => item.type === "HUMAN");
   const broken = rowsOf(finding, "non_current_hops");
   const id = `ack-${text(finding.finding_key)}`;
+  const state = evidenceOfFinding(finding);
+  const next = NEXT[String(finding.type)];
+  const detail = (finding.detail as Row | undefined) ?? {};
+  const agents = rowsOf(detail, "agents");
   return <details className="access-path"><summary>{severity ? <StatusBadge value={severity.value}/> : <span className="status-badge neutral">No severity</span>}<strong>{text(finding.title)}</strong><span className="secondary">{nodeName(subject)}{objects.length > 0 && ` · ${objects.slice(0, 2).map(nodeName).join(", ")}${objects.length > 2 ? ` and ${objects.length - 2} more` : ""}`}</span>{seen && <span className="status-badge neutral">Seen by {text(seen.actor_sub)}</span>}</summary>
-    <dl className="evidence-list compact-evidence">{field("Severity scale", severity ? `${scaleName(severity.scale)}: ${pretty(severity.value)}` : "This source gives none")}{field("Evidence status", `${pretty(finding.claim_status)}${finding.status_reason ? `: ${pretty(finding.status_reason)}` : ""}`)}{field("Completeness", pretty(finding.completeness))}{finding.path_kind ? field("Path kind", KIND[String(finding.path_kind)]) : null}{field("Evidence hash", finding.evidence_sha256, true)}</dl>
+    {next && <div className="notice"><strong>Next step, for the {next.who.toLowerCase().replace("blueprint", "Blueprint")}:</strong> {next.what}{next.page && can(me, PAGES[next.page].needs) && <> <Link className="row-link" href={next.page === "/agents" ? `/agents/${encodeURIComponent(String(subject.ref))}` : next.page}>Open {PAGES[next.page].label}</Link></>}</div>}
+    <dl className="evidence-list compact-evidence">{field("Rests on", `${pretty(state)} evidence. ${EVIDENCE[state]}`)}{field("Severity scale", severity ? `${scaleName(severity.scale)}: ${pretty(severity.value)}` : "This source gives none")}{field("Evidence status", `${pretty(finding.claim_status)}${finding.status_reason ? `: ${pretty(finding.status_reason)}` : ""}`)}{detail.reason && !finding.status_reason ? field("Reason", pretty(detail.reason)) : null}{Array.isArray(detail.problems) ? field("Problems", detail.problems.join(". ")) : null}{field("Completeness", pretty(finding.completeness))}{finding.path_kind ? field("Path kind", KIND[String(finding.path_kind)]) : null}{field("Evidence hash", finding.evidence_sha256, true)}</dl>
     {broken.length > 0 && <div className="notice warning"><strong>Some evidence is not current, but the access may still exist.</strong> {broken.map((hop) => `${EDGE[String(hop.edge_type)] ?? pretty(hop.edge_type)}: ${pretty(hop.status_reason ?? hop.interpretation)}`).join(". ")}.</div>}
-    <div className="table-wrap" tabIndex={0} role="region" aria-label="Source rows"><table><thead><tr><th>Source row</th><th>Key</th><th>As of</th></tr></thead><tbody>{rowsOf(finding, "sources").map((row, index) => <tr key={index}><td>{text(row.table)}</td><td className="mono">{text(row.key)}</td><td>{displayDate(row.as_of)}</td></tr>)}</tbody></table></div>
-    <div className="decision-actions">{subject.type === "AGENT_PRINCIPAL" && <Link className="button" href={`/access-paths?${new URLSearchParams({ template: "E1", subject: String(subject.ref) })}`}>Show the agent&apos;s paths</Link>}{person && <Link className="button" href={`/access-paths?${new URLSearchParams({ template: "T2", subject: String(person.label) })}`}>Show the person&apos;s paths</Link>}</div>
+    <div className="table-wrap" tabIndex={0} role="region" aria-label="Source rows"><table><thead><tr><th>Source row</th><th>Known by</th><th>Key</th><th>As of</th></tr></thead><tbody>{rowsOf(finding, "sources").map((row, index) => <tr key={index}><td>{text(row.table)}</td><td><StatusBadge value={evidenceOfRow(row)}/></td><td className="mono">{text(row.key)}</td><td>{displayDate(row.as_of)}</td></tr>)}</tbody></table></div>
+    <div className="decision-actions">{agents.slice(0, AGENTS_SHOWN).map((agent) => <Link className="button" key={text(agent.ref)} href={`/access-paths?${new URLSearchParams({ template: "E1", subject: String(agent.ref) })}`}>Show paths of {nodeName(agent)}</Link>)}{agents.length > AGENTS_SHOWN && <span className="secondary">and {agents.length - AGENTS_SHOWN} more agents</span>}{subject.type === "AGENT_PRINCIPAL" && <Link className="button" href={`/access-paths?${new URLSearchParams({ template: "E1", subject: String(subject.ref) })}`}>Show the agent&apos;s paths</Link>}{person && <Link className="button" href={`/access-paths?${new URLSearchParams({ template: "T2", subject: String(person.label) })}`}>Show the person&apos;s paths</Link>}</div>
     {seen && <p className="secondary">{text(seen.actor_sub)} noted on {displayDate(seen.acknowledged_at)}: {text(seen.note)}</p>}
-    {mayAcknowledge && <div className="field form-space"><label htmlFor={id}>Note that you have seen this</label><textarea id={id} className="textarea" maxLength={4000} value={note} onChange={(e) => setNote(e.target.value)}/><span className="secondary">This hides nothing, and ends when the evidence changes.</span>
+    {can(me, "governance_findings:acknowledge") && <div className="field form-space"><label htmlFor={id}>Note that you have seen this</label><textarea id={id} className="textarea" maxLength={4000} value={note} onChange={(e) => setNote(e.target.value)}/><span className="secondary">This hides nothing, and ends when the evidence changes.</span>
       <button className="button align-start" disabled={saving || !note.trim()} onClick={() => void run(`governance/findings/${encodeURIComponent(String(finding.finding_key))}/acknowledge`, { account_id: finding.account_id, evidence_sha256: finding.evidence_sha256, note: note.trim() }, "Recorded.", () => setNote(""))}>Record note</button></div>}
     <ActionNotice message={message} pending={saving}/>
   </details>;
 }
 
 export function RiskCenter() {
-  const me = useMe();
   const { account, setAccount, scopes, ready } = useAccount();
   const [producer, setProducer] = useState("");
   const [severity, setSeverity] = useState("");
@@ -320,7 +380,7 @@ export function RiskCenter() {
       <div className="field"><label htmlFor="risk-severity">Severity</label><select id="risk-severity" className="select" value={severity} onChange={filter(setSeverity)}><option value="">Any</option>{SCALES.map((item) => <optgroup label={item.label} key={item.scale}>{item.values.map((level) => <option key={level} value={`${item.scale}:${level}`}>{`${item.label}: ${pretty(level)}`}</option>)}</optgroup>)}</select></div></div>
       <ErrorBox error={list.error}/>
       {list.data && !list.data.complete && <div className="panel-body"><div className="notice warning">This list is incomplete: a limit was reached.</div></div>}
-      {list.isLoading ? <div className="loading" role="status">Checking evidence…</div> : list.data && <div className="panel-body stack"><p className="secondary" role="status">{text(list.data.total)} findings match.</p>{rows.length === 0 ? <EmptyState title="No findings match" detail={text(list.data.notice)}/> : rows.map((row) => <Finding finding={row} mayAcknowledge={can(me, "governance_findings:acknowledge")} key={text(row.finding_key)}/>)}</div>}
+      {list.isLoading ? <div className="loading" role="status">Checking evidence…</div> : list.data && <div className="panel-body stack"><p className="secondary" role="status">{text(list.data.total)} findings match.</p>{rows.length === 0 ? <EmptyState title="No findings match" detail={text(list.data.notice)}/> : rows.map((row) => <Finding finding={row} key={text(row.finding_key)}/>)}</div>}
       <Pager offset={offset} limit={PAGE} next={list.data?.next_offset} busy={list.isFetching} onPage={setOffset}/></section>
     {unknown.length > 0 && <section className="panel create-panel"><SectionTitle title="Checks that could not be answered" detail="Missing evidence, not a clean result"/><div className="panel-body"><ul className="blocker-list">{unknown.map((row, index) => <li key={index}><div><strong>{nodeName(row.subject)}</strong><p>{pretty(row.type)}: {pretty(row.reason)}</p></div></li>)}</ul></div></section>}
   </>;

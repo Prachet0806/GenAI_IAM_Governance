@@ -123,6 +123,7 @@ def test_every_type_is_produced_and_traces_to_rows(world, center, monkeypatch): 
     assert trust["subject"]["label"] == "deploy" and trust["severity"]["value"] == "HIGH"
     assert (server["path_kind"], server["severity"]["value"]) == ("DECLARED_EXPOSURE", "CRITICAL")
     assert server["objects"][0]["label"] == _arn()
+    assert [item["ref"] for item in server["detail"]["agents"]] == [world["principal"]]  # where to look next
 
     not_linked, expiring = collect("OWNER_IDENTITY_NOT_LINKED", "DELEGATION_EXPIRING")
     assert not_linked["path"] == {"template": "T2", "subject": "alice"}

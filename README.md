@@ -30,9 +30,10 @@ flowchart LR
 ```
 
 - **Evidence is frozen.** A complete scan publishes an immutable snapshot, and each review is pinned to it. A failed scan keeps the old evidence but blocks new campaigns and live remediation.
+- **Reviewers decide one grant at a time.** They see the person, how the grant is attached, the exact policy version and the statement a rule matched. They approve, revoke or raise an exception. With unified governance on, nobody can decide a review of access linked to themselves.
 - **Uncertainty stays visible.** Severity, rule confidence and evidence completeness are separate fields. Missing or unsupported evidence goes to manual review.
-- **Remediation is narrow.** Dry run is the default. Live actions exist only in staging, and only to detach a managed policy from an IAM user or delete a user's inline policy. Production changes are blocked in code.
-- **Exports can be checked.** Auditors get CSV, JSON, evidence and manifest files with SHA-256 hashes.
+- **Remediation is narrow.** The approver must be someone other than the reviewer. Dry run is the default. Live actions exist only in staging, and only to detach a managed policy from an IAM user or delete a user's inline policy. Production changes are blocked in code.
+- **Decisions can be rebuilt.** Auditors can trace a decision to its frozen evidence, and get CSV, JSON, evidence and manifest files with SHA-256 hashes.
 
 ## AI agent and MCP tool security
 
@@ -55,8 +56,8 @@ flowchart LR
 
 - **Tools are pinned by content, not name.** If a tool's description or schema changes, every Blueprint that uses it stops matching until a new version is approved.
 - **No one approves their own work.** A Blueprint needs a different approver, and an agent needs its proposed owner to accept.
-- **Agents never inherit their owner's access.** The owner delegates chosen tools for at most 30 days, with credentials that last 1–60 minutes.
-- **The gateway fails closed.** Every call is decided from current state and recorded before it is forwarded.
+- **Agents never inherit their owner's access.** The owner delegates chosen tools for at most 30 days, with credentials that last 1–60 minutes. A change of owner ends every delegation.
+- **The gateway fails closed.** Every call is checked against the current owner, delegation, Blueprint, tool version, parameters and resource limits, and recorded before it is forwarded. An approval covers one exact call for 24 hours.
 
 Not built: usage and cost tracking. The repository also cannot make the gateway the only network path to your MCP servers; that is a [deployment control](docs/production-readiness.md).
 
@@ -64,7 +65,19 @@ Not built: usage and cost tracking. The repository also cannot make the gateway 
 
 Set `ENABLE_UNIFIED_GOVERNANCE=true` to add access paths, findings, evidence freshness, identity links between people and AWS users, and certification of agents. The views are read-only. Certification is not: rejecting an item suspends that agent or revokes that delegation at once.
 
-An agent's path shows **declared exposure**: what it could reach if the configuration is true. It is never proof of access.
+It is built for one investigation: from a risky MCP server, to the agents that use it, the people accountable for them and the AWS permissions they may expose, and then to the person who can act.
+
+Every step says how it is known:
+
+| Label | Meaning |
+| --- | --- |
+| Observed | Read from AWS, the AI inventory or this system's own records |
+| Declared | A person entered it, and nothing has checked it |
+| Verified | Checked against a trusted source. Nothing produces this yet |
+| Exercised | The agent called this tool successfully. That does not show AWS access was used |
+| Unknown | The step is needed, but there is no usable evidence |
+
+Which AWS identity a server uses is always declared today, so an agent's path is **declared exposure**, never proof of access. Whether analysts find that useful has [not been tested](docs/roadmap.md#analyst-study).
 
 To try it on demo data, run this and open http://localhost:3200 (run `pnpm install` in `frontend/` once first). It has test people to sign in as, and one of each finding in account 222222222222.
 
