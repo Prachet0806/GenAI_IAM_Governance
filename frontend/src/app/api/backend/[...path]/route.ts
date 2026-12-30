@@ -28,7 +28,7 @@ function allowed(path: string[], method: string): boolean {
       /^blueprints\/[^/]+\/compare\/\d+\/\d+$/,
       "agents",
       /^agents\/agt_[0-9a-f]{32}(\/(delegations|delegable|approvals|activity|runtime-summary))?$/,
-      /^governance\/(paths|findings(\/[^/]+)?|freshness|identity-links|certifications(\/[^/]+)?|activity|runtime-identities)$/,
+      /^governance\/(paths|findings(\/[^/]+(\/agents)?)?|freshness|identity-links|certifications(\/[^/]+)?|activity|runtime-identities)$/,
       /^reviews\/[^/]+$/,
       /^reviews\/[^/]+\/history$/,
       /^campaigns\/[^/]+$/,

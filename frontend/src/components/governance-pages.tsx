@@ -38,15 +38,16 @@ const EVIDENCE: Record<string, string> = {
   EXERCISED: "The agent called this tool successfully through the gateway. That does not show that AWS access was used, or that it is still there.",
   UNKNOWN: "This step is needed, but there is no usable evidence for it.",
 };
-const DECLARED_TABLES = ["governance_runtime_identity_claims", "governance_identity_links", "gateway_upstream_config_events"];
-// A policy that could not be read is no more known than a missing one.
-const noEvidence = (hop: Row) => hop.claim_status === "UNKNOWN" || hop.interpretation === "UNANALYZABLE";
-const evidenceOf = (hop: Row) => noEvidence(hop) || !hop.provenance ? "UNKNOWN"
-  : hop.provenance === "DECLARED" || hop.provenance === "VERIFIED" ? String(hop.provenance) : "OBSERVED";
-const evidenceOfRow = (source: Row) => DECLARED_TABLES.includes(String(source.table)) ? "DECLARED" : "OBSERVED";
-/** A finding is only as strong as its weakest evidence. */
-const evidenceOfFinding = (finding: Row) => rowsOf(finding, "non_current_hops").some(noEvidence) ? "UNKNOWN"
-  : rowsOf(finding, "sources").some((source) => evidenceOfRow(source) === "DECLARED") ? "DECLARED" : "OBSERVED";
+/** Who stands behind a declaration. */
+const CONFIRMATION: Record<string, string> = {
+  ONE_PERSON: "entered by one person, confirmed by nobody",
+  TWO_PEOPLE: "entered by one person and confirmed by another",
+  CONFIGURATION: "taken from the gateway's own settings",
+};
+/** The API decides how something is known. Without its answer, nothing is claimed. */
+const basisOf = (item: Row) => String(item.evidence_basis ?? "UNKNOWN");
+const counted = (item: Row, order = Object.keys(EVIDENCE)) => order.map((state) => [state.toLowerCase(), Number((item.evidence_summary as Row | undefined)?.[state.toLowerCase()] ?? 0)] as const)
+  .filter(([, count]) => count).map(([state, count]) => `${count} ${state}`).join(", ") || "None recorded";
 const EXCLUDED: Record<string, string> = {
   AGENT_OWNER: "you own this agent or are proposed as its owner",
   DELEGATION_GRANTOR: "you granted the delegation",
@@ -116,15 +117,15 @@ function Pager({ offset, limit, next, busy, onPage }: { offset: number; limit: n
 /** `calls` is null if no successful call is recorded, and undefined where that was not looked up. */
 function Hop({ hop, calls }: { hop: Row; calls?: Row | null }) {
   const source = hop.source as Row | null;
-  const state = evidenceOf(hop);
+  const state = basisOf(hop);
   const evidence = (hop.evidence as Row | undefined) ?? {};
   // A tool is drawn as provided by its server, so that hop reads against the direction of the path.
   return <li className="timeline-item"><span className="timeline-dot" aria-hidden="true"/><div>
     <div className="timeline-title">{nodeName(hop.from)} <span className="hop-edge">{EDGE[String(hop.edge_type)] ?? pretty(hop.edge_type)}</span> {nodeName(hop.to)}</div>
     <div className="hop-status"><StatusBadge value={state}/>{state !== "UNKNOWN" && <StatusBadge value={hop.claim_status}/>}{calls && <StatusBadge value="EXERCISED"/>}{(hop.interpretation === "POSSIBLE" || hop.interpretation === "UNANALYZABLE") && <StatusBadge value={hop.interpretation}/>}
       {Boolean(hop.status_reason) && <span className="secondary">{pretty(hop.status_reason)}</span>}</div>
-    {calls !== undefined && <div className="secondary">{calls ? `Successful calls through the gateway: ${text(calls.calls)}, last on ${displayDate(calls.last_at)}. This does not show that AWS access was used.` : "No successful call through the gateway is recorded."}</div>}
-    <div className="timeline-meta">{hop.provenance ? `${pretty(hop.provenance)} evidence${evidence.confirmed_by ? `, confirmed by ${text(evidence.confirmed_by)}` : ""}` : "No evidence"}{source && <> · {displayDate(source.as_of)} · <span className="mono">{text(source.table)} {text(source.key)}</span></>}</div>
+    {calls !== undefined && <div className="secondary">{calls ? `Successful calls through the gateway under this delegation: ${text(calls.calls)}, last on ${displayDate(calls.last_at)}. This does not show that AWS access was used.` : "No successful call through the gateway is recorded for this delegation."}</div>}
+    <div className="timeline-meta">{hop.provenance ? `${pretty(hop.provenance)} evidence${source?.confirmation ? `, ${CONFIRMATION[String(source.confirmation)]}` : ""}${evidence.confirmed_by ? ` (${text(evidence.confirmed_by)})` : ""}` : "No evidence"}{source && <> · {displayDate(source.as_of)} · <span className="mono">{text(source.table)} {text(source.key)}</span></>}</div>
     {Boolean(evidence.statement) && <details className="event-details"><summary>Policy statement</summary><pre className="policy" tabIndex={0}>{JSON.stringify(evidence.statement, null, 2)}</pre></details>}
   </div></li>;
 }
@@ -138,13 +139,12 @@ function AccessPath({ path, open }: { path: Row; open: boolean }) {
   const end = last.edge_type === "STATEMENT_MATCH" ? last.from : last.to ?? last.from; // the policy says more than a statement number
   const list = (value: unknown, name = pretty as (item: string) => string) => ((value as string[] | undefined) ?? []).map(name).join(", ") || "None";
   const window = path.as_of_window as Row | null;
-  const states = Object.keys(EVIDENCE).map((state) => [state, hops.filter((hop) => evidenceOf(hop) === state).length] as const).filter(([, count]) => count);
   return <details className="access-path" open={open}><summary>
     <StatusBadge value={path.status}/><span className="status-badge neutral">{KIND[String(path.path_kind)] ?? pretty(path.path_kind)}</span>
     {severity ? <StatusBadge value={severity}/> : null}<strong>{nodeName(hops[0].from ?? hops[0].to)} to {nodeName(end)}{tool ? ` through ${nodeName(tool)}` : ""}</strong></summary>
     {broken.length > 0 && <div className="notice warning"><strong>This path is not current, but the access may still exist.</strong> {broken.map((hop) => `${EDGE[String(hop.edge_type)] ?? pretty(hop.edge_type)}: ${pretty(hop.status_reason ?? hop.interpretation)}`).join(". ")}.</div>}
     <ol className="timeline" aria-label="Path steps">{hops.map((hop, index) => <Hop hop={hop} calls={hop.edge_type === "DELEGATED" ? path.exercised as Row | null | undefined : undefined} key={index}/>)}</ol>
-    <dl className="evidence-list compact-evidence">{field("How the steps are known", states.map(([state, count]) => `${count} ${state.toLowerCase()}`).join(", "))}{field("Conditions", list(path.conditions))}{field("Not evaluated or verified", list(path.limitations, limitation))}{field("Evidence from", window ? `${displayDate(window.oldest)} to ${displayDate(window.newest)}` : null)}{path.terminal ? field("Ends at", "An identity outside AWS") : null}{field("Path hash", path.path_sha256, true)}</dl>
+    <dl className="evidence-list compact-evidence">{field("How the steps are known", counted(path))}{field("Conditions", list(path.conditions))}{field("Not evaluated or verified", list(path.limitations, limitation))}{field("Evidence from", window ? `${displayDate(window.oldest)} to ${displayDate(window.newest)}` : null)}{path.terminal ? field("Ends at", "An identity outside AWS") : null}{field("Path hash", path.path_sha256, true)}</dl>
   </details>;
 }
 
@@ -313,8 +313,10 @@ const PAGES: Record<string, { label: string; needs: string }> = {
 };
 const REVIEW_GRANT = { who: "Campaign admin", what: "Put the grant in an access review campaign, so that a reviewer decides whether to keep it.", page: "/campaigns" };
 const LINK_OWNER = { who: "Governance analyst", what: "Propose the owner's IAM or Identity Center user as a link. A second analyst confirms it.", page: "/identity-links" };
-/** Who can act on each type, and how. The link shows only for people who can open it. */
-const NEXT: Record<string, { who: string; what: string; page?: string }> = {
+type Step = { who: string; what: string; page?: string; state?: (affected: Row) => string };
+const certifiedOf = (affected: Row) => `${text(affected.certified)} of ${text(affected.total)} agents have an approval that covers their access.`;
+/** Who can act on each type, and how. Different people do different steps. The link shows only for people who can open it. */
+const NEXT: Record<string, Step | Step[]> = {
   HIGH_RISK_GRANT: REVIEW_GRANT,
   POSSIBLE_TRUST_PATH: REVIEW_GRANT,
   GRANT_RISK_UNKNOWN: { ...REVIEW_GRANT, what: "Find out why the policy could not be assessed. Until then, have a reviewer read it in a campaign." },
@@ -325,15 +327,63 @@ const NEXT: Record<string, { who: string; what: string; page?: string }> = {
   DELEGATION_EXPIRING: { who: "Agent owner", what: "Grant a new delegation if the agent still needs these tools. Otherwise let it end.", page: "/agents" },
   DELEGATION_INVALID: { who: "Agent owner", what: "Fix the reason shown, or revoke the delegation.", page: "/agents" },
   OWNER_CHANGED: { who: "Agent admin", what: "Propose the right owner, or correct the inventory. The new owner must accept and delegate again.", page: "/agents" },
-  SERVER_HIGH_SEVERITY_IDENTITY: { who: "Campaign admin", what: "First check which identity the server really uses. Then have the agents that use this server certified, or have the identity's policies reviewed in a campaign.", page: "/certifications" },
-  SERVER_IDENTITY_UNKNOWN: { who: "Agent admin", what: "Declare which identity the server signs in as. Until then, nobody can say what the agents that use it could reach.", page: "/server-identities" },
+  SERVER_HIGH_SEVERITY_IDENTITY: [
+    { who: "Agent admin", what: "Find out which identity the server really uses, and replace the declaration if it is wrong.", page: "/server-identities", state: () => "Not verified. Nothing in this system can verify it, so the exposure stays declared whatever happens in the next steps." },
+    { who: "Campaign admin", what: "Have the agents that use this server certified.", page: "/certifications", state: (affected) => `${certifiedOf(affected)} A certification does not verify the server's identity.` },
+    { who: "Campaign admin", what: "Have the identity's policies reviewed in a campaign, and access that nobody needs removed.", page: "/campaigns" },
+  ],
+  SERVER_IDENTITY_UNKNOWN: [
+    { who: "Agent admin", what: "Declare which identity the server signs in as.", page: "/server-identities", state: () => "Missing. Until then, nobody can say what the agents that use this server could reach." },
+    { who: "Campaign admin", what: "Then have the agents that use this server certified.", page: "/certifications", state: (affected) => `${certifiedOf(affected)} Decide these after the first step, because the access cannot be shown yet.` },
+  ],
   UPSTREAM_CREDENTIAL_SHARED: { who: "Platform operator", what: "Give each MCP server its own gateway credential." },
   ACCESS_NOT_CERTIFIED: { who: "Campaign admin", what: "Create a certification batch. The reviewer approves the new access, or rejects it, which suspends the agent or revokes the delegation.", page: "/certifications" },
   OWNER_IDENTITY_NOT_LINKED: LINK_OWNER,
   OWNER_IDENTITY_LINK_REVOKED: LINK_OWNER,
   OWNER_IDENTITY_DISABLED: { who: "Agent admin", what: "Ask the directory team why the account is disabled. If someone else should own the agent, propose them.", page: "/agents" },
 };
-const AGENTS_SHOWN = 10;
+const CLEARS: Record<string, string> = {
+  SERVER_HIGH_SEVERITY_IDENTITY: "This finding stays until the declared identity holds no grant of high or critical severity, or another identity is declared. Certifying agents or recording a note does not close it.",
+  SERVER_IDENTITY_UNKNOWN: "This finding stays until the server has a declaration that can be used. Certifying agents or recording a note does not close it.",
+};
+
+function NextSteps({ finding, affected }: { finding: Row; affected: Row }) {
+  const me = useMe();
+  const next = NEXT[String(finding.type)];
+  if (!next) return null;
+  const steps = Array.isArray(next) ? next : [next];
+  const role = (who: string) => who.toLowerCase().replace("blueprint", "Blueprint");
+  const link = (step: Step) => step.page && can(me, PAGES[step.page].needs) && <> <Link className="row-link" href={step.page === "/agents" ? `/agents/${encodeURIComponent(String((finding.subject as Row).ref))}` : step.page}>Open {PAGES[step.page].label}</Link></>;
+  return <div className="notice">{steps.length === 1
+    ? <><strong>Next step, for the {role(steps[0].who)}:</strong> {steps[0].what}{link(steps[0])}</>
+    : <ol className="step-list" aria-label="Next steps">{steps.map((step, index) => <li key={index}><strong>Step {index + 1}, for the {role(step.who)}:</strong> {step.what}{link(step)}{step.state && <div className="secondary">{step.state(affected)}</div>}</li>)}</ol>}
+    {CLEARS[String(finding.type)] && <p>{CLEARS[String(finding.type)]}</p>}</div>;
+}
+
+const GATEWAY: Record<string, string> = { ALLOWED: "Would allow calls", REFUSED: "Would refuse calls" };
+const CERTIFIED: Record<string, string> = { CERTIFIED: "Approved", ACCESS_GREW: "Access grew after approval", NOT_CERTIFIED: "No approval covers it" };
+
+/** Every agent behind a finding about a server, a page at a time. */
+function AffectedAgents({ finding }: { finding: Row }) {
+  const [filters, setFilters] = useState({ gateway: "", certification: "", called: "", owner: "" });
+  const [owner, setOwner] = useState("");
+  const [offset, setOffset] = useState(0);
+  const id = String(finding.finding_key);
+  const list = useData<Row>("finding-agents", `governance/findings/${encodeURIComponent(id)}/agents?${new URLSearchParams({ account_id: String(finding.account_id), limit: String(PAGE), offset: String(offset), ...Object.fromEntries(Object.entries(filters).filter(([, value]) => value)) })}`);
+  const rows = rowsOf(list.data, "agents");
+  const set = (name: keyof typeof filters, value: string) => { setFilters({ ...filters, [name]: value }); setOffset(0); };
+  const choice = (name: keyof typeof filters, label: string, options: [string, string][]) => <div className="field"><label htmlFor={`${name}-${id}`}>{label}</label><select id={`${name}-${id}`} className="select" value={filters[name]} onChange={(e) => set(name, e.target.value)}><option value="">Any</option>{options.map(([value, shown]) => <option key={value} value={value}>{shown}</option>)}</select></div>;
+  return <div className="form-space">
+    <form className="filters" onSubmit={(event) => { event.preventDefault(); set("owner", owner.trim()); }}>
+      {choice("gateway", "Gateway now", Object.entries(GATEWAY))}{choice("certification", "Certification", Object.entries(CERTIFIED))}{choice("called", "Successful calls", [["true", "Has called"], ["false", "Has never called"]])}
+      <div className="field"><label htmlFor={`owner-${id}`}>Accountable person</label><input id={`owner-${id}`} className="input" value={owner} maxLength={255} onChange={(e) => setOwner(e.target.value)}/></div><button className="button">Filter</button></form>
+    <ErrorBox error={list.error}/>
+    {list.isLoading ? <div className="loading" role="status">Loading agents…</div> : list.data && <><p className="secondary" role="status">Agents that match: {text(list.data.total)}. {text(list.data.notice)}</p>{rows.length === 0 ? <EmptyState title="No agents match"/> : <div className="table-wrap" tabIndex={0} role="region" aria-label="Affected agents table"><table><thead><tr><th>Agent</th><th>Accountable</th><th>Gateway now</th><th>Certification</th><th>Successful calls</th></tr></thead><tbody>{rows.map((row) => { const agent = row.agent as Row; const reasons = [...new Set(rowsOf(row, "delegations").map((item) => item.status_reason).filter(Boolean))]; return <tr key={text(agent.ref)}>
+      <td><Link className="row-link" href={`/access-paths?${new URLSearchParams({ template: "E1", subject: String(agent.ref) })}`}>Show paths of {nodeName(agent)}</Link></td><td>{text(row.owner_sub)}</td>
+      <td>{GATEWAY[String(row.gateway)]}{reasons.length > 0 && <div className="secondary">{reasons.map(pretty).join(", ")}</div>}</td><td>{CERTIFIED[String(row.certification)]}</td><td>{Number(row.successful_calls) ? <>{text(row.successful_calls)}<div className="secondary">Last {displayDate(row.last_success_at)}</div></> : "None recorded"}</td></tr>; })}</tbody></table></div>}</>}
+    <Pager offset={offset} limit={PAGE} next={list.data?.next_offset} busy={list.isFetching} onPage={setOffset}/>
+  </div>;
+}
 
 export function Finding({ finding }: { finding: Row }) {
   const { message, saving, run } = useAction();
@@ -346,16 +396,17 @@ export function Finding({ finding }: { finding: Row }) {
   const person = [subject, ...objects].find((item) => item.type === "HUMAN");
   const broken = rowsOf(finding, "non_current_hops");
   const id = `ack-${text(finding.finding_key)}`;
-  const state = evidenceOfFinding(finding);
-  const next = NEXT[String(finding.type)];
+  const [listed, setListed] = useState(false);
   const detail = (finding.detail as Row | undefined) ?? {};
-  const agents = rowsOf(detail, "agents");
+  const affected = detail.affected_agents as Row | undefined;
   return <details className="access-path"><summary>{severity ? <StatusBadge value={severity.value}/> : <span className="status-badge neutral">No severity</span>}<strong>{text(finding.title)}</strong><span className="secondary">{nodeName(subject)}{objects.length > 0 && ` · ${objects.slice(0, 2).map(nodeName).join(", ")}${objects.length > 2 ? ` and ${objects.length - 2} more` : ""}`}</span>{seen && <span className="status-badge neutral">Seen by {text(seen.actor_sub)}</span>}</summary>
-    {next && <div className="notice"><strong>Next step, for the {next.who.toLowerCase().replace("blueprint", "Blueprint")}:</strong> {next.what}{next.page && can(me, PAGES[next.page].needs) && <> <Link className="row-link" href={next.page === "/agents" ? `/agents/${encodeURIComponent(String(subject.ref))}` : next.page}>Open {PAGES[next.page].label}</Link></>}</div>}
-    <dl className="evidence-list compact-evidence">{field("Rests on", `${pretty(state)} evidence. ${EVIDENCE[state]}`)}{field("Severity scale", severity ? `${scaleName(severity.scale)}: ${pretty(severity.value)}` : "This source gives none")}{field("Evidence status", `${pretty(finding.claim_status)}${finding.status_reason ? `: ${pretty(finding.status_reason)}` : ""}`)}{detail.reason && !finding.status_reason ? field("Reason", pretty(detail.reason)) : null}{Array.isArray(detail.problems) ? field("Problems", detail.problems.join(". ")) : null}{field("Completeness", pretty(finding.completeness))}{finding.path_kind ? field("Path kind", KIND[String(finding.path_kind)]) : null}{field("Evidence hash", finding.evidence_sha256, true)}</dl>
+    <NextSteps finding={finding} affected={affected ?? {}}/>
+    <dl className="evidence-list compact-evidence">{field("Rests on", `${pretty(basisOf(finding))} evidence. ${EVIDENCE[basisOf(finding)]}`)}{field("All its evidence", counted(finding))}{field("Severity scale", severity ? `${scaleName(severity.scale)}: ${pretty(severity.value)}` : "This source gives none")}{field("Evidence status", `${pretty(finding.claim_status)}${finding.status_reason ? `: ${pretty(finding.status_reason)}` : ""}`)}{detail.reason && !finding.status_reason ? field("Reason", pretty(detail.reason)) : null}{Array.isArray(detail.problems) ? field("Problems", detail.problems.join(". ")) : null}{field("Completeness", pretty(finding.completeness))}{finding.path_kind ? field("Path kind", KIND[String(finding.path_kind)]) : null}{field("Evidence hash", finding.evidence_sha256, true)}</dl>
     {broken.length > 0 && <div className="notice warning"><strong>Some evidence is not current, but the access may still exist.</strong> {broken.map((hop) => `${EDGE[String(hop.edge_type)] ?? pretty(hop.edge_type)}: ${pretty(hop.status_reason ?? hop.interpretation)}`).join(". ")}.</div>}
-    <div className="table-wrap" tabIndex={0} role="region" aria-label="Source rows"><table><thead><tr><th>Source row</th><th>Known by</th><th>Key</th><th>As of</th></tr></thead><tbody>{rowsOf(finding, "sources").map((row, index) => <tr key={index}><td>{text(row.table)}</td><td><StatusBadge value={evidenceOfRow(row)}/></td><td className="mono">{text(row.key)}</td><td>{displayDate(row.as_of)}</td></tr>)}</tbody></table></div>
-    <div className="decision-actions">{agents.slice(0, AGENTS_SHOWN).map((agent) => <Link className="button" key={text(agent.ref)} href={`/access-paths?${new URLSearchParams({ template: "E1", subject: String(agent.ref) })}`}>Show paths of {nodeName(agent)}</Link>)}{agents.length > AGENTS_SHOWN && <span className="secondary">and {agents.length - AGENTS_SHOWN} more agents</span>}{subject.type === "AGENT_PRINCIPAL" && <Link className="button" href={`/access-paths?${new URLSearchParams({ template: "E1", subject: String(subject.ref) })}`}>Show the agent&apos;s paths</Link>}{person && <Link className="button" href={`/access-paths?${new URLSearchParams({ template: "T2", subject: String(person.label) })}`}>Show the person&apos;s paths</Link>}</div>
+    <div className="table-wrap" tabIndex={0} role="region" aria-label="Source rows"><table><thead><tr><th>Source row</th><th>Known by</th><th>Key</th><th>As of</th></tr></thead><tbody>{rowsOf(finding, "sources").map((row, index) => <tr key={index}><td>{text(row.table)}</td><td><StatusBadge value={basisOf(row)}/>{Boolean(row.confirmation) && <div className="secondary">{CONFIRMATION[String(row.confirmation)]}</div>}</td><td className="mono">{text(row.key)}</td><td>{displayDate(row.as_of)}</td></tr>)}</tbody></table></div>
+    <div className="decision-actions">{subject.type === "AGENT_PRINCIPAL" && <Link className="button" href={`/access-paths?${new URLSearchParams({ template: "E1", subject: String(subject.ref) })}`}>Show the agent&apos;s paths</Link>}{person && <Link className="button" href={`/access-paths?${new URLSearchParams({ template: "T2", subject: String(person.label) })}`}>Show the person&apos;s paths</Link>}</div>
+    {affected && <div className="form-space"><strong>{text(affected.total)} agents hold tools of this server.</strong> <span>The gateway would let {text(affected.gateway_allows)} of them call now, {text(affected.called)} have called successfully, and {text(affected.certified)} have an approval that covers their access.</span>
+      {Number(affected.total) > 0 && (listed ? <AffectedAgents finding={finding}/> : <div className="decision-actions">{rowsOf(affected, "preview").map((agent) => <Link className="button" key={text(agent.ref)} href={`/access-paths?${new URLSearchParams({ template: "E1", subject: String(agent.ref) })}`}>Show paths of {nodeName(agent)}</Link>)}<button className="button" onClick={() => setListed(true)}>List all {text(affected.total)} agents</button></div>)}</div>}
     {seen && <p className="secondary">{text(seen.actor_sub)} noted on {displayDate(seen.acknowledged_at)}: {text(seen.note)}</p>}
     {can(me, "governance_findings:acknowledge") && <div className="field form-space"><label htmlFor={id}>Note that you have seen this</label><textarea id={id} className="textarea" maxLength={4000} value={note} onChange={(e) => setNote(e.target.value)}/><span className="secondary">This hides nothing, and ends when the evidence changes.</span>
       <button className="button align-start" disabled={saving || !note.trim()} onClick={() => void run(`governance/findings/${encodeURIComponent(String(finding.finding_key))}/acknowledge`, { account_id: finding.account_id, evidence_sha256: finding.evidence_sha256, note: note.trim() }, "Recorded.", () => setNote(""))}>Record note</button></div>}

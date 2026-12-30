@@ -24,6 +24,8 @@ async function expectAccessible(page: Page) {
   expect(failures, failures.join("\n")).toEqual([]);
   // Nothing may push the page wider than the window.
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  // A panel hides what does not fit, so nothing inside may be wider than it.
+  expect(await page.locator(".panel").evaluateAll((panels) => panels.filter((panel) => panel.scrollWidth > panel.clientWidth).length)).toBe(0);
 }
 
 async function trace(page: Page, template: string, subject: string) {
@@ -62,7 +64,7 @@ test("analyst opens a finding of every type down to its source rows", async ({ p
     await finding.locator("summary").first().click();
     // A header and at least one row naming where the evidence is.
     expect(await finding.getByRole("region", { name: "Source rows" }).getByRole("row").count(), title).toBeGreaterThan(1);
-    await expect(finding, title).toContainText(/Next step, for the .+: .+/);
+    await expect(finding, title).toContainText(/(Next step|Step 1), for the .+: .+/);
     await expect(finding, title).toContainText(/(Observed|Declared|Unknown) evidence\./);
   }
   // The reason is on the screen, not only in the API.
@@ -112,7 +114,7 @@ test("analyst traces what an agent could reach, with and without a trusting role
   await expect(path).toContainText("5 observed, 1 declared");
   // Only the tool that was called says so, and using a tool is not proof that AWS access was used.
   const called = page.locator(".access-path").filter({ hasText: "through files-mcp/read_file" }).first();
-  await expect(called).toContainText("Successful calls through the gateway: 1");
+  await expect(called).toContainText("Successful calls through the gateway under this delegation: 1");
   await expect(called).toContainText("This does not show that AWS access was used.");
   await page.getByText("What the evidence labels mean").click();
   await expect(page.getByText("Checked against a trusted source. Nothing produces this today.")).toBeVisible();
@@ -140,7 +142,7 @@ test("analyst traces what a person holds, three ways", async ({ page, baseURL })
   const iam = steps(page, "Holds the policy");
   await expect(iam.getByRole("list", { name: "Path steps" }).getByRole("listitem")).toHaveCount(3);
   await expect(iam).toContainText("carol Is the same person as arn:aws:iam::111111111111:user/carol");
-  await expect(iam).toContainText("Declared evidence, confirmed by bea");
+  await expect(iam).toContainText("Declared evidence, entered by one person and confirmed by another (bea)");
   const direct = steps(page, "Is assigned the permission set");
   await expect(direct.getByRole("list", { name: "Path steps" }).getByRole("listitem")).toHaveCount(3);
   await expect(direct).toContainText("Reader");
@@ -279,14 +281,30 @@ test("one investigation, from a risky server to the agent, its person and the ac
   const server = finding("MCP server is declared to use a high-severity AWS identity");
   await server.locator("summary").first().click();
   await expect(server).toContainText("Declared evidence. A person entered this.");
-  await expect(server).toContainText("check which identity the server really uses");
+  // Finding out who the server is and deciding who keeps access are different people's work, and one does not settle the other.
+  const steps = server.getByRole("list", { name: "Next steps" }).getByRole("listitem");
+  await expect(steps).toHaveCount(3);
+  await expect(steps.nth(0)).toContainText("Step 1, for the agent admin: Find out which identity the server really uses");
+  await expect(steps.nth(0)).toContainText("Not verified.");
+  await expect(steps.nth(1)).toContainText("Step 2, for the campaign admin: Have the agents that use this server certified.");
+  await expect(steps.nth(1)).toContainText("0 of 3 agents have an approval that covers their access. A certification does not verify the server's identity.");
+  await expect(server).toContainText("Certifying agents or recording a note does not close it.");
+  await expect(server).toContainText("The gateway would let 1 of them call now, 0 have called successfully");
+  await server.getByRole("button", { name: "List all 3 agents" }).click();
+  const agents = server.getByRole("region", { name: "Affected agents table" });
+  await expect(agents.getByRole("row")).toHaveCount(4);
+  await expect(agents.getByRole("row").filter({ hasText: "notes-agent" })).toContainText("Principal Not Effective");
+  await server.getByLabel("Gateway now").selectOption("ALLOWED");
+  await expect(agents.getByRole("row")).toHaveCount(2);
+  await expect(agents.getByRole("row").nth(1)).toContainText("Access grew after approval");
+  await expectAccessible(page);
   await server.getByRole("link", { name: "Show paths of billing-agent" }).click();
 
   // Person, agent, tool, server, declared identity, policy: and how each step is known.
   await expect(page.getByRole("heading", { name: "Declared exposure: billing-agent" })).toBeVisible();
   const agent = new URL(page.url()).searchParams.get("subject")!;
   const path = page.locator(".access-path").first();
-  for (const step of ["gina Is accountable for billing-agent", "billing-agent Was delegated billing-mcp/list_invoices", "billing-mcp Is configured to use (declared, not verified) arn:aws:iam::222222222222:role/billing-mcp", "No successful call through the gateway is recorded."]) await expect(path).toContainText(step);
+  for (const step of ["gina Is accountable for billing-agent", "billing-agent Was delegated billing-mcp/list_invoices", "billing-mcp Is configured to use (declared, not verified) arn:aws:iam::222222222222:role/billing-mcp", "No successful call through the gateway is recorded for this delegation."]) await expect(path).toContainText(step);
   // The role's second policy could not be read, so that step is unknown and never observed.
   const unread = page.locator(".access-path").nth(1);
   await unread.locator("summary").first().click();

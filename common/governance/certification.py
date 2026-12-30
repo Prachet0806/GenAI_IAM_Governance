@@ -103,6 +103,10 @@ def decided_path(reader, item: dict, scopes: list[str]) -> tuple[dict | None, se
     seen["paths"] = [path for path in seen["paths"] if not any(
         hop["edge_type"] == "CONFIGURED_TO_AUTHENTICATE_AS" and adapters.hidden(hop["to"], scopes)
         for hop in path["hops"])]
+    for path in seen["paths"]:  # a decision kept before the labels existed gets them from the same rule
+        for hop in path["hops"]:
+            hop.setdefault("evidence_basis", claims.basis(hop))
+        path.update(claims.evidence_summary(path["hops"]))
     return seen, set(json.loads(keys))
 
 
@@ -111,13 +115,8 @@ def not_covered(exposure_paths: list[dict], keys: set) -> list[dict]:
     return [path for path in exposure_paths if paths.reaches_something(path) and paths.access_key(path) not in keys]
 
 
-def beyond_approval(reader, principal: dict, scopes: list[str]) -> tuple[list[dict], list[tuple[str, str]]]:
-    """Paths of this agent that its approvals do not cover, and those approvals as (item, decided at).
-
-    An approved owner stands for the whole agent; without one, only the delegations approved are compared.
-    """
-    account_id = principal["account_id"]
-
+def _approvals(reader, account_id: str) -> dict[str, list]:
+    """By agent: the latest decision of each of its items, where that was an approval that kept what it covered."""
     def load():
         latest: dict[str, list] = {}
         for principal_id, *approval in reader.rows("""SELECT principal_id,delegation_id,item_id,created_at,access_keys
@@ -128,7 +127,30 @@ def beyond_approval(reader, principal: dict, scopes: list[str]) -> tuple[list[di
                 WHERE age=1 AND event='APPROVED' AND access_keys IS NOT NULL ORDER BY item_id""", (account_id,)):
             latest.setdefault(principal_id, []).append(approval)
         return latest
-    approvals = reader.once(("approvals", account_id), load).get(principal["principal_id"], [])
+    return reader.once(("approvals", account_id), load)
+
+
+def coverage(reader, principal: dict, scopes: list[str], delegation_ids: set[str]) -> str:
+    """Whether approvals cover these delegations. It says nothing about who a server really signs in as."""
+    approved = {delegation_id for delegation_id, *_ in _approvals(reader, principal["account_id"]).get(
+        principal["principal_id"], [])}
+    if None not in approved and not delegation_ids <= approved:
+        return "NOT_CERTIFIED"
+    return "ACCESS_GREW" if beyond_approval(reader, principal, scopes)[0] else "CERTIFIED"
+
+
+def beyond_approval(reader, principal: dict, scopes: list[str]) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Paths of this agent that its approvals do not cover, and those approvals as (item, decided at).
+
+    An approved owner stands for the whole agent; without one, only the delegations approved are compared.
+    """
+    return reader.once(("beyond_approval", principal["principal_id"], *scopes), lambda: _beyond_approval(
+        reader, principal, scopes))
+
+
+def _beyond_approval(reader, principal: dict, scopes: list[str]) -> tuple[list[dict], list[tuple[str, str]]]:
+    account_id = principal["account_id"]
+    approvals = _approvals(reader, account_id).get(principal["principal_id"], [])
     if not approvals:
         return [], []
     found = paths.agent_exposure(reader, account_id, principal["principal_id"], scopes, hashed=False)["paths"]

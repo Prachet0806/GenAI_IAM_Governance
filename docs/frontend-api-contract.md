@@ -98,10 +98,11 @@ Every route here answers `404` unless `ENABLE_UNIFIED_GOVERNANCE=true`. [Unified
 
 | Route | What it does |
 | --- | --- |
-| `GET /governance/paths?template=&subject=` | Paths of an agent (`E1`, or `E1_TRUST` with one more role) or of a person (`T2`). Analyst or auditor. A path with a hop outside the caller's accounts is withheld. `exercised` on an agent path counts successful calls to its tool |
+| `GET /governance/paths?template=&subject=` | Paths of an agent (`E1`, or `E1_TRUST` with one more role) or of a person (`T2`). Analyst or auditor. A path with a hop outside the caller's accounts is withheld. `exercised` on an agent path counts successful calls to its tool under that delegation. Paths, hops and sources carry `evidence_basis`; show it, never work it out |
 | `GET`, `POST /governance/runtime-identities` | Which AWS identity an MCP server uses. Agent admin, but not for a server their own agent uses. It never says whether the ARN exists |
 | `GET`, `POST /governance/identity-links`; `POST …/{id}/{confirm,revoke,dispute,resolve}` | Links between a person and their AWS users. One analyst proposes, another confirms. Everyone sees links to themselves, can dispute them, and can withdraw an unconfirmed one |
-| `GET /governance/findings`, `…/{key}` | What needs attention. Filter by `producer`, `type`, or `severity` with its `severity_scale`. `detail` depends on the type; for an MCP server, `detail.agents` lists the agents that use it. `unknown` lists checks that could not be answered; `complete: false` means a limit was reached |
+| `GET /governance/findings`, `…/{key}` | What needs attention. Filter by `producer`, `type`, or `severity` with its `severity_scale`. `detail` depends on the type; for an MCP server, `detail.affected_agents` has counts and the first five agents. `unknown` lists checks that could not be answered; `complete: false` means a limit was reached |
+| `GET /governance/findings/{key}/agents` | Every agent behind a finding about an MCP server, by `limit` (up to 100) and `offset`. Filter by `gateway`, `certification`, `called` or `owner`. Any other finding answers 404 |
 | `POST /governance/findings/{key}/acknowledge` | Records that an analyst saw this exact evidence. It hides nothing and ends when the evidence changes |
 | `GET /governance/freshness` | How current each source is |
 | `GET /governance/certifications`, `…/{id}` | IAM reviews and agent items together. Agent reviewers see only their own items. Once decided, `decided_path` is what the reviewer saw |

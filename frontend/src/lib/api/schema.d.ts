@@ -953,6 +953,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/governance/findings/{finding_key}/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Affected Agents
+         * @description The agents behind a finding about an MCP server.
+         */
+        get: operations["list_affected_agents_governance_findings__finding_key__agents_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/governance/freshness": {
         parameters: {
             query?: never;
@@ -3854,6 +3874,45 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_affected_agents_governance_findings__finding_key__agents_get: {
+        parameters: {
+            query: {
+                account_id: string;
+                gateway?: ("ALLOWED" | "REFUSED") | null;
+                certification?: ("CERTIFIED" | "ACCESS_GREW" | "NOT_CERTIFIED") | null;
+                called?: boolean | null;
+                owner?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                finding_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -22,6 +22,7 @@ from common.policy_assessment import SEVERITY_ORDER, severity_sql
 
 PRODUCER_VERSION = "governance-findings-v1"
 EXPIRING_DAYS = 7
+PREVIEW = 5  # agents named in a finding about a server; the rest are paged
 IAM_SCALE, TOOL_SCALE = "IAM_GRANT_SEVERITY", "AI_TOOL_RISK"
 # Not built: configured and verified identities disagree (no verified source exists).
 TYPES = {
@@ -44,7 +45,7 @@ TYPES = {
     "OWNER_IDENTITY_DISABLED": ("CROSS_DOMAIN", "Owner's linked Identity Center account is disabled"),
 }
 PRODUCERS = ("IAM", "AI", "CROSS_DOMAIN")
-_HOP_FIELDS = ("edge_type", "claim_status", "interpretation", "status_reason", "source")
+_HOP_FIELDS = ("edge_type", "evidence_basis", "claim_status", "interpretation", "status_reason", "source")
 _HIGH = SEVERITY_ORDER["HIGH"]
 
 
@@ -57,6 +58,8 @@ class _Findings:
         producer, title = TYPES[kind]
         refs = [[item["type"], item["ref"]] for item in (subject, *objects)]
         self.truncated = self.truncated or not complete
+        # Each source row counts once, and so does each step that nothing usable supports.
+        known = claims.evidence_summary([*sources, *(item for item in hops if item["evidence_basis"] == "UNKNOWN")])
         self.found.append({
             "finding_key": evidence.stable_id(producer, kind, self.account_id, refs), "producer": producer,
             "producer_version": PRODUCER_VERSION, "type": kind, "title": title, "account_id": self.account_id,
@@ -64,7 +67,7 @@ class _Findings:
             "severity": {"scale": severity[0], "value": severity[1]} if severity else None,
             "claim_status": status[0], "status_reason": status[1], "confidence": confidence,
             "completeness": "COMPLETE" if complete else "PARTIAL", "path_kind": path_kind, "path": path,
-            "evidence_sha256": sha256([kind, severity, pins]), "sources": sources,
+            "evidence_sha256": sha256([kind, severity, pins]), "sources": sources, **known,
             "non_current_hops": [{key: item[key] for key in _HOP_FIELDS}
                                  for item in hops if not claims.supports_current(item)],
             "detail": detail,
@@ -89,7 +92,7 @@ def _iam(reader, found: _Findings, issuer, scopes):
             # The snapshot is part of this content: a later publication going stale is a new event.
             found.add("EVIDENCE_NOT_CURRENT", node("SOURCE", scope), pins=[snapshot_id, *status], status=status,
                       sources=[source("published_snapshots", snapshot_id, published["published_at"],
-                                      snapshot_id=snapshot_id)])
+                                      provenance="COLLECTED", snapshot_id=snapshot_id)])
         rows = reader.rows(f"""SELECT gp.grant_id,gp.grant_type,gp.principal_id,u.principal_kind,go.principal_name,
                 gp.policy_id,go.policy_name,go.policy_sha256,go.observation_id,go.observed_at,go.evidence_status,
                 gra.assessment_id,gra.assessed_at,{severity}
@@ -104,11 +107,11 @@ def _iam(reader, found: _Findings, issuer, scopes):
              observed_at, evidence_status, assessment_id, assessed_at, value) in rows[:adapters.MAX_CANDIDATES]:
             kind = _KINDS[kind]
             ref = principal_id if kind.startswith("IDC") else f"{found.account_id}:{principal_id}"
-            sources = [source("grant_observations", observation_id, observed_at, snapshot_id=snapshot_id,
-                              observation_id=observation_id, content_sha256=digest)]
+            sources = [source("grant_observations", observation_id, observed_at, provenance="COLLECTED",
+                              snapshot_id=snapshot_id, observation_id=observation_id, content_sha256=digest)]
             if assessment_id:
-                sources.append(source("grant_risk_assessments", assessment_id, assessed_at, snapshot_id=snapshot_id,
-                                      observation_id=observation_id, content_sha256=digest))
+                sources.append(source("grant_risk_assessments", assessment_id, assessed_at, provenance="ASSESSED",
+                                      snapshot_id=snapshot_id, observation_id=observation_id, content_sha256=digest))
             found.add(
                 "GRANT_RISK_UNKNOWN" if value == "UNKNOWN" else
                 "POSSIBLE_TRUST_PATH" if grant_type == "ROLE_TRUST" else "HIGH_RISK_GRANT",
@@ -124,8 +127,9 @@ def _assets(reader, account_id: str) -> list[dict]:
     """Newest current sighting of each tool and MCP server."""
     def load():
         rows = {}
-        for asset_id, kind, external_id, attributes, digest, observation_id, observed_at in reader.rows(
-                f"""SELECT a.asset_id,a.kind,a.external_id,a.attributes,a.content_sha256,a.observation_id,o.observed_at
+        for asset_id, kind, external_id, attributes, digest, observation_id, observed_at, source_type in reader.rows(
+                f"""SELECT a.asset_id,a.kind,a.external_id,a.attributes,a.content_sha256,a.observation_id,o.observed_at,
+                    s.source_type
                 FROM ai_assets a {inventory.CURRENT.format(t='a')} AND a.kind IN ('TOOL','MCP_SERVER')
                 ORDER BY o.observed_at DESC,o.observation_id""", (account_id,)):
             fresh = claims.fresh(observed_at, reader.now, config.get_ai_inventory_max_age_hours())
@@ -133,7 +137,7 @@ def _assets(reader, account_id: str) -> list[dict]:
                 "node": node(kind, asset_id, external_id), "attributes": json.loads(attributes), "sha256": digest,
                 "status": claims.derive_status(stale=None if fresh else "freshness_window_elapsed"),
                 "source": source("ai_assets", asset_id, observed_at, observation_id=observation_id,
-                                 content_sha256=digest)})
+                                 content_sha256=digest, **adapters.inventory_provenance(source_type))})
         return list(rows.values())
     return reader.once(("assets", account_id), load)
 
@@ -161,7 +165,7 @@ def _ai(reader, found: _Findings, issuer, scopes):
         # Riskier tools always need per-call approval, so no attestation is expected of them.
         if disputed or not attested and attributes.get("risk") in blueprint_models.ALLOWABLE_RISKS:
             attestation = [source("ai_tool_attestations", review["attestation_id"], review["attested_at"],
-                                  content_sha256=asset["sha256"])] if review else []
+                                  provenance="RUNTIME", content_sha256=asset["sha256"])] if review else []
             found.add("TOOL_DISPUTED" if disputed else "TOOL_NOT_ATTESTED", asset["node"],
                       pins=[asset["sha256"], review and review["attestation_id"]], status=asset["status"],
                       sources=[asset["source"], *attestation],
@@ -176,7 +180,7 @@ def _ai(reader, found: _Findings, issuer, scopes):
             found.add("BLUEPRINT_NOT_EFFECTIVE", node("BLUEPRINT", blueprint["blueprint_id"], blueprint["name"]),
                       pins=[state["content_sha256"], sorted(state["problems"])],
                       sources=[source("blueprint_versions", f"{blueprint['blueprint_id']}:{state['version']}",
-                                      reader.now, content_sha256=state["content_sha256"])],
+                                      reader.now, provenance="RUNTIME", content_sha256=state["content_sha256"])],
                       version=state["version"], problems=state["problems"])
 
     soon = claims.iso(reader.now + timedelta(days=EXPIRING_DAYS))
@@ -189,7 +193,7 @@ def _ai(reader, found: _Findings, issuer, scopes):
         for grant in grants:
             delegation = node("DELEGATION", grant["delegation_id"])
             status = adapters.delegation_status(reader, principal, grant)
-            common = {"sources": [source("agent_delegations", grant["delegation_id"], reader.now,
+            common = {"sources": [source("agent_delegations", grant["delegation_id"], reader.now, provenance="RUNTIME",
                                          content_sha256=grant["blueprint_sha256"])],
                       "path": path, "expires_at": claims.iso(grant["expires_at"])}
             if status[0] != "CURRENT":
@@ -202,11 +206,11 @@ def _ai(reader, found: _Findings, issuer, scopes):
 # --- cross-domain ---
 
 def _cross_domain(reader, found: _Findings, issuer, scopes):
+    adapters.preload_blueprints(reader, found.account_id)
     adapters.preload_delegated(reader, found.account_id)
-    holders = _tool_holders(reader, found.account_id)
     for asset in _assets(reader, found.account_id):
         if asset["node"]["type"] == "MCP_SERVER":
-            _server(reader, found, scopes, asset, list(holders.get(asset["node"]["ref"], {}).values()))
+            _server(reader, found, scopes, asset)
     for group in adapters.shared_credentials(reader, scopes):
         if found.account_id not in {row["account_id"] for row in group}:
             continue
@@ -214,7 +218,7 @@ def _cross_domain(reader, found: _Findings, issuer, scopes):
         upstreams = [node("GATEWAY_UPSTREAM", f"{account_id}|{url}", url) for account_id, url in refs]
         found.add("UPSTREAM_CREDENTIAL_SHARED", upstreams[0], upstreams[1:],
                   pins=sorted({(row["credential_ref_key_id"], row["credential_ref"]) for row in group}),
-                  sources=[adapters.upstream_source(row) for row in group])
+                  sources=[adapters.upstream_source(row, provenance="RUNTIME") for row in group])
     owned = [principal for principal, grants in _principals(reader, found.account_id)
              if principal["owner_sub"] and grants]
     for principal in owned:
@@ -224,20 +228,55 @@ def _cross_domain(reader, found: _Findings, issuer, scopes):
         _owner(reader, found, issuer, scopes, principal)
 
 
-def _tool_holders(reader, account_id: str) -> dict[str, dict[str, dict]]:
-    """Agents with a live delegation for a tool of each MCP server, so a server's finding leads to them."""
-    holders: dict[str, dict[str, dict]] = {}
-    for principal, grants in _principals(reader, account_id):
-        agent = adapters.agent_node(reader, principal)
-        for grant in grants:
-            servers = [server["asset_id"] for server in adapters.blueprint_content(reader, grant)["mcp_servers"]]
-            for edges in adapters.providers(reader, account_id, servers, grant["tools"]).values():
-                for edge in edges:
-                    holders.setdefault(edge["from"]["ref"], {})[agent["ref"]] = agent
-    return holders
+def _tool_holders(reader, account_id: str) -> dict[str, dict[str, tuple[dict, list]]]:
+    """By MCP server and agent: the agent, and its live delegations of that server's tools as (grant, tool nodes)."""
+    def load():
+        holders: dict[str, dict[str, tuple[dict, list]]] = {}
+        for principal, grants in _principals(reader, account_id):
+            for grant in grants:
+                servers = [server["asset_id"] for server in adapters.blueprint_content(reader, grant)["mcp_servers"]]
+                tools: dict[str, list] = {}
+                for edges in adapters.providers(reader, account_id, servers, grant["tools"]).values():
+                    for edge in edges:
+                        tools.setdefault(edge["from"]["ref"], []).append(edge["to"])
+                for server_ref, held in tools.items():
+                    holders.setdefault(server_ref, {}).setdefault(
+                        principal["principal_id"], (principal, []))[1].append((grant, held))
+        return holders
+    return reader.once(("holders", account_id), load)
 
 
-def _server(reader, found: _Findings, scopes, asset: dict, agents_using: list[dict]):
+def server_agents(reader, account_id: str, scopes: list[str], server_ref: str) -> list[dict]:
+    """Every agent with a live delegation of one of this server's tools: whether the gateway would let it call
+    them, whether it has, and whether anyone certified that access. Three different things."""
+    used = reader.once(("exercised", account_id), lambda: adapters.exercised(reader, account_id))
+    result = []
+    for principal, grants in _tool_holders(reader, account_id).get(server_ref, {}).values():
+        held, calls = [], []
+        for grant, tools in grants:
+            status, reason = adapters.delegation_status(reader, principal, grant)
+            held.append({"delegation_id": grant["delegation_id"], "claim_status": status, "status_reason": reason,
+                         "expires_at": claims.iso(grant["expires_at"]), "tools": sorted(tool["label"] for tool in tools)})
+            calls += [used[key] for tool in tools if (key := (grant["delegation_id"], server_ref, tool["ref"])) in used]
+        result.append({
+            "agent": adapters.agent_node(reader, principal), "owner_sub": principal["owner_sub"], "delegations": held,
+            "gateway": "ALLOWED" if any(item["claim_status"] == "CURRENT" for item in held) else "REFUSED",
+            "certification": certification.coverage(reader, principal, scopes, {item["delegation_id"] for item in held}),
+            "successful_calls": sum(item["calls"] for item in calls),
+            "last_success_at": max((item["last_at"] for item in calls), default=None)})
+    return sorted(result, key=lambda item: (item["agent"]["label"] or "", item["agent"]["ref"]))
+
+
+def _affected(reader, account_id: str, scopes: list[str], server_ref: str) -> dict:
+    """Counts and a short preview, so that a finding stays small however many agents there are."""
+    found = server_agents(reader, account_id, scopes, server_ref)
+    return {"total": len(found), "gateway_allows": sum(item["gateway"] == "ALLOWED" for item in found),
+            "certified": sum(item["certification"] == "CERTIFIED" for item in found),
+            "called": sum(item["successful_calls"] > 0 for item in found),
+            "preview": [item["agent"] for item in found[:PREVIEW]]}
+
+
+def _server(reader, found: _Findings, scopes, asset: dict):
     # shortcut: four queries per server, batch them when an account has hundreds of servers.
     configured = adapters.configured_identity(reader, found.account_id, asset["node"])
     identity = configured["to"]
@@ -247,7 +286,8 @@ def _server(reader, found: _Findings, scopes, asset: dict, agents_using: list[di
     if configured["claim_status"] != "CURRENT":
         found.add("SERVER_IDENTITY_UNKNOWN", asset["node"], sources=[asset["source"], *declared],
                   pins=[configured["status_reason"], configured["evidence_sha256"]], hops=[configured],
-                  reason=configured["status_reason"], agents=agents_using)
+                  reason=configured["status_reason"],
+                  affected_agents=_affected(reader, found.account_id, scopes, asset["node"]["ref"]))
     elif identity["type"] != "NON_AWS":
         exposure = adapters.iam_exposure(reader, identity)
         high = [pair for pair in exposure["pairs"]
@@ -261,7 +301,7 @@ def _server(reader, found: _Findings, scopes, asset: dict, agents_using: list[di
                       severity=(IAM_SCALE, worst[-1]["evidence"]["grant_severity"]),
                       confidence=worst[-1]["interpretation"], complete=not exposure["truncated"],
                       hops=[configured, *worst], path_kind="DECLARED_EXPOSURE", statements=len(high),
-                      agents=agents_using)
+                      affected_agents=_affected(reader, found.account_id, scopes, asset["node"]["ref"]))
 
 
 def _certified(reader, found: _Findings, scopes, principal: dict):
@@ -273,7 +313,8 @@ def _certified(reader, found: _Findings, scopes, principal: dict):
     found.add("ACCESS_NOT_CERTIFIED", adapters.agent_node(reader, principal),
               pins=sorted({paths.access_key(path) for path in new}), hops=worst["hops"], path_kind=worst["path_kind"],
               severity=(IAM_SCALE, worst["hops"][-1]["evidence"].get("grant_severity") or "UNKNOWN"),
-              sources=[*(source("agent_certification_items", item_id, decided_at) for item_id, decided_at in approvals),
+              sources=[*(source("agent_certification_items", item_id, decided_at, provenance="RUNTIME")
+                         for item_id, decided_at in approvals),
                        *(hop["source"] for hop in worst["hops"][3:] if hop["source"])],
               path={"template": "E1", "subject": principal["principal_id"]}, new_paths=len(new))
 
@@ -282,14 +323,15 @@ def _owner(reader, found: _Findings, issuer, scopes, principal: dict):
     sub = principal["owner_sub"]
     agent, person = adapters.agent_node(reader, principal), adapters.human_node(issuer, sub)
     path = {"template": "T2", "subject": sub}
-    held = source("agent_principals", principal["principal_id"], reader.now)
+    held = source("agent_principals", principal["principal_id"], reader.now, provenance="RUNTIME")
     links = adapters.same_person(reader, issuer, sub, scopes)
     if not links:
         revoked = [link for link in adapters.visible_links(reader, issuer, sub, scopes)
                    if link["state"] == "REVOKED" and any(event["event"] == "CONFIRMED" for event in link["events"])]
         found.add("OWNER_IDENTITY_LINK_REVOKED" if revoked else "OWNER_IDENTITY_NOT_LINKED", agent, [person], path=path,
                   pins=sorted(link["link_id"] for link in revoked),
-                  sources=[held, *(source("governance_identity_links", link["link_id"], link["events"][-1]["created_at"])
+                  sources=[held, *(source("governance_identity_links", link["link_id"], link["events"][-1]["created_at"],
+                                          provenance="DECLARED", confirmation="TWO_PEOPLE")
                                    for link in revoked)])
 
     def unknown(reason):
@@ -309,7 +351,7 @@ def _owner(reader, found: _Findings, issuer, scopes, principal: dict):
                       pins=[link["evidence_sha256"], "DISABLED"],
                       sources=[held, link["source"], source(
                           "identity_center_directory_users", link["to"]["ref"], seen["published_at"],
-                          snapshot_id=seen["snapshot_id"])])
+                          provenance="COLLECTED", snapshot_id=seen["snapshot_id"])])
 
 
 _RUN = {"IAM": _iam, "AI": _ai, "CROSS_DOMAIN": _cross_domain}

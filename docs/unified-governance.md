@@ -72,9 +72,13 @@ Permission boundaries, SCPs, RCPs, resource policies and session policies are no
 | `interpretation` | `DEFINITE` (the evidence establishes the claim within its stated scope), `POSSIBLE`, `UNANALYZABLE` |
 | `claim_status` | `CURRENT`, `HISTORICAL`, `STALE`, `INVALIDATED`, `DISPUTED`, `UNKNOWN`. Always derived, never stored |
 | `status_reason` | Required unless the status is `CURRENT` |
-| `source` | Table, primary key, snapshot/observation/event ID, content hash where one exists, and `as_of` time |
+| `source` | Table, primary key, snapshot/observation/event ID, content hash where one exists, `as_of` time, and the row's own `provenance`, `evidence_basis` and `confirmation` |
+| `evidence_basis` | How the claim is known: `OBSERVED`, `DECLARED`, `VERIFIED` or `UNKNOWN` (section 14) |
+| `confirmation` | Declared rows only: `ONE_PERSON`, `TWO_PEOPLE` (one proposed it, another confirmed it) or `CONFIGURATION` (set in the gateway) |
 
 `DEFINITE` on a `DECLARED` edge means the declaration exists. It does not mean the declaration is true. That is why declared runtime identity has its own edge type (section 7.1) and its own path kind (section 9.3).
+
+The adapter that reads a row says how it is known. The table does not decide it: `ai_assets` holds what discovery found (`COLLECTED`) and what a person typed in (`DECLARED`). A source without a known provenance fails instead of being shown as observed. Paths and findings carry the weakest basis of their evidence as `evidence_basis`, and the count of each as `evidence_summary`. Status, interpretation, provenance and confirmation stay separate fields.
 
 ### 5.2 Status precedence
 
@@ -374,7 +378,7 @@ Every result also returns:
 | `limitations` | Surfaces not evaluated, plus document limitations such as unsubtracted `Deny` |
 | `as_of_window` | Oldest and newest evidence time, because hops come from separate scans |
 | `path_sha256` | Canonical hash of hops, statuses and evidence content hashes, used by certification. `STALE` counts as `CURRENT`: a failed or missing scan is not a change of access |
-| `exercised` | Agent paths only. The number and latest time of this agent's successful calls to the path's tool through the gateway, or null (section 9.5). Not in the hash, because using a tool changes no access |
+| `exercised` | Agent paths only. The number and latest time of the successful calls to the path's tool that this path's delegation allowed, or null (section 9.5). Not in the hash, because using a tool changes no access |
 | `truncated` | True if a fan-out cap was reached. A truncated path is never called complete |
 
 An E1 path whose server is declared `NON_AWS` ends there with `terminal: NON_AWS`.
@@ -415,7 +419,9 @@ The boundary does not cover the gateway: a decision the PDP makes during the rea
 
 What the agent actually called: decisions and results with their times, IDs and a check of each evidence hash, from `GET /agents/{id}/activity`. It never supports a claim of current authority.
 
-Each agent path repeats the count and last time of successful calls to its tool. A call shows that the agent used the tool. It does not show which AWS permissions the server used. The assigned agent reviewer sees these two values with the path, and they are kept with the decision.
+Each agent path repeats the count and last time of successful calls to its tool under its own delegation. The gateway stores the delegation with each decision, so a call never counts for another delegation of the same tool, nor for a renewed one. Failed, denied and unknown-outcome calls are not counted. A call shows that the agent used the tool. It does not show which AWS permissions the server used. The assigned agent reviewer sees these two values with the path, and they are kept with the decision.
+
+The counts come from `agent_tool_exercise`. A database trigger updates it in the transaction that records the call, so the two cannot disagree, and a call cannot be recorded twice. `agent_tool_invocations` stays the evidence.
 
 ### 9.6 Visibility
 
@@ -448,7 +454,8 @@ Every producer is evaluated on read against the request time, from current publi
 
 Rules:
 
-- A finding about an MCP server lists the agents with a live delegation for one of its tools, so an analyst can go from the server to each agent's paths.
+- A finding about an MCP server counts the agents with a live delegation for one of its tools and names the first five. `GET /governance/findings/{key}/agents` pages through all of them. For each agent it keeps three things apart: whether the gateway would allow a call now, whether a call ever succeeded, and whether an approval covers the access.
+- **Certifying agents never settles who a server is.** `SERVER_HIGH_SEVERITY_IDENTITY` and `SERVER_IDENTITY_UNKNOWN` show one step per role: establish the identity first, then certify. The first finding ends when the declared identity holds no high or critical grant or another identity is declared; the second ends when a usable identity is declared. Nothing can verify an identity yet, so that step always reads "not verified".
 - Every finding type names who can act on it and what to do next. An analyst cannot do most of these steps, because the person who finds a problem should not also decide it.
 - `ACCESS_NOT_CERTIFIED` compares an agent's paths with its latest approvals. An approved owner stands for the whole agent; otherwise only the approved delegations are compared. It reports new tools, servers, identities and policy content, once per agent. Ended access, older evidence and a renewed delegation with the same access are not reported, nor is an approval from before migration `0033`, which kept no path.
 - Incomplete coverage is reported in two ways: a publication marked incomplete, and each grant whose risk could not be assessed. A source that has never published appears in `GET /governance/freshness`, not as a finding.
@@ -600,14 +607,14 @@ More rules:
 
 Screens show declared exposure and standing authority separately, label every path with its kind, and say for `NOT_CURRENT` that access may still exist.
 
-Every step also says how it is known. This is separate from its status: an observed step can be stale.
+Every step also says how it is known. This is separate from its status: an observed step can be stale. The API decides the label (section 5.1) and the screens only show it.
 
 | Label | Shown when | It does not mean |
 |---|---|---|
 | Observed | Provenance is `COLLECTED`, `RUNTIME` or `ASSESSED`: read from AWS, the AI inventory or this system's records | The access is effective |
-| Declared | Provenance is `DECLARED`: a person entered it | It is true. An identity link also names who confirmed it |
+| Declared | Provenance is `DECLARED`: a person entered it. The screen says who stands behind it | It is true |
 | Verified | Provenance is `VERIFIED`. Nothing produces this today | |
-| Exercised | Added to the tool step when `exercised` is not null | AWS access was used, or still exists |
+| Exercised | Added to the tool step when `exercised` is not null. Never a basis by itself | AWS access was used, or still exists |
 | Unknown | Status is `UNKNOWN`, or the policy is `UNANALYZABLE` | There is no access |
 
 A finding takes the weakest label of its evidence: unknown, then declared, then observed.
@@ -635,6 +642,7 @@ Everything is tested on SQLite, PostgreSQL and Floci, and in CI. These checks ar
 **Known limits**
 
 - Approvals from before migration `0033` have no stored path.
+- Relations between servers and tools that a person typed in are declared since migration `0034`, and observed before. That changes the hash of their paths, so an open certification of one asks the reviewer to confirm the change.
 - Someone could declare a server's identity and later become the owner of an agent that uses it. No finding flags that.
 
 **Measured times.** The data set has 200 agents with 20 tools each, 50 servers and 10,000 grants, on a 16-thread AMD laptop with PostgreSQL 17 in Docker and one client at a time.
@@ -643,11 +651,23 @@ Everything is tested on SQLite, PostgreSQL and Floci, and in CI. These checks ar
 |---|---|---|
 | Agent path (`E1`), 1,000 requests | p50 147 ms, p95 187 ms, p99 203 ms | 2026-12-22 |
 | Agent path after identity links were added, 200 requests | p95 210 ms | 2026-12-22 |
+| Agent path after calls were counted per delegation, 200 requests | p50 125 ms, p95 170 ms | 2026-12-30 |
 | Findings list | About 1.1 s | 2026-12-23 |
 | Findings list when all 200 agents have an approval | About 1.9 s | 2026-12-28 |
 | One decision; a 200-row queue | About 0.2 s each | 2026-12-25 |
 | Activity | About 0.1 s | 2026-12-25 |
 | A batch of 200 items | About 2.6 s | 2026-12-25 |
+
+Counting an agent's past calls, median, on 2026-12-30:
+
+| Calls by that agent | Adding up the call history | Reading `agent_tool_exercise` |
+|---|---|---|
+| 1,000 | 11 ms | 3 ms |
+| 10,000 | 132 ms | 2 ms |
+| 100,000 | 247 ms | 2 ms |
+| 1,000,000 | 1,040 ms | 2 ms |
+
+One page of a server's agents takes about 0.8 s with 400 agents on the server, because the cross-domain findings are worked out first.
 
 The path target is 300 ms p95 and is provisional. Nothing else has a target. `E1_TRUST` and `T2` have not been timed. Network transfer and token checks are not included. Repeat the path measurement with `python -m benchmarks.governance_paths`.
 

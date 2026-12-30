@@ -30,7 +30,7 @@ def _path(path_kind: str, hops: list[dict], limitations: tuple, terminal: str | 
     return {
         "path_kind": path_kind, "status": "NOT_CURRENT" if broken else "CURRENT", "terminal": terminal,
         "conditions": ["EXACT_CALL_APPROVAL"] if mode == "REQUIRE_APPROVAL" else [],
-        "limitations": list(limitations), "hops": hops, "non_current_hops": broken,
+        "limitations": list(limitations), "hops": hops, "non_current_hops": broken, **claims.evidence_summary(hops),
         "as_of_window": {"oldest": times[0], "newest": times[-1]} if times else None,
         # Content only: scan IDs, times and age are left out, so an unchanged rescan or a failed one keeps the hash.
         "path_sha256": sha256([[item["edge_type"], item["provenance"], *(
@@ -150,8 +150,9 @@ def with_exercise(reader: adapters.Reader, exposure: dict) -> dict:
     """An agent's exposure with its past calls, for a person to read. No hash covers them: using a tool changes no access."""
     used = adapters.exercised(reader, exposure["account_id"], exposure["subject"]["ref"])
     for path in exposure["paths"]:
-        provided = path["hops"][2]
-        path["exercised"] = used.get(((provided["from"] or {}).get("ref"), provided["to"]["ref"]))
+        _, delegated, provided, *_ = path["hops"]
+        path["exercised"] = used.get(
+            (delegated["source"]["key"], (provided["from"] or {}).get("ref"), provided["to"]["ref"]))
     return exposure
 
 

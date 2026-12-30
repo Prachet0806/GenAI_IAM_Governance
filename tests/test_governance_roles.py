@@ -38,6 +38,7 @@ TABLE = {
     "GET /governance/paths": (_READER, 403, 404),
     "GET /governance/findings": (_READER, 403, 403),
     "GET /governance/findings/{finding_key}": (_READER, 403, 403),
+    "GET /governance/findings/{finding_key}/agents": (_READER, 403, 403),
     "POST /governance/findings/{finding_key}/acknowledge": ({"analyst": 201}, 403, 403),
     "GET /governance/freshness": (_READER, 403, 403),
     "GET /governance/identity-links": ({}, 200, 200),  # everyone, but each person sees only their own links
@@ -111,7 +112,12 @@ def scene(world, api, monkeypatch, tmp_path):  # noqa: F811
         elif path.endswith(("/findings", "/freshness", "/activity", "/runtime-identities")):
             query = f"?account_id={ACCOUNT}"
         elif "{finding_key}" in path:
-            found = api("GET", f"/governance/findings?account_id={ACCOUNT}", auditor).json()["findings"][0]
+            if path.endswith("/agents"):
+                _scan(_role([_document(ADMIN)]))
+            listed = api("GET", f"/governance/findings?account_id={ACCOUNT}", auditor).json()["findings"]
+            # Only a finding about a server has agents. While its identity is withheld, there is no such finding.
+            found = next((item for item in listed if path.endswith("/agents") and "affected_agents" in item["detail"]),
+                         listed[0])
             path, query = path.replace("{finding_key}", found["finding_key"]), f"?account_id={ACCOUNT}"
             if method == "POST":
                 query, body = "", {"account_id": ACCOUNT, "evidence_sha256": found["evidence_sha256"], "note": "Seen"}

@@ -257,7 +257,7 @@ def test_each_human_form_resolves_to_a_statement(center):
         (["SAME_PERSON", "IDC_ASSIGNMENT", "STATEMENT_MATCH"], "CURRENT")]
     assert result["path_kind"] == "STANDING_AUTHORITY" and "standing_authority" not in result
     same_person = result["paths"][0]["hops"][0]
-    assert same_person["provenance"] == "DECLARED"
+    assert (same_person["provenance"], same_person["source"]["confirmation"]) == ("DECLARED", "TWO_PEOPLE")
     assert same_person["evidence"] == {"proposed_by": "ann", "confirmed_by": "bea"}
     [path] = _t2("dave")["paths"]
     assert [hop["edge_type"] for hop in path["hops"]] == [

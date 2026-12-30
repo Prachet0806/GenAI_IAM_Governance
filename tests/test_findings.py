@@ -8,10 +8,11 @@ import pytest
 from common import evidence, repo
 from common.agent_identity import delegation as delegations
 from common.agent_identity import registry as agents
+from common.agent_runtime import policy as pdp
 from common.ai_assets import registry as inventory
 from common.blueprints import registry as bp
 from common.db import db
-from common.governance import adapters, certification, findings, gateway_config
+from common.governance import adapters, certification, claims, findings, gateway_config
 from tests.test_ai_assets import ACCOUNT, OTHER, database  # noqa: F401
 from tests.test_governance_paths import (  # noqa: F401
     ADMIN, READ, _arn, _declare, _document, _failed_scan, _refresh_inventory, _role, _scan, call, world)
@@ -108,6 +109,10 @@ def test_every_type_is_produced_and_traces_to_rows(world, center, monkeypatch): 
         _assert_bulk_and_single_reads_agree(monkeypatch)
         found = [_one(kind) for kind in kinds]
         _assert_sources_exist(found)
+        for item in found:
+            assert item["evidence_basis"] == next(name for name in claims.WEAKEST_FIRST if item["evidence_summary"][name.lower()])
+            assert sum(item["evidence_summary"].values()) >= len(item["sources"])
+            assert all(row["evidence_basis"] == claims.BASIS[row["provenance"]] for row in item["sources"])
         seen.extend(kinds)
         return found
 
@@ -123,7 +128,11 @@ def test_every_type_is_produced_and_traces_to_rows(world, center, monkeypatch): 
     assert trust["subject"]["label"] == "deploy" and trust["severity"]["value"] == "HIGH"
     assert (server["path_kind"], server["severity"]["value"]) == ("DECLARED_EXPOSURE", "CRITICAL")
     assert server["objects"][0]["label"] == _arn()
-    assert [item["ref"] for item in server["detail"]["agents"]] == [world["principal"]]  # where to look next
+    affected = server["detail"]["affected_agents"]  # where to look next
+    assert [item["ref"] for item in affected.pop("preview")] == [world["principal"]]
+    assert affected == {"total": 1, "gateway_allows": 1, "certified": 0, "called": 0}
+    assert (high["evidence_basis"], server["evidence_basis"]) == ("OBSERVED", "DECLARED")  # one declared step decides it
+    assert server["evidence_summary"]["observed"] > 0
 
     not_linked, expiring = collect("OWNER_IDENTITY_NOT_LINKED", "DELEGATION_EXPIRING")
     assert not_linked["path"] == {"template": "T2", "subject": "alice"}
@@ -163,6 +172,7 @@ def test_every_type_is_produced_and_traces_to_rows(world, center, monkeypatch): 
     changed, server = collect("OWNER_CHANGED", "SERVER_IDENTITY_UNKNOWN")
     assert changed["detail"]["reason"] == "owner_not_in_inventory"
     assert server["detail"]["reason"] == "server_endpoint_changed"
+    assert server["evidence_basis"] == "UNKNOWN" and server["evidence_summary"]["declared"] == 1
     with db.get_connection() as conn:
         _record_mcp(conn, (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat(), read_schema={**READ_SCHEMA, "description": "New text"})
     found = _of("TOOL_NOT_ATTESTED")
@@ -211,18 +221,40 @@ def test_keys_are_the_same_on_every_database_and_scan(world):  # noqa: F811
     assert again[0]["sources"] != first[0]["sources"]
 
 
-def test_queries_do_not_grow_with_agents_or_owners(world, monkeypatch):  # noqa: F811
-    execute, count = db.execute, []
+def test_one_table_can_hold_two_kinds_of_evidence(world):  # noqa: F811
+    with db.get_connection() as conn:
+        manual = inventory.register_source(conn, ACCOUNT, "MANUAL", "typed", "admin")
+        inventory.record_observation(conn, ACCOUNT, manual, datetime.now(timezone.utc).isoformat(), [
+            {"kind": "MCP_SERVER", "external_id": "typed-mcp", "name": "typed-mcp", "attributes": {"url": "https://typed"}}], [])
+        _record_mcp(conn, datetime.now(timezone.utc).isoformat(), read_schema={**READ_SCHEMA, "description": "New"})
+    _declare(world["p"], "SaaS API key", "NON_AWS")
+    [typed] = _of("SERVER_IDENTITY_UNKNOWN")
+    [asset] = typed["sources"]
+    assert (asset["table"], asset["evidence_basis"], asset["confirmation"]) == ("ai_assets", "DECLARED", "ONE_PERSON")
+    discovered = _one("TOOL_NOT_ATTESTED")["sources"][0]
+    assert (discovered["table"], discovered["evidence_basis"], discovered["confirmation"]) == ("ai_assets", "OBSERVED", None)
 
-    def statements():
-        count.clear()
-        with monkeypatch.context() as patch:
-            patch.setattr(db, "execute", lambda *args: count.append(1) or execute(*args))
-            result = _compute()
-        return len(count), len([item for item in result["findings"] if item["type"] == "OWNER_IDENTITY_NOT_LINKED"])
 
-    before = statements()
-    names = [f"agent-{n}" for n in range(3)]
+def test_certifying_agents_never_settles_who_a_server_is(world):  # noqa: F811
+    kind = "SERVER_HIGH_SEVERITY_IDENTITY"
+    _scan(_role([_document(ADMIN)]))
+    before = _one(kind)
+    _certify("OWNERSHIP", "DELEGATION")
+    after = _one(kind)
+    assert (before["detail"]["affected_agents"]["certified"], after["detail"]["affected_agents"]["certified"]) == (0, 1)
+    assert (after["finding_key"], after["evidence_sha256"]) == (before["finding_key"], before["evidence_sha256"])
+    assert after["path_kind"] == "DECLARED_EXPOSURE" and after["evidence_basis"] == "DECLARED"
+    _scan(_role([_document(READ)]))
+    assert not _of(kind)  # it ends when the declared identity holds nothing severe, or is another one
+    _scan(_role([_document(ADMIN)]))
+    assert _one(kind)["finding_key"] == before["finding_key"]
+    _declare(world["p"], "SaaS API key", "NON_AWS")
+    assert not _of(kind)
+
+
+def _more_agents(world, *names):  # noqa: F811
+    """Agents that hold the same tool as the first one, each with its own owner."""
+    made = {}
     with db.get_connection() as conn:
         extra = inventory.register_source(conn, ACCOUNT, "MANUAL", "more", "admin")
         inventory.record_observation(conn, ACCOUNT, extra, datetime.now(timezone.utc).isoformat(), [
@@ -233,10 +265,74 @@ def test_queries_do_not_grow_with_agents_or_owners(world, monkeypatch):  # noqa:
             blueprint = bp.create_blueprint(conn, ACCOUNT, name, "alice", "bob", {**_content(p), "agent": p[name]})
             bp.submit(conn, ACCOUNT, blueprint, 1, "bob")
             bp.approve(conn, ACCOUNT, blueprint, 1, "dana")
-            principal = agents.register(conn, ACCOUNT, p[name]["asset_id"], f"owner-{name}", "admin")
-            agents.accept_ownership(conn, ACCOUNT, principal, f"owner-{name}")
-            delegations.grant(conn, ACCOUNT, principal, blueprint, [p["files-mcp/read_file"]["asset_id"]],
-                              (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), f"owner-{name}")
+            made[name] = agents.register(conn, ACCOUNT, p[name]["asset_id"], f"owner-{name}", "admin")
+            agents.accept_ownership(conn, ACCOUNT, made[name], f"owner-{name}")
+            delegations.grant(conn, ACCOUNT, made[name], blueprint, [p["files-mcp/read_file"]["asset_id"]],
+                              _soon(), f"owner-{name}")
+    return made
+
+
+def test_every_affected_agent_can_be_listed(world, call):  # noqa: F811
+    _scan(_role([_document(ADMIN)]))
+    _certify("DELEGATION")  # only the first agent exists yet
+    names = [f"agent-{n}" for n in range(6)]
+    made = _more_agents(world, *names)
+    with db.get_connection() as conn:
+        agents.suspend(conn, ACCOUNT, made["agent-3"], "adam", "Paused")
+        session = pdp.start_execution(conn, world["ident"], None)
+        for n, outcome in enumerate(("SUCCEEDED", "SUCCEEDED", "UNKNOWN")):
+            request = pdp.decide(conn, world["ident"], session, n, "files-mcp", "read_file", {"path": "/srv/share/a"})
+            pdp.record_invocation(conn, request["request_id"], session, outcome, None, None, 1)
+    finding = _one("SERVER_HIGH_SEVERITY_IDENTITY")
+    affected = finding["detail"]["affected_agents"]
+    assert len(affected.pop("preview")) == findings.PREVIEW  # however many there are
+    assert affected == {"total": 7, "gateway_allows": 6, "certified": 1, "called": 1}
+    url = f"/governance/findings/{finding['finding_key']}/agents?account_id={ACCOUNT}"
+
+    def listed(query=""):
+        response = call("GET", url + query, ANN)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def labels(query=""):
+        return [item["agent"]["label"] for item in listed(query)["agents"]]
+    assert labels() == [*names, "ops-agent"] and listed()["next_offset"] is None
+    pages = [listed(f"&limit=3&offset={offset}") for offset in (0, 3, 6)]
+    assert [item["agent"]["label"] for page in pages for item in page["agents"]] == labels()
+    assert [(page["total"], page["next_offset"]) for page in pages] == [(7, 3), (7, 6), (7, None)]
+    assert labels("&gateway=REFUSED") == ["agent-3"]  # it holds a delegation that would not work
+    assert labels("&certification=CERTIFIED") == labels("&called=true") == ["ops-agent"]
+    assert labels("&called=false&gateway=ALLOWED&limit=1") == ["agent-0"]
+    assert labels("&owner=owner-agent-2") == ["agent-2"] and labels("&owner=nobody") == []
+    [ops], [paused] = listed("&called=true")["agents"], listed("&gateway=REFUSED")["agents"]
+    assert ops["successful_calls"] == 2 and ops["last_success_at"] and ops["owner_sub"] == "alice"
+    [grant] = paused["delegations"]
+    assert (grant["claim_status"], grant["status_reason"]) == ("INVALIDATED", "principal_not_effective")
+    _scan(_role([_document(ADMIN), _document({**READ, "Resource": "*"})]))
+    assert labels("&certification=ACCESS_GREW") == ["ops-agent"] and labels("&certification=CERTIFIED") == []
+    assert call("GET", url + "&limit=101", ANN).status_code == call("GET", url + "&gateway=x", ANN).status_code == 422
+    # Neither another account's reader nor a finding of another type gives a list.
+    eve = ("eve", "analysts", OTHER)
+    assert call("GET", url, eve).status_code == 403
+    assert call("GET", url.replace(ACCOUNT, OTHER), eve).status_code == 404
+    other = _of("HIGH_RISK_GRANT")[0]["finding_key"]
+    assert call("GET", url.replace(finding["finding_key"], other), ANN).status_code == 404
+
+
+@pytest.mark.parametrize("producer", [None, "CROSS_DOMAIN"])  # one producer alone must load in bulk as well
+def test_queries_do_not_grow_with_agents_or_owners(world, monkeypatch, producer):  # noqa: F811
+    _scan(_role([_document(ADMIN)]))  # so that a server's finding counts its agents
+    execute, count = db.execute, []
+
+    def statements():
+        count.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "execute", lambda *args: count.append(1) or execute(*args))
+            result = _compute(producer=producer)
+        return len(count), len([item for item in result["findings"] if item["type"] == "OWNER_IDENTITY_NOT_LINKED"])
+
+    before = statements()
+    _more_agents(world, *(f"agent-{n}" for n in range(3)))
     assert (before[1], statements()) == (1, (before[0], 4))
 
 

@@ -63,7 +63,7 @@ def test_sqlite_fresh_install_and_rerun(tmp_path, monkeypatch):
     migrate.apply_sqlite()
     migrate.apply_sqlite()
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 33
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 34
         assert {"approval_version", "provider_region", "prompt_sha256",
                 "provider_input_sha256", "input_classes"}.issubset({
                     row[1] for row in conn.execute("PRAGMA table_info(ai_artifacts)")
@@ -91,7 +91,7 @@ def test_sqlite_legacy_upgrade_preserves_data(tmp_path, monkeypatch):
             assert column in {
                 row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')
             }
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 33
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 34
 
 
 def test_sqlite_upgrade_from_committed_pr1_ledger(tmp_path, monkeypatch):
@@ -108,7 +108,7 @@ def test_sqlite_upgrade_from_committed_pr1_ledger(tmp_path, monkeypatch):
     monkeypatch.setattr(migrate, "MIGRATIONS_DIR", source)
     migrate.apply_sqlite()
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone() == (33,)
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone() == (34,)
         assert conn.execute("SELECT role_name FROM roles WHERE role_id='R1'").fetchone() == ("Reader",)
 
 
@@ -138,7 +138,7 @@ def test_sqlite_upgrade_from_pr3_with_existing_grant_evidence(tmp_path, monkeypa
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("SELECT grant_type FROM grant_paths WHERE grant_id='G1'").fetchone() == ("DIRECT_MANAGED",)
         assert conn.execute("SELECT evidence_status FROM grant_observations WHERE observation_id='O1'").fetchone() == ("COMPLETE",)
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone() == (33,)
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone() == (34,)
         assert conn.execute("SELECT principal_arn FROM grant_observations WHERE observation_id='O1'").fetchone() == (None,)
 
 
@@ -148,7 +148,7 @@ def test_sqlite_migration_failure_rolls_back_and_detects_drift(tmp_path, monkeyp
     monkeypatch.setattr(migrate, "MIGRATIONS_DIR", files)
     path = tmp_path / "rollback.db"
     _set_sqlite(monkeypatch, path)
-    (files / "0034_bad.sql").write_text(
+    (files / "0035_bad.sql").write_text(
         "CREATE TABLE should_rollback (id INTEGER); INSERT INTO absent VALUES (1);",
         encoding="utf-8",
     )
@@ -156,7 +156,7 @@ def test_sqlite_migration_failure_rolls_back_and_detects_drift(tmp_path, monkeyp
         migrate.apply_sqlite()
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
-    (files / "0034_bad.sql").unlink()
+    (files / "0035_bad.sql").unlink()
     migrate.apply_sqlite()
     baseline = files / "0001_baseline.sql"
     baseline.write_text(
@@ -293,6 +293,7 @@ def test_postgres_fresh_install_and_concurrent_migration(postgres_schema):
             ("0031_agent_certification", 64),
             ("0032_cancelled_campaigns", 64),
             ("0033_certified_access", 64),
+            ("0034_agent_tool_exercise", 64),
         ]
         cur.execute("SELECT COUNT(*) FROM governance_mutex")
         assert cur.fetchone() == (1,)
@@ -378,6 +379,47 @@ def test_sqlite_outcome_rebuild_keeps_recorded_invocations(tmp_path, monkeypatch
             conn.execute("DELETE FROM agent_tool_invocations")
 
 
+@pytest.mark.parametrize("engine", ["sqlite", "postgres"])
+def test_past_calls_are_counted_when_the_summary_is_added(engine, request, tmp_path, monkeypatch):
+    from common.agent_identity import delegation as delegations
+    from common.agent_runtime import policy
+    from common.db import db
+    from tests.test_agent_runtime import KEY, _delegated
+
+    if engine == "postgres":
+        request.getfixturevalue("postgres_schema")
+    else:
+        _set_sqlite(monkeypatch, tmp_path / "calls.db")
+    apply = migrate.apply_postgres if engine == "postgres" else migrate.apply_sqlite
+    files = tmp_path / "migrations"
+    shutil.copytree(migrate.MIGRATIONS_DIR, files, ignore=lambda _, names: [name for name in names if name >= "0034"])
+    real = migrate.MIGRATIONS_DIR
+    monkeypatch.setattr(migrate, "MIGRATIONS_DIR", files)
+    apply()
+    monkeypatch.setenv("AGENT_CREDENTIAL_SIGNING_KEY", KEY)
+    with db.get_connection() as conn:
+        world = _delegated(conn)
+        ident = delegations.verify_credential(conn, world["token"])
+        session = policy.start_execution(conn, ident, None)
+
+    def record(call, outcome):
+        with db.get_connection() as conn:
+            made = policy.decide(conn, ident, session, call, "files-mcp", "read_file", {"path": "/srv/share/a"})
+            policy.record_invocation(conn, made["request_id"], session, outcome, None, None, 1)
+    for call, outcome in enumerate(("SUCCEEDED", "SUCCEEDED", "TOOL_ERROR", "UNKNOWN")):
+        record(call, outcome)
+    monkeypatch.setattr(migrate, "MIGRATIONS_DIR", real)
+    apply()
+    counts = "SELECT delegation_id,successful_calls FROM agent_tool_exercise"
+    for expected in (2, 3):  # what was there before, and then a new call on top
+        with db.get_connection() as conn:
+            cur = conn.cursor()
+            db.execute(cur, counts)
+            assert [tuple(row) for row in cur.fetchall()] == [(world["grant"], expected)]
+        if expected == 2:
+            record(9, "SUCCEEDED")
+
+
 def test_sqlite_review_rebuild_keeps_rows_indexes_and_triggers(tmp_path, monkeypatch):
     from lambdas.generate_reviews.handler import generate_campaign
     from lambdas.risk_evaluation.handler import evaluate_risk
@@ -385,7 +427,8 @@ def test_sqlite_review_rebuild_keeps_rows_indexes_and_triggers(tmp_path, monkeyp
 
     files = tmp_path / "migrations"
     shutil.copytree(migrate.MIGRATIONS_DIR, files, ignore=lambda _, names: [name for name in names if name >= "0032"])
-    real = migrate.MIGRATIONS_DIR
+    real = tmp_path / "with-rebuild"  # and nothing later, which may add tables and triggers of its own
+    shutil.copytree(migrate.MIGRATIONS_DIR, real, ignore=lambda _, names: [name for name in names if name >= "0033"])
     monkeypatch.setattr(migrate, "MIGRATIONS_DIR", files)
     path = tmp_path / "reviews.db"
     _set_sqlite(monkeypatch, path)
@@ -457,7 +500,7 @@ def test_postgres_upgrade_from_committed_pr1_ledger(postgres_schema, tmp_path, m
     migrate.apply_postgres()
     with psycopg2.connect(postgres_schema) as conn, conn.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM schema_migrations")
-        assert cur.fetchone() == (33,)
+        assert cur.fetchone() == (34,)
         cur.execute("SELECT role_name FROM roles WHERE role_id='R1'")
         assert cur.fetchone() == ("Reader",)
 

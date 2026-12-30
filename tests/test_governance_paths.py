@@ -1,9 +1,11 @@
 """UG1: claim contract, declared runtime identity and the E1 agent exposure path."""
 
 import json
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -120,7 +122,40 @@ def test_status_precedence_and_reasons():
     assert claims.derive_status() == ("CURRENT", None)
     for bad in (("STALE", None), ("CURRENT", "why")):
         with pytest.raises(ValueError, match="needs a reason"):
-            claims.hop("IAM_GRANT", {}, {}, bad, provenance="COLLECTED")
+            claims.hop("IAM_GRANT", {}, {}, bad)
+
+
+def test_every_source_says_how_it_is_known():
+    now = datetime.now(timezone.utc)
+    for provenance, basis in claims.BASIS.items():
+        confirmation = "ONE_PERSON" if provenance == "DECLARED" else None
+        row = claims.source("any_new_table", "k", now, provenance=provenance, confirmation=confirmation)
+        assert row["evidence_basis"] == basis
+        item = claims.hop("IAM_GRANT", {}, {}, ("CURRENT", None), source=row, interpretation="CONDITIONAL")
+        assert (item["provenance"], item["evidence_basis"]) == (provenance, basis)
+        for useless in ({"status": ("UNKNOWN", "why")}, {"interpretation": "UNANALYZABLE"}):
+            assert claims.hop(**{"edge_type": "IAM_GRANT", "start": {}, "end": {}, "status": ("CURRENT", None),
+                                 "source": row, **useless})["evidence_basis"] == "UNKNOWN"
+    assert claims.missing("IAM_GRANT", {}, "why")["evidence_basis"] == "UNKNOWN"
+    with pytest.raises(TypeError):
+        claims.source("any_new_table", "k", now)  # a new table cannot arrive without saying
+    for bad in ({"provenance": "GUESSED"}, {"provenance": "DECLARED"}, {"provenance": "DECLARED", "confirmation": "SOMEONE"},
+                {"provenance": "COLLECTED", "confirmation": "ONE_PERSON"}):
+        with pytest.raises((KeyError, ValueError)):
+            claims.source("any_new_table", "k", now, **bad)
+    mixed = [{"evidence_basis": name} for name in ("VERIFIED", "OBSERVED", "DECLARED", "OBSERVED")]
+    assert claims.evidence_summary(mixed) == {"evidence_basis": "DECLARED", "evidence_summary": {
+        "unknown": 0, "declared": 1, "observed": 2, "verified": 1}}
+    assert claims.evidence_summary([])["evidence_basis"] == "UNKNOWN"
+
+
+def test_the_screens_know_exactly_these_kinds_of_evidence():
+    page = (Path(__file__).parent.parent / "frontend/src/components/governance-pages.tsx").read_text(encoding="utf-8")
+
+    def keys(name):
+        return set(re.findall(r"^  ([A-Z_]+):", page.split(f"const {name}: Record<string, string> = {{")[1].split("\n};")[0], re.M))
+    assert keys("EVIDENCE") == {*claims.WEAKEST_FIRST, "EXERCISED"}  # a past call is shown beside a step, never as its basis
+    assert keys("CONFIRMATION") == set(claims.CONFIRMATIONS)
 
 
 # --- E1 result (9.2, 9.3) ---
@@ -138,6 +173,10 @@ def test_complete_path_is_declared_exposure_and_names_every_source_row(world):
     assert (result["truncated"], result["complete"]) == (False, True)
     assert [item["provenance"] for item in path["hops"]] == [
         "RUNTIME", "RUNTIME", "COLLECTED", "DECLARED", "COLLECTED", "ASSESSED"]
+    assert [item["evidence_basis"] for item in path["hops"]] == [
+        "OBSERVED", "OBSERVED", "OBSERVED", "DECLARED", "OBSERVED", "OBSERVED"]
+    assert (path["evidence_basis"], path["evidence_summary"]["observed"]) == ("DECLARED", 5)
+    assert path["hops"][3]["source"]["confirmation"] == "ONE_PERSON"
     assert {"RUNTIME_IDENTITY_NOT_VERIFIED", "ROLE_TRUST_NOT_EVALUATED"} <= set(path["limitations"])
     assert path["hops"][-1]["evidence"]["statement"] == READ
     window = path["as_of_window"]
@@ -171,6 +210,76 @@ def test_a_path_says_whether_its_tool_was_really_called(world, upstream):  # noq
     after = shown()
     assert after["exercised"]["calls"] == 2 and after["exercised"]["last_at"]
     assert after["path_sha256"] == before["path_sha256"] and after["path_kind"] == "DECLARED_EXPOSURE"
+
+
+def _summary_and_records():
+    """The kept counts, and the same counts worked out again from every recorded call."""
+    with db.get_connection() as conn:
+        cur = conn.cursor()
+        db.execute(cur, "SELECT * FROM agent_tool_exercise ORDER BY delegation_id,tool_asset_id")
+        kept = [tuple(row) for row in cur.fetchall()]
+        db.execute(cur, """SELECT d.account_id,d.principal_id,d.delegation_id,d.server_asset_id,d.tool_asset_id,COUNT(*),
+            MAX(i.completed_at) FROM agent_policy_decisions d JOIN agent_tool_invocations i ON i.request_id=d.request_id
+            WHERE i.outcome='SUCCEEDED' GROUP BY 1,2,3,4,5 ORDER BY 3,5""")
+        return kept, [tuple(row) for row in cur.fetchall()]
+
+
+def test_a_call_belongs_only_to_the_delegation_that_allowed_it(world, upstream):  # noqa: F811
+    def grant():
+        with db.get_connection() as conn:
+            made = delegations.grant(conn, ACCOUNT, world["principal"], world["blueprint"], _tool_ids(world["p"])[:1],
+                                     _soon(), "alice")
+            return made, delegations.issue_credential(conn, ACCOUNT, made, "alice")["token"]
+
+    def calls(token, *files):
+        _, headers = gateway.handle(token, "files-mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, None, None)
+        for rpc_id, file in enumerate(files, 2):
+            _call(token, headers["Mcp-Session-Id"], rpc_id, "read_file", {"path": file})
+
+    def shown():
+        with adapters.read_snapshot() as reader:
+            found = paths.with_exercise(reader, paths.agent_exposure(reader, ACCOUNT, world["principal"], [ACCOUNT]))
+        return {path["hops"][1]["source"]["key"]: path["exercised"] and path["exercised"]["calls"]
+                for path in found["paths"]}
+    first, (second, second_token) = world["grant"], grant()
+    calls(world["token"], "/srv/share/a", "/srv/share/b")
+    assert shown() == {first: 2, second: None}
+    calls(second_token, "/srv/share/broken", "/etc/passwd")  # one that failed and one that was denied
+    assert shown() == {first: 2, second: None}
+    with db.get_connection() as conn:
+        delegations.revoke(conn, ACCOUNT, first, "alice", "Done")
+    assert shown() == {second: None}
+    third, _ = grant()  # the same tools again
+    assert shown() == {second: None, third: None}
+    calls(second_token, "/srv/share/c")
+    assert shown() == {second: 1, third: None}
+    kept, records = _summary_and_records()
+    assert kept == records and len(kept) == 2
+
+
+def test_only_recorded_successes_count_and_none_counts_twice(world):
+    with db.get_connection() as conn:
+        session = pdp.start_execution(conn, world["ident"], None)
+        made = [pdp.decide(conn, world["ident"], session, n, "files-mcp", "read_file", {"path": "/srv/share/a"})["request_id"]
+                for n in range(12)]
+
+    def record(request_id, outcome="SUCCEEDED"):
+        with db.get_connection() as conn:
+            pdp.record_invocation(conn, request_id, session, outcome, None, None, 1)
+    for request_id, outcome in zip(made, ("TOOL_ERROR", "UPSTREAM_UNAVAILABLE", "UNKNOWN")):
+        record(request_id, outcome)
+    assert _summary_and_records() == ([], [])
+    with ThreadPoolExecutor(4) as pool:  # calls that end together
+        list(pool.map(record, made[3:]))
+    with pytest.raises(Exception, match="(?i)unique"):
+        record(made[-1])  # the same call again
+    with pytest.raises(RuntimeError):
+        with db.get_connection() as conn:
+            again = pdp.decide(conn, world["ident"], session, 99, "files-mcp", "read_file", {"path": "/srv/share/a"})
+            pdp.record_invocation(conn, again["request_id"], session, "SUCCEEDED", None, None, 1)
+            raise RuntimeError("the call's transaction fails")
+    kept, records = _summary_and_records()
+    assert kept == records and [row[5] for row in kept] == [9]
 
 
 def test_approval_condition_and_unchanged_rescan_keeps_path_hash(world):

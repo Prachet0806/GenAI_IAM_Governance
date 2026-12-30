@@ -92,7 +92,8 @@ def preload(reader: Reader, account_id: str, principals: list[dict]):
 
 
 def preload_blueprints(reader: Reader, account_id: str):
-    for blueprint_id, state in blueprints.check_all_effective(reader.conn, account_id).items():
+    for blueprint_id, state in reader.once(
+            ("blueprints", account_id), lambda: blueprints.check_all_effective(reader.conn, account_id)).items():
         reader.put(("blueprint", blueprint_id), state)
 
 
@@ -146,8 +147,8 @@ def accountable_owner(reader: Reader, principal: dict) -> dict:
     status = derive_status(
         invalidated=None if listed and owner in listed["user_owners"] else "owner_not_in_inventory",
         historical=decommissioned)
-    return hop("ACCOUNTABLE_OWNER", human_node(os.getenv("OIDC_ISSUER", "").strip(), owner), agent, status, provenance="RUNTIME",
-               source=source("agent_principals", principal["principal_id"], reader.now),
+    return hop("ACCOUNTABLE_OWNER", human_node(os.getenv("OIDC_ISSUER", "").strip(), owner), agent, status,
+               source=source("agent_principals", principal["principal_id"], reader.now, provenance="RUNTIME"),
                pins=(principal["principal_id"], owner))
 
 
@@ -185,30 +186,37 @@ def delegation_status(reader: Reader, principal: dict, grant: dict) -> tuple[str
 
 
 def delegated(reader: Reader, principal: dict, grant: dict, status, tool: dict, mode: str | None) -> dict:
-    return hop("DELEGATED", agent_node(reader, principal), tool, status, provenance="RUNTIME",
-               source=source("agent_delegations", grant["delegation_id"], reader.now,
+    return hop("DELEGATED", agent_node(reader, principal), tool, status,
+               source=source("agent_delegations", grant["delegation_id"], reader.now, provenance="RUNTIME",
                              content_sha256=grant["blueprint_sha256"]),
                pins=(grant["delegation_id"], grant["blueprint_sha256"], mode),
                evidence={"mode": mode, "expires_at": grant["expires_at"], "blueprint_id": grant["blueprint_id"],
                          "blueprint_version": grant["blueprint_version"]})
 
 
-def exercised(reader: Reader, account_id: str, principal_id: str) -> dict[tuple[str, str], dict]:
-    """(server, tool) pairs this agent called successfully through the gateway (9.5), whichever delegation allowed it."""
-    # shortcut: counts the agent's whole call history on each read; keep a summary table when agents have millions of calls.
-    return {(server_id, tool_id): {"calls": calls, "last_at": claims.iso(last)} for server_id, tool_id, calls, last
-            in reader.rows("""SELECT d.server_asset_id,d.tool_asset_id,COUNT(*),MAX(i.completed_at)
-                FROM agent_policy_decisions d JOIN agent_tool_invocations i ON i.request_id=d.request_id
-                WHERE d.account_id=? AND d.principal_id=? AND i.outcome='SUCCEEDED'
-                GROUP BY d.server_asset_id,d.tool_asset_id""", (account_id, principal_id))}
+def exercised(reader: Reader, account_id: str, principal_id: str | None = None) -> dict[tuple[str, str, str], dict]:
+    """Successful gateway calls (9.5) by the exact delegation that allowed them, server and tool.
+
+    Without an agent, every agent's in the account. A call never counts for another delegation of the same tool.
+    """
+    where, params = (" AND principal_id=?", (account_id, principal_id)) if principal_id else ("", (account_id,))
+    return {tuple(key): {"calls": calls, "last_at": claims.iso(last)} for *key, calls, last in reader.rows(
+        f"""SELECT delegation_id,server_asset_id,tool_asset_id,successful_calls,last_success_at
+            FROM agent_tool_exercise WHERE account_id=?{where}""", params)}
 
 
 # --- AI inventory ---
 
+def inventory_provenance(source_type: str) -> dict:
+    """The inventory holds what people typed in beside what discovery found."""
+    return {"provenance": "DECLARED", "confirmation": "ONE_PERSON"} if source_type == "MANUAL" else {
+        "provenance": "COLLECTED"}
+
+
 def _provided_rows(reader: Reader, account_id: str, where: str = "", params=()) -> list:
     """Sightings of tools at servers, newest first."""
     return reader.rows(f"""SELECT r.from_asset_id,r.to_asset_id,sv.external_id,sv.content_sha256,
-            tl.external_id,tl.content_sha256,o.observation_id,o.observed_at,o.observation_sha256
+            tl.external_id,tl.content_sha256,o.observation_id,o.observed_at,o.observation_sha256,s.source_type
         FROM ai_asset_relationships r
         JOIN ai_assets sv ON sv.observation_id=r.observation_id AND sv.asset_id=r.from_asset_id
         JOIN ai_assets tl ON tl.observation_id=r.observation_id AND tl.asset_id=r.to_asset_id
@@ -231,7 +239,7 @@ def providers(reader: Reader, account_id: str, server_ids: list[str], tool_ids: 
         disputes = _disputed_tools(reader, account_id, {(row[1], row[5]) for row in rows})
     result: dict[str, list[dict]] = {}
     seen = set()
-    for server_id, tool_id, server, server_sha, tool, tool_sha, observation, observed_at, digest in rows:
+    for server_id, tool_id, server, server_sha, tool, tool_sha, observation, observed_at, digest, source_type in rows:
         if (server_id, tool_id) in seen:  # newest sighting of the same edge wins
             continue
         seen.add((server_id, tool_id))
@@ -240,8 +248,8 @@ def providers(reader: Reader, account_id: str, server_ids: list[str], tool_ids: 
                                stale=None if fresh else "freshness_window_elapsed")
         result.setdefault(tool_id, []).append(hop(
             "PROVIDES_TOOL", node("MCP_SERVER", server_id, server), node("TOOL", tool_id, tool), status,
-            provenance="COLLECTED", source=source("ai_asset_relationships", f"{server_id}:PROVIDES_TOOL:{tool_id}",
-                                                  observed_at, observation_id=observation, content_sha256=digest),
+            source=source("ai_asset_relationships", f"{server_id}:PROVIDES_TOOL:{tool_id}", observed_at,
+                          observation_id=observation, content_sha256=digest, **inventory_provenance(source_type)),
             pins=(server_sha, tool_sha)))
     return result
 
@@ -280,8 +288,9 @@ def configured_identity(reader: Reader, account_id: str, server: dict) -> dict:
         ref = None if reason else arn if kind == "NON_AWS" else (
             f"{evidence.account_from_arn(arn)}:{claim['pinned_principal_id']}")
         return hop(edge, server, node(kind, ref, arn), ("UNKNOWN", reason) if reason else ("CURRENT", None),
-                   provenance="DECLARED", pins=(claim["claim_id"],),
-                   source=source("governance_runtime_identity_claims", claim["claim_id"], claim["declared_at"]),
+                   pins=(claim["claim_id"],),
+                   source=source("governance_runtime_identity_claims", claim["claim_id"], claim["declared_at"],
+                                 provenance="DECLARED", confirmation="ONE_PERSON"),
                    evidence={"declared_by": claim["declared_by"], "declared_at": claim["declared_at"]})
     return reader.once((edge, account_id, server["ref"]), load)
 
@@ -324,11 +333,11 @@ def _statements(row: dict, status, policy: dict, policy_ref: str) -> tuple[list[
         hops.append(hop(
             "STATEMENT_MATCH", policy, node("STATEMENT", f"{policy_ref}#{'document' if index is None else index}",
                                             ref.get("sid")),
-            status, provenance="ASSESSED", interpretation=_statement_interpretation(set(ref["reason_codes"])),
+            status, interpretation=_statement_interpretation(set(ref["reason_codes"])),
             pins=(row["policy_sha256"], index, evidence.POLICY_RULE_VERSION, severity),
             source=source("grant_risk_assessments", row["assessment_id"], row["assessed_at"],
                           snapshot_id=row["snapshot_id"], observation_id=row["observation_id"],
-                          content_sha256=row["policy_sha256"]),
+                          content_sha256=row["policy_sha256"], provenance="ASSESSED"),
             # The stored severity is for the whole grant; no per-statement severity exists.
             evidence={"grant_severity": severity, "rule_version": evidence.POLICY_RULE_VERSION,
                       "matched_actions": ref.get("matched_actions", []), "reason_codes": ref["reason_codes"],
@@ -360,11 +369,10 @@ def _exposure(reader: Reader, holder: dict, account_id: str, principal_id: str, 
             policy_ref = f"{row['policy_id']}@{row['policy_sha256']}"
             granted = node("ACCOUNT_ASSIGNMENT", f"{row['source_id']}|{row['attachment_id']}", row["policy_name"]) \
                 if edge_type == "IDC_ASSIGNMENT" else node("POLICY_VERSION", policy_ref, row["policy_name"])
-            grant = hop(edge_type, holder, granted, status, provenance="COLLECTED",
-                        pins=(row["grant_id"], row["policy_sha256"]),
+            grant = hop(edge_type, holder, granted, status, pins=(row["grant_id"], row["policy_sha256"]),
                         source=source("grant_observations", row["observation_id"], row["observed_at"],
                                       snapshot_id=snapshot_id, observation_id=row["observation_id"],
-                                      content_sha256=row["policy_sha256"]),
+                                      content_sha256=row["policy_sha256"], provenance="COLLECTED"),
                         evidence={"account_id": account_id, "grant_id": row["grant_id"],
                                   "grant_type": row["grant_type"], "source_id": row["source_id"],
                                   "source_name": row["source_name"], "policy_version": row["policy_version"]})
@@ -414,9 +422,10 @@ def _upstreams(reader: Reader) -> list[dict]:
         row for row in gateway_config.latest(reader.conn) if row["event"] == "CONFIGURED"])
 
 
-def upstream_source(row: dict) -> dict:
+def upstream_source(row: dict, **known) -> dict:
+    """The same row holds an identity an operator typed in and a credential reference the gateway worked out itself."""
     return source("gateway_upstream_config_events", "|".join(
-        str(row[key]) for key in ("deployment_id", "account_id", "upstream_url", "seq")), row["recorded_at"])
+        str(row[key]) for key in ("deployment_id", "account_id", "upstream_url", "seq")), row["recorded_at"], **known)
 
 
 def upstream_identities(reader: Reader, scopes: list[str]) -> list[dict]:
@@ -431,8 +440,8 @@ def upstream_identities(reader: Reader, scopes: list[str]) -> list[dict]:
         reason = ("identity_not_declared" if not identity
                   else "credential_ref_not_recorded" if not row["credential_ref"] else None)
         hops.append({**missing("UPSTREAM_IDENTITY", upstream, reason), "to": service} if reason else hop(
-            "UPSTREAM_IDENTITY", upstream, service, derive_status(), provenance="DECLARED",
-            source=upstream_source(row),
+            "UPSTREAM_IDENTITY", upstream, service, derive_status(),
+            source=upstream_source(row, provenance="DECLARED", confirmation="CONFIGURATION"),
             pins=(ref, identity, row["credential_ref_key_id"], row["credential_ref"]),
             evidence={"account_id": row["account_id"], "credential_ref_key_id": row["credential_ref_key_id"]}))
     return hops
@@ -529,10 +538,10 @@ def role_trusts(reader: Reader, caller: dict, scopes: list[str]) -> tuple[list[d
                 if interpretation:
                     hops.append(hop(
                         "ROLE_TRUST", caller, node("IAM_ROLE", f"{target_account}:{role_id}", arn), published["status"],
-                        provenance="ASSESSED", interpretation=interpretation, pins=(grant_id, digest),
+                        interpretation=interpretation, pins=(grant_id, digest),
                         source=source("grant_observations", observation_id, observed_at,
                                       snapshot_id=published["snapshot_id"], observation_id=observation_id,
-                                      content_sha256=digest),
+                                      content_sha256=digest, provenance="ASSESSED"),
                         evidence={"caller_may_assume": may_assume}))
         return hops, truncated
     return reader.once(("trust", caller["ref"]), load)
@@ -561,10 +570,9 @@ def same_person(reader: Reader, issuer: str, sub: str, scopes: list[str]) -> lis
             continue
         hops.append(hop(
             "SAME_PERSON", human_node(issuer, sub), node(link["target_type"], link["target_ref"], link["target_label"]),
-            derive_status(disputed="link_disputed" if link["state"] == "DISPUTED" else None), provenance="DECLARED",
-            pins=(link["link_id"],),
+            derive_status(disputed="link_disputed" if link["state"] == "DISPUTED" else None), pins=(link["link_id"],),
             source=source("governance_identity_links", link["link_id"], confirmed[0]["created_at"],
-                          snapshot_id=link["snapshot_id"]),
+                          snapshot_id=link["snapshot_id"], provenance="DECLARED", confirmation="TWO_PEOPLE"),
             evidence={"proposed_by": link["events"][0]["actor_sub"], "confirmed_by": confirmed[0]["actor_sub"]}))
     return hops
 
@@ -612,9 +620,10 @@ def idc_exposure(reader: Reader, user: dict, scopes: list[str]) -> list[tuple[li
             exposure = held(group, account_id)
             group["label"] = exposure["principal_name"]
             result.append(([hop(
-                "MEMBER_OF", user, group, directory["status"], provenance="COLLECTED", pins=(user["ref"], group_id),
+                "MEMBER_OF", user, group, directory["status"], pins=(user["ref"], group_id),
                 source=source("identity_center_directory_memberships", f"{user['ref']}:{group_id}",
-                              directory["published_at"], snapshot_id=directory["snapshot_id"]))], exposure))
+                              directory["published_at"], provenance="COLLECTED",
+                              snapshot_id=directory["snapshot_id"]))], exposure))
         if len(groups) > MAX_CANDIDATES:
             result.append(([], {"pairs": [], "deny": False, "truncated": True}))
     return result

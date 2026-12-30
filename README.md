@@ -74,7 +74,7 @@ Every step says how it is known:
 | Observed | Read from AWS, the AI inventory or this system's own records |
 | Declared | A person entered it, and nothing has checked it |
 | Verified | Checked against a trusted source. Nothing produces this yet |
-| Exercised | The agent called this tool successfully. That does not show AWS access was used |
+| Exercised | The agent called this tool successfully under this delegation. That does not show AWS access was used |
 | Unknown | The step is needed, but there is no usable evidence |
 
 Which AWS identity a server uses is always declared today, so an agent's path is **declared exposure**, never proof of access. Whether analysts find that useful has [not been tested](docs/roadmap.md#analyst-study).

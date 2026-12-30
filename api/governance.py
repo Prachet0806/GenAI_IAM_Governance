@@ -240,6 +240,31 @@ def get_finding(
     return JSONResponse(_finding(claims, account_id, finding_key))
 
 
+@router.get("/findings/{finding_key}/agents")
+def list_affected_agents(
+    finding_key: str, account_id: str = Query(min_length=12, max_length=12),
+    gateway: Literal["ALLOWED", "REFUSED"] | None = Query(default=None),
+    certification: Literal["CERTIFIED", "ACCESS_GREW", "NOT_CERTIFIED"] | None = Query(default=None),
+    called: bool | None = Query(default=None), owner: str | None = Query(default=None, min_length=1, max_length=255),
+    limit: int = Query(default=25, ge=1, le=100), offset: int = Query(default=0, ge=0),
+    claims: dict = Depends(current_reviewer),
+):
+    """The agents behind a finding about an MCP server."""
+    def evaluate(reader):
+        scopes = auth.identity_summary(claims)["account_scopes"]
+        finding = next((item for item in findings.compute(reader, _issuer(), account_id, scopes, "CROSS_DOMAIN")["findings"]
+                        if item["finding_key"] == finding_key and "affected_agents" in item["detail"]), None)
+        if finding is None:
+            raise HTTPException(status_code=404, detail="Finding not found")
+        matching = [item for item in findings.server_agents(reader, account_id, scopes, finding["subject"]["ref"])
+                    if gateway in (None, item["gateway"]) and certification in (None, item["certification"])
+                    and called in (None, item["successful_calls"] > 0) and owner in (None, item["owner_sub"])]
+        return {"finding_key": finding_key, "total": len(matching), "limit": limit, "offset": offset,
+                "next_offset": offset + limit if len(matching) > offset + limit else None, "notice": paths.NOTICE,
+                "agents": matching[offset:offset + limit]}
+    return JSONResponse(_read(claims, account_id, "governance_finding_agents", evaluate))
+
+
 @router.post("/findings/{finding_key}/acknowledge", status_code=201)
 def acknowledge_finding(
     finding_key: str, request: FindingAcknowledgement, claims: dict = Depends(current_reviewer),

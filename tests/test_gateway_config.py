@@ -175,6 +175,7 @@ def test_upstream_identity_needs_a_declaration_and_a_reference(database, configu
     _start()
     files, mail = _read(adapters.upstream_identities, ACCOUNT)
     assert (files["claim_status"], files["provenance"], files["to"]["ref"]) == ("CURRENT", "DECLARED", "svc-files")
+    assert files["source"]["confirmation"] == "CONFIGURATION"
     assert (mail["claim_status"], mail["status_reason"], mail["to"]) == ("UNKNOWN", "identity_not_declared", None)
     assert len(_read(adapters.upstream_identities, "*")) == 3
     monkeypatch.delenv("GOVERNANCE_CREDENTIAL_REF_KEY")
